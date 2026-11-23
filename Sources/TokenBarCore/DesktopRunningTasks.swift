@@ -622,14 +622,32 @@ final class ClaudeActivityReader {
 }
 
 /// Follows what a running Antigravity turn is doing from its append-only
-/// `transcript.jsonl`: the latest tool call summary, or else the latest model
-/// progress note since the user prompt that opened the turn, as well as tasks
-/// still running in the background after the turn ends. Confined to the unread
-/// watcher's queue.
+/// `transcript.jsonl`: the step of its `update_steps` checklist in progress,
+/// or else its latest `update_focus` or progress note, or else what its latest
+/// tool call says it does, as well as tasks still running in the background
+/// after the turn ends. Confined to the unread watcher's queue.
 final class AntigravityActivityReader {
+    private struct Step {
+        var text: String
+        var status: String
+    }
+
+    private struct Turn {
+        var steps: [Step] = []
+        var note: String?
+        var described: String?
+
+        var activity: String? {
+            if let index = self.steps.firstIndex(where: { $0.status == "in_progress" }) {
+                return "\(index + 1)/\(self.steps.count) \(self.steps[index].text)"
+            }
+            return self.note ?? self.described
+        }
+    }
+
     private struct Progress {
         var offset: UInt64
-        var activity: String?
+        var turn: Turn
     }
 
     private struct BackgroundTask {
@@ -645,7 +663,7 @@ final class AntigravityActivityReader {
 
     private enum Entry {
         case prompt
-        case step(String)
+        case response(content: String?, calls: [[String: Any]])
     }
 
     private static let markers = ["\"USER_INPUT\"", "\"PLANNER_RESPONSE\""].map { Data($0.utf8) }
@@ -666,7 +684,7 @@ final class AntigravityActivityReader {
                 known = self.advance(known, in: url, to: size)
                 self.progress[url.path] = known
             }
-            return known.activity
+            return known.turn.activity
         }
         var entries: [Entry] = []
         DesktopUnreadTurnReader.scanBackward(in: url, markers: Self.markers) { line in
@@ -677,17 +695,12 @@ final class AntigravityActivityReader {
             }
             return false
         }
-        var activity: String?
+        var turn = Turn()
         for entry in entries.reversed() {
-            switch entry {
-            case .prompt:
-                activity = nil
-            case let .step(text):
-                activity = text
-            }
+            Self.apply(entry, to: &turn)
         }
-        self.progress[url.path] = Progress(offset: size, activity: activity)
-        return activity
+        self.progress[url.path] = Progress(offset: size, turn: turn)
+        return turn.activity
     }
 
     func runningBackgroundTasks(
@@ -727,13 +740,8 @@ final class AntigravityActivityReader {
         for line in appended[..<lastNewline].split(separator: 0x0A)
             where Self.markers.contains(where: { line.range(of: $0) != nil })
         {
-            switch Self.entry(Data(line)) {
-            case .prompt:
-                next.activity = nil
-            case let .step(text):
-                next.activity = text
-            case nil:
-                break
+            if let entry = Self.entry(Data(line)) {
+                Self.apply(entry, to: &next.turn)
             }
         }
         next.offset = known.offset + UInt64(appended.distance(from: appended.startIndex, to: lastNewline)) + 1
@@ -821,13 +829,63 @@ final class AntigravityActivityReader {
                 ? nil
                 : .prompt
         case "PLANNER_RESPONSE" where object["source"] as? String == "MODEL":
-            let calls = object["tool_calls"] as? [[String: Any]] ?? []
-            if let tool = calls.lazy.compactMap(DesktopUnreadTurnReader.antigravityToolActivity).last {
-                return .step(tool)
-            }
-            return DesktopUnreadTurnReader.replySummary(object["content"] as? String).map(Entry.step)
+            return .response(
+                content: object["content"] as? String,
+                calls: object["tool_calls"] as? [[String: Any]] ?? [])
         default:
             return nil
+        }
+    }
+
+    private static func apply(_ entry: Entry, to turn: inout Turn) {
+        guard case let .response(content, calls) = entry else {
+            turn = Turn()
+            return
+        }
+        var pausesForUser = false
+        var focus: String?
+        for call in calls {
+            let name = call["name"] as? String ?? ""
+            let args = (call["args"] as? [String: Any])
+                ?? (call["arguments"] as? [String: Any])
+                ?? [:]
+            switch name {
+            case "update_steps":
+                let rawSteps = DesktopUnreadTurnReader.antigravityArgumentValue(args["steps"]) as? [[String: Any]] ?? []
+                turn.steps = rawSteps.compactMap { item in
+                    guard let title = (item["title"] as? String).flatMap(DesktopUnreadTurnReader.flattened) else {
+                        return nil
+                    }
+                    return Step(text: title, status: item["status"] as? String ?? "pending")
+                }
+            case "update_focus":
+                if let text = DesktopUnreadTurnReader.antigravityArgumentString(args, "focus")
+                    .flatMap(DesktopUnreadTurnReader.flattened)
+                {
+                    focus = text
+                }
+            case "ask_question":
+                pausesForUser = true
+            default:
+                if let metadata = DesktopUnreadTurnReader.antigravityArgumentValue(args["ArtifactMetadata"]) as? [String: Any],
+                   (DesktopUnreadTurnReader.antigravityArgumentValue(metadata["RequestFeedback"]) as? Bool) == true
+                {
+                    pausesForUser = true
+                }
+                if let activity = DesktopUnreadTurnReader.antigravityToolActivity(call) {
+                    turn.described = activity
+                }
+            }
+        }
+        if pausesForUser {
+            turn.note = nil
+            turn.described = nil
+            return
+        }
+        if let focus {
+            turn.note = focus
+        } else if let summary = DesktopUnreadTurnReader.replySummary(content) {
+            turn.note = summary
         }
     }
 }

@@ -16,6 +16,12 @@ enum ClaudeTurnState: Equatable, Sendable {
     case ended
 }
 
+struct AntigravityWaitingQuestion: Equatable, Sendable {
+    let question: String
+    let responseStepIndex: Int?
+    let pendingStepIndices: [Int]
+}
+
 /// Reads the last turn of a Codex, Claude, or Antigravity task from the end of
 /// its transcript. Unread tasks have finished, so each transcript is read once
 /// per size and modification date. Confined to the unread watcher's queue.
@@ -56,7 +62,7 @@ final class DesktopUnreadTurnReader {
 
     private var cache: [String: CachedTurn] = [:]
     private var turnStates: [String: CachedTurnState] = [:]
-    private var antigravityWaitingStates: [String: (size: UInt64, modifiedAt: Date, question: String?, stepIndex: Int?)] = [:]
+    private var antigravityWaitingStates: [String: (size: UInt64, modifiedAt: Date, waiting: AntigravityWaitingQuestion?)] = [:]
     private var claudeTranscripts: [String: FoundTranscript] = [:]
 
     func codexTurn(rolloutURL: URL) -> DesktopUnreadTurn {
@@ -160,16 +166,17 @@ final class DesktopUnreadTurnReader {
     func antigravityWaitingQuestion(
         transcript: URL,
         size: UInt64,
-        modifiedAt: Date) -> (question: String, stepIndex: Int?)?
+        modifiedAt: Date) -> AntigravityWaitingQuestion?
     {
         if let cached = self.antigravityWaitingStates[transcript.path],
            cached.size == size,
            cached.modifiedAt == modifiedAt
         {
-            return cached.question.map { ($0, cached.stepIndex) }
+            return cached.waiting
         }
-        var question: String?
-        var stepIndex: Int?
+        var waiting: AntigravityWaitingQuestion?
+        var completedStepIndices = Set<Int>()
+        var completedGenericCount = 0
         let markers = ["\"USER_INPUT\"", "\"PLANNER_RESPONSE\"", "\"GENERIC\""].map { Data($0.utf8) }
         Self.scanBackward(in: transcript, markers: markers) { line in
             guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
@@ -177,28 +184,43 @@ final class DesktopUnreadTurnReader {
             }
             switch object["type"] as? String {
             case "GENERIC" where object["source"] as? String == "MODEL":
-                question = nil
-                return true
+                if object["status"] as? String != "RUNNING" {
+                    if let step = (object["step_index"] as? NSNumber)?.intValue {
+                        completedStepIndices.insert(step)
+                    }
+                    completedGenericCount += 1
+                }
+                return false
             case "PLANNER_RESPONSE" where object["source"] as? String == "MODEL":
                 let calls = object["tool_calls"] as? [[String: Any]] ?? []
-                let pausesForUser = calls.contains { call in
-                    let name = call["name"] as? String ?? ""
-                    return name == "ask_question" || name == "notify_user"
-                }
-                if pausesForUser {
-                    question = Self.antigravityUserInput(calls) ?? "Waiting for your answer"
-                    stepIndex = (object["step_index"] as? NSNumber)?.intValue
+                let pausingOffsets = calls.indices.filter { Self.antigravityCallPausesForUser(calls[$0]) }
+                guard !pausingOffsets.isEmpty else { return true }
+                if let responseStep = (object["step_index"] as? NSNumber)?.intValue {
+                    let pending = pausingOffsets
+                        .map { responseStep + $0 + 1 }
+                        .filter { !completedStepIndices.contains($0) }
+                    if !pending.isEmpty {
+                        waiting = AntigravityWaitingQuestion(
+                            question: Self.antigravityUserInput(calls) ?? "Waiting for your answer",
+                            responseStepIndex: responseStep,
+                            pendingStepIndices: pending)
+                    }
+                } else if completedGenericCount < calls.count {
+                    waiting = AntigravityWaitingQuestion(
+                        question: Self.antigravityUserInput(calls) ?? "Waiting for your answer",
+                        responseStepIndex: nil,
+                        pendingStepIndices: [])
                 }
                 return true
             case "USER_INPUT" where object["source"] as? String == "USER_EXPLICIT":
-                question = nil
+                waiting = nil
                 return true
             default:
                 return false
             }
         }
-        self.antigravityWaitingStates[transcript.path] = (size, modifiedAt, question, stepIndex)
-        return question.map { ($0, stepIndex) }
+        self.antigravityWaitingStates[transcript.path] = (size, modifiedAt, waiting)
+        return waiting
     }
 
     /// A finished Claude turn ends with an assistant message that stopped for a
@@ -465,6 +487,22 @@ final class DesktopUnreadTurnReader {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         return self.flattened(trimmed)
+    }
+
+    private static func antigravityCallPausesForUser(_ call: [String: Any]) -> Bool {
+        let name = call["name"] as? String ?? ""
+        if name == "ask_question" || name == "notify_user" {
+            return true
+        }
+        let args = (call["args"] as? [String: Any])
+            ?? (call["arguments"] as? [String: Any])
+            ?? [:]
+        if let metadata = self.antigravityArgumentValue(args["ArtifactMetadata"]) as? [String: Any],
+           (self.antigravityArgumentValue(metadata["RequestFeedback"]) as? Bool) == true
+        {
+            return true
+        }
+        return false
     }
 
     private static func antigravityUserInput(_ toolCalls: Any?) -> String? {

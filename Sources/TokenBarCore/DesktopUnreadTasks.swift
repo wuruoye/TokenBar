@@ -1114,9 +1114,14 @@ struct DesktopUnreadTaskReader: Sendable {
         return createdAt
     }
 
-    /// Whether the step Antigravity created after `stepIndex` in `conversations/<id>.db`
-    /// is still pending (`1`), running (`2`), or waiting for the user (`9`).
-    func antigravityIsStepWaiting(conversationID: String, after stepIndex: Int?) -> Bool {
+    /// Whether any pausing tool step (`stepIndices`), or else the latest step
+    /// created after `stepIndex` in `conversations/<id>.db`, is still pending
+    /// (`1`), running (`2`), or waiting for the user (`9`).
+    func antigravityIsStepWaiting(
+        conversationID: String,
+        stepIndices: [Int] = [],
+        after stepIndex: Int?) -> Bool
+    {
         guard let url = self.antigravityConversationDatabaseURL(conversationID: conversationID),
               FileManager.default.fileExists(atPath: url.path)
         else {
@@ -1129,6 +1134,25 @@ struct DesktopUnreadTaskReader: Sendable {
         }
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }
+        if !stepIndices.isEmpty {
+            let placeholders = Array(repeating: "?", count: stepIndices.count).joined(separator: ",")
+            let sql = "SELECT status FROM steps WHERE idx IN (\(placeholders))"
+            guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
+                return true
+            }
+            for (offset, idx) in stepIndices.enumerated() {
+                sqlite3_bind_int64(statement, Int32(offset + 1), Int64(idx))
+            }
+            var foundCount = 0
+            while sqlite3_step(statement) == SQLITE_ROW {
+                foundCount += 1
+                let status = sqlite3_column_int64(statement, 0)
+                if status == 1 || status == 2 || status == 9 {
+                    return true
+                }
+            }
+            return foundCount < stepIndices.count
+        }
         let sql = "SELECT status FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1"
         guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
             return true
@@ -2931,7 +2955,8 @@ final class DesktopUnreadTaskWatcher: @unchecked Sendable {
                        modifiedAt: modifiedAt),
                    self.reader.antigravityIsStepWaiting(
                        conversationID: id,
-                       after: candidate.stepIndex)
+                       stepIndices: candidate.pendingStepIndices,
+                       after: candidate.responseStepIndex)
                 {
                     waiting[id] = candidate.question
                     return externalTask

@@ -464,7 +464,7 @@ impl AgyTracker {
             .iter()
             .filter(|(_, s)| !s.archived)
             .filter_map(|(id, session)| {
-                if session.marked_as_unread || self.state.waiting_unread_ids.contains(id) {
+                if waiting.contains(id) || session.marked_as_unread || self.state.waiting_unread_ids.contains(id) {
                     return Some(id.clone());
                 }
                 if foreground_running.contains(id) {
@@ -1081,7 +1081,7 @@ impl DesktopTaskMonitor {
             if let Some(stamp) = &stamp {
                 followed.insert(transcript.clone());
                 let turn = self.agy_turn(&transcript, stamp.len);
-                if turn.waiting {
+                if session.active_status && turn.waiting {
                     waiting.insert(session.id.clone());
                     continue;
                 }
@@ -1089,7 +1089,7 @@ impl DesktopTaskMonitor {
                     || session.not_fully_idle
                     || session.background_subagents
                 {
-                    activity = turn.activity.clone();
+                    activity = turn.activity();
                 }
                 if session.not_fully_idle {
                     if let Some(launched) = app.launched_at_ms {
@@ -1190,7 +1190,10 @@ impl DesktopTaskMonitor {
             }
             if known.offset < len {
                 let next = advance_lines(path, known.offset, len, known.clone(), |progress, line| {
-                    if line.contains("\"USER_INPUT\"") || line.contains("\"PLANNER_RESPONSE\"") {
+                    if line.contains("\"USER_INPUT\"")
+                        || line.contains("\"PLANNER_RESPONSE\"")
+                        || line.contains("\"GENERIC\"")
+                    {
                         progress.turn.apply(line);
                     }
                 });
@@ -1201,7 +1204,10 @@ impl DesktopTaskMonitor {
         // Collect lines back to the prompt that opened the latest turn.
         let mut collected: Vec<String> = Vec::new();
         let offset = scan_backward(path, len, |line| {
-            if !(line.contains("\"USER_INPUT\"") || line.contains("\"PLANNER_RESPONSE\"")) {
+            if !(line.contains("\"USER_INPUT\"")
+                || line.contains("\"PLANNER_RESPONSE\"")
+                || line.contains("\"GENERIC\""))
+            {
                 return false;
             }
             collected.push(line.to_string());
@@ -1668,6 +1674,12 @@ fn agy_transcript(brain: &Path, id: &str) -> PathBuf {
 // Antigravity transcript readers
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Default)]
+struct AgyStep {
+    title: String,
+    status: String,
+}
+
 /// The latest turn of an Antigravity conversation, built from its transcript.
 #[derive(Debug, Clone, Default)]
 struct AgyTurn {
@@ -1675,12 +1687,23 @@ struct AgyTurn {
     prompt_ms: Option<i64>,
     reply: Option<String>,
     user_input: Option<String>,
-    activity: Option<String>,
+    steps: Vec<AgyStep>,
+    note: Option<String>,
+    described: Option<String>,
     last_ms: Option<i64>,
     waiting: bool,
+    pending_pause_steps: Vec<i64>,
+    remaining_calls: usize,
 }
 
 impl AgyTurn {
+    fn activity(&self) -> Option<String> {
+        if let Some(index) = self.steps.iter().position(|s| s.status == "in_progress") {
+            return Some(format!("{}/{} {}", index + 1, self.steps.len(), self.steps[index].title));
+        }
+        self.note.clone().or_else(|| self.described.clone())
+    }
+
     fn duration_ms(&self) -> Option<i64> {
         match (self.prompt_ms, self.last_ms) {
             (Some(start), Some(end)) if end >= start => Some(end - start),
@@ -1698,6 +1721,8 @@ impl AgyTurn {
         match (kind, source) {
             ("USER_INPUT", "USER_EXPLICIT") => {
                 self.waiting = false;
+                self.pending_pause_steps.clear();
+                self.remaining_calls = 0;
                 if let Some(prompt) = antigravity_human_text(entry.get("content").and_then(Value::as_str)) {
                     *self = AgyTurn {
                         prompt: Some(prompt),
@@ -1705,6 +1730,22 @@ impl AgyTurn {
                         last_ms: ts,
                         ..AgyTurn::default()
                     };
+                }
+            }
+            ("GENERIC", "MODEL") => {
+                if !self.waiting || entry.get("status").and_then(Value::as_str) == Some("RUNNING") {
+                    return;
+                }
+                if let Some(step) = entry.get("step_index").and_then(Value::as_i64) {
+                    if !self.pending_pause_steps.is_empty() {
+                        self.pending_pause_steps.retain(|&idx| idx != step);
+                        self.waiting = !self.pending_pause_steps.is_empty();
+                        return;
+                    }
+                }
+                self.remaining_calls = self.remaining_calls.saturating_sub(1);
+                if self.remaining_calls == 0 {
+                    self.waiting = false;
                 }
             }
             ("PLANNER_RESPONSE", "MODEL") => {
@@ -1717,14 +1758,63 @@ impl AgyTurn {
                     self.reply = summary.clone();
                 }
                 let calls = entry.get("tool_calls").and_then(Value::as_array).cloned().unwrap_or_default();
-                self.waiting = antigravity_pauses_for_user(&calls);
+                let pause_offsets: Vec<usize> = calls
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, call)| antigravity_call_pauses_for_user(call).then_some(i))
+                    .collect();
+                self.waiting = !pause_offsets.is_empty();
+                self.pending_pause_steps = match entry.get("step_index").and_then(Value::as_i64) {
+                    Some(step) => pause_offsets.iter().map(|i| step + (*i as i64) + 1).collect(),
+                    None => Vec::new(),
+                };
+                self.remaining_calls = if self.waiting { calls.len() } else { 0 };
                 if let Some(input) = antigravity_user_input(&calls) {
                     self.user_input = Some(input);
                 }
-                if let Some(tool) = calls.iter().filter_map(antigravity_tool_activity).last() {
-                    self.activity = Some(tool);
-                } else if summary.is_some() {
-                    self.activity = summary;
+                let mut focus = None;
+                for call in &calls {
+                    let name = call.get("name").and_then(Value::as_str).unwrap_or("");
+                    let args = call_args(call);
+                    match name {
+                        "update_steps" => {
+                            let items = args
+                                .and_then(|a| a.get("steps"))
+                                .map(arg_value)
+                                .and_then(|v| v.as_array().cloned())
+                                .unwrap_or_default();
+                            self.steps = items
+                                .into_iter()
+                                .filter_map(|item| {
+                                    let title = item.get("title").and_then(Value::as_str).and_then(flattened)?;
+                                    let status = item
+                                        .get("status")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("pending")
+                                        .to_string();
+                                    Some(AgyStep { title, status })
+                                })
+                                .collect();
+                        }
+                        "update_focus" => {
+                            if let Some(text) = arg_string(args, "focus").as_deref().and_then(flattened) {
+                                focus = Some(text);
+                            }
+                        }
+                        _ => {
+                            if let Some(tool) = antigravity_tool_activity(call) {
+                                self.described = Some(tool);
+                            }
+                        }
+                    }
+                }
+                if self.waiting {
+                    self.note = None;
+                    self.described = None;
+                } else if let Some(focus) = focus {
+                    self.note = Some(focus);
+                } else if let Some(summary) = summary {
+                    self.note = Some(summary);
                 }
             }
             _ => {}
@@ -1958,15 +2048,18 @@ fn antigravity_tool_activity(call: &Value) -> Option<String> {
     None
 }
 
+fn antigravity_call_pauses_for_user(call: &Value) -> bool {
+    if call.get("name").and_then(Value::as_str) == Some("ask_question") {
+        return true;
+    }
+    let metadata = call_args(call).and_then(|a| a.get("ArtifactMetadata")).map(arg_value);
+    arg_bool(metadata.as_ref().and_then(|m| m.get("RequestFeedback")))
+}
+
 /// Port of `antigravityPausesForUser`.
+#[cfg(test)]
 fn antigravity_pauses_for_user(calls: &[Value]) -> bool {
-    calls.iter().any(|call| {
-        if call.get("name").and_then(Value::as_str) == Some("ask_question") {
-            return true;
-        }
-        let metadata = call_args(call).and_then(|a| a.get("ArtifactMetadata")).map(arg_value);
-        arg_bool(metadata.as_ref().and_then(|m| m.get("RequestFeedback")))
-    })
+    calls.iter().any(antigravity_call_pauses_for_user)
 }
 
 /// Port of `antigravityUserInput`.
@@ -2972,5 +3065,36 @@ mod tests {
         monitor.codex_activity_ms = codex_activity_times(&state_json);
         monitor.accept("codex", vec![], None, 2_600);
         assert!(monitor.publish("codex", 2_600).is_empty());
+    }
+
+    #[test]
+    fn antigravity_turn_prefers_steps_and_focus_over_tool_calls() {
+        let mut turn = AgyTurn::default();
+        turn.apply(r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>\n开一台新机器\n</USER_REQUEST>"}"#);
+        turn.apply(r#"{"type":"PLANNER_RESPONSE","source":"MODEL","tool_calls":[{"name":"run_command","args":{"toolSummary":"\"Query GCP instances\""}}]}"#);
+        assert_eq!(turn.activity().as_deref(), Some("Query GCP instances"));
+
+        turn.apply(r#"{"step_index":10,"type":"PLANNER_RESPONSE","source":"MODEL","content":"请选择区域","tool_calls":[{"name":"update_focus","args":{"focus":"\"等待选择部署区域\""}},{"name":"ask_question","args":{"questions":"[{\"question\":\"新机器开在哪个区域？\"}]"}}]}"#);
+        assert!(turn.waiting);
+        assert_eq!(turn.activity(), None);
+
+        // `update_focus` finishes immediately, while `ask_question` (step 12) still waits.
+        turn.apply(r#"{"step_index":11,"type":"GENERIC","source":"MODEL","status":"DONE","content":"OK"}"#);
+        assert!(turn.waiting);
+
+        // User answers `ask_question` (step 12).
+        turn.apply(r#"{"step_index":12,"type":"GENERIC","source":"MODEL","status":"DONE","content":"A1: 美西俄勒冈"}"#);
+        assert!(!turn.waiting);
+
+        turn.apply(r#"{"type":"PLANNER_RESPONSE","source":"MODEL","tool_calls":[{"name":"update_focus","args":{"focus":"\"分配俄勒冈 Premium IP\""}},{"name":"update_steps","args":{"steps":"[{\"status\":\"done\",\"title\":\"核对俄勒冈子网与 SSH 密钥配置\"},{\"status\":\"in_progress\",\"title\":\"分配 Premium IP 并创建俄勒冈实例\"},{\"status\":\"pending\",\"title\":\"验证 SSH 与 IP 路由并同步 1Password\"}]"}},{"name":"run_command","args":{"toolSummary":"\"Reserve IP\""}}]}"#);
+        assert_eq!(turn.activity().as_deref(), Some("2/3 分配 Premium IP 并创建俄勒冈实例"));
+
+        // Low-level tool calls inside the active step keep the checklist step.
+        turn.apply(r#"{"type":"PLANNER_RESPONSE","source":"MODEL","tool_calls":[{"name":"read_file","args":{"Path":"\"/tmp/task.log\""}}]}"#);
+        assert_eq!(turn.activity().as_deref(), Some("2/3 分配 Premium IP 并创建俄勒冈实例"));
+
+        // Once all steps finish, activity falls back to the latest focus or progress note.
+        turn.apply(r#"{"type":"PLANNER_RESPONSE","source":"MODEL","tool_calls":[{"name":"update_steps","args":{"steps":"[{\"status\":\"done\",\"title\":\"核对俄勒冈子网与 SSH 密钥配置\"},{\"status\":\"done\",\"title\":\"分配 Premium IP 并创建俄勒冈实例\"},{\"status\":\"done\",\"title\":\"验证 SSH 与 IP 路由并同步 1Password\"}]"}}]}"#);
+        assert_eq!(turn.activity().as_deref(), Some("分配俄勒冈 Premium IP"));
     }
 }
