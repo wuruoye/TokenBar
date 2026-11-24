@@ -115,13 +115,9 @@ public struct CodexMemoryConfigurationService: Sendable {
     public init(configurationURL: URL? = nil, environment: [String: String] = ProcessInfo.processInfo.environment) {
         if let configurationURL {
             self.configurationURL = configurationURL
-        } else if let codexHome = environment["CODEX_HOME"], !codexHome.isEmpty {
-            self.configurationURL = URL(fileURLWithPath: codexHome, isDirectory: true)
-                .appendingPathComponent("config.toml")
         } else {
-            self.configurationURL = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".codex", isDirectory: true)
-                .appendingPathComponent("config.toml")
+            self.configurationURL = CodexAuthStore.codexHomeURL(environment: environment)
+                .appendingPathComponent("config.toml", isDirectory: false)
         }
     }
 

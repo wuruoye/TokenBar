@@ -30,16 +30,13 @@ public final class DashboardModel {
     public private(set) var quotas: [TokenPlatform: DashboardSourceState<QuotaSnapshot>]
     public private(set) var weeklyQuotaUsageHistories: [TokenPlatform: WeeklyQuotaUsageHistory] = [:]
     public private(set) var activity = DashboardSourceState<ActivitySnapshot>()
-    public var scope: DashboardScope = .codex
+    public private(set) var enabledPlatforms: [TokenPlatform]
+    public var selectedPlatform: TokenPlatform?
 
-    public var quota: DashboardSourceState<QuotaSnapshot> {
-        self.quotaState(for: .codex)
-    }
-
-    public var quotaSnapshot: QuotaSnapshot? { self.quota.value }
     public var activitySnapshot: ActivitySnapshot? { self.activity.value }
     public var visibleActivitySnapshot: ActivitySnapshot? {
-        self.activity.value?.scoped(to: self.scope.platform)
+        guard let selectedPlatform = self.selectedPlatform else { return nil }
+        return self.activity.value?.scoped(to: selectedPlatform)
     }
 
     public var visibleActivity: DashboardSourceState<ActivitySnapshot> {
@@ -71,8 +68,13 @@ public final class DashboardModel {
     @ObservationIgnored private var isStarted = false
 
     public init(
-        quotaService: any QuotaProviding = CodexQuotaService(),
-        additionalQuotaServices: [any QuotaProviding] = [],
+        quotaServices: [any QuotaProviding] = [
+            CodexQuotaService(),
+            ClaudeQuotaService(),
+            GrokQuotaService(),
+            AntigravityQuotaService(),
+        ],
+        enabledPlatforms: [TokenPlatform] = TokenProviderRegistry.platforms,
         activityService: any ActivityProviding = ActivityService(),
         cache: (any ActivitySnapshotCaching)? = SnapshotCache(),
         quotaCache: (any QuotaSnapshotCaching)? = nil,
@@ -81,13 +83,15 @@ public final class DashboardModel {
         activityRefreshInterval: Duration = DashboardModel.defaultActivityRefreshInterval,
         statisticsTimeZone: TokenBarStatisticsTimeZone = TokenBarSettings.defaultStatisticsTimeZone)
     {
-        var quotaServices: [TokenPlatform: any QuotaProviding] = [:]
-        for service in [quotaService] + additionalQuotaServices {
-            quotaServices[service.platform] = service
+        var mappedServices: [TokenPlatform: any QuotaProviding] = [:]
+        for service in quotaServices {
+            mappedServices[service.platform] = service
         }
-        self.quotaServices = quotaServices
-        self.quotaRefreshEnabledPlatforms = Set(quotaServices.keys)
-        self.quotas = quotaServices.reduce(into: [:]) { states, entry in
+        self.quotaServices = mappedServices
+        self.enabledPlatforms = enabledPlatforms
+        self.selectedPlatform = enabledPlatforms.first
+        self.quotaRefreshEnabledPlatforms = Set(mappedServices.keys).intersection(enabledPlatforms)
+        self.quotas = mappedServices.reduce(into: [:]) { states, entry in
             states[entry.key] = DashboardSourceState()
         }
         self.activityService = activityService
@@ -105,8 +109,8 @@ public final class DashboardModel {
     }
 
     init(
-        quotaService: any QuotaProviding,
-        additionalQuotaServices: [any QuotaProviding] = [],
+        quotaServices: [any QuotaProviding],
+        enabledPlatforms: [TokenPlatform] = TokenProviderRegistry.platforms,
         activityService: any ActivityProviding,
         cache: (any ActivitySnapshotCaching)?,
         quotaCache: (any QuotaSnapshotCaching)? = nil,
@@ -118,13 +122,15 @@ public final class DashboardModel {
         now: @escaping @Sendable () -> Date = Date.init,
         calendar: Calendar = .current)
     {
-        var quotaServices: [TokenPlatform: any QuotaProviding] = [:]
-        for service in [quotaService] + additionalQuotaServices {
-            quotaServices[service.platform] = service
+        var mappedServices: [TokenPlatform: any QuotaProviding] = [:]
+        for service in quotaServices {
+            mappedServices[service.platform] = service
         }
-        self.quotaServices = quotaServices
-        self.quotaRefreshEnabledPlatforms = Set(quotaServices.keys)
-        self.quotas = quotaServices.reduce(into: [:]) { states, entry in
+        self.quotaServices = mappedServices
+        self.enabledPlatforms = enabledPlatforms
+        self.selectedPlatform = enabledPlatforms.first
+        self.quotaRefreshEnabledPlatforms = Set(mappedServices.keys).intersection(enabledPlatforms)
+        self.quotas = mappedServices.reduce(into: [:]) { states, entry in
             states[entry.key] = DashboardSourceState()
         }
         self.activityService = activityService
@@ -208,6 +214,27 @@ public final class DashboardModel {
     }
 
     @discardableResult
+    public func updateEnabledPlatforms(_ platforms: [TokenPlatform]) -> [TokenPlatform] {
+        let enabledSet = Set(platforms)
+        self.enabledPlatforms = platforms
+        if let selected = self.selectedPlatform, enabledSet.contains(selected) {
+            // Preserve current selection while it remains enabled.
+        } else {
+            self.selectedPlatform = platforms.first
+        }
+        var newlyEnabledQuotaPlatforms: [TokenPlatform] = []
+        for platform in platforms where self.quotaServices[platform] != nil {
+            if self.updateQuotaRefreshEnabled(true, for: platform) {
+                newlyEnabledQuotaPlatforms.append(platform)
+            }
+        }
+        for platform in self.quotaServices.keys where !enabledSet.contains(platform) {
+            self.updateQuotaRefreshEnabled(false, for: platform)
+        }
+        return newlyEnabledQuotaPlatforms
+    }
+
+    @discardableResult
     public func updateQuotaRefreshEnabled(
         _ isEnabled: Bool,
         for platform: TokenPlatform) -> Bool
@@ -244,10 +271,6 @@ public final class DashboardModel {
         self.refreshAllTask = refreshAllTask
         await refreshAllTask.value
         self.refreshAllTask = nil
-    }
-
-    public func refreshQuota() async {
-        await self.refreshQuota(for: .codex)
     }
 
     public func refreshQuotas(force: Bool = true) async {
@@ -355,8 +378,8 @@ public final class DashboardModel {
         self.quotas[platform] ?? DashboardSourceState()
     }
 
-    /// Antigravity publishes no local quota window, so its tab drops the quota
-    /// card instead of showing a row that can never fill in.
+    /// Providers without a registered quota service drop the quota card instead of
+    /// showing a row that can never fill in.
     public func providesQuota(for platform: TokenPlatform) -> Bool {
         self.quotaServices[platform] != nil
     }
@@ -400,12 +423,11 @@ public final class DashboardModel {
         mergingFrom previous: QuotaSnapshot?,
         for platform: TokenPlatform)
     {
-        let snapshot = Self.mergingMissingResetDates(
-            in: snapshot,
-            from: previous,
-            for: platform,
+        let snapshot = self.quotaServices[platform]?.normalizeQuota(
+            snapshot,
+            mergingFrom: previous,
             now: self.now(),
-            calendar: self.calendar)
+            calendar: self.calendar) ?? snapshot
         _ = self.recordWeeklyQuotaUsage(snapshot, for: platform)
         self.setQuotaState(DashboardSourceState(value: snapshot), for: platform)
         let events = self.quotaResetDetector.observe(snapshot, for: platform)
@@ -440,165 +462,6 @@ public final class DashboardModel {
             return true
         }
         return now.timeIntervalSince(updatedAt) >= Self.automaticQuotaRefreshMinimumAge
-    }
-
-    private static func mergingMissingResetDates(
-        in snapshot: QuotaSnapshot,
-        from previous: QuotaSnapshot?,
-        for platform: TokenPlatform,
-        now: Date,
-        calendar: Calendar) -> QuotaSnapshot
-    {
-        let previousSnapshotUpdatedAt = previous?.updatedAt ?? .distantPast
-        func merge(
-            _ window: QuotaWindowSnapshot?,
-            previous: QuotaWindowSnapshot?) -> QuotaWindowSnapshot?
-        {
-            guard let window else { return nil }
-            let windowMinutes = window.windowMinutes ?? previous?.windowMinutes
-            let inferredReset: Date? = {
-                guard platform == .claude,
-                      window.resetsAt == nil,
-                      let previous,
-                      previous.usedPercent > QuotaResetDetector.resetUsageThreshold,
-                      window.usedPercent <= QuotaResetDetector.resetUsageThreshold,
-                      snapshot.updatedAt > previousSnapshotUpdatedAt,
-                      let windowMinutes,
-                      windowMinutes > 0
-                else {
-                    return nil
-                }
-                return snapshot.updatedAt.addingTimeInterval(
-                    TimeInterval(windowMinutes) * 60)
-            }()
-            let inheritedReset: Date? = {
-                guard window.resetsAt == nil,
-                      inferredReset == nil,
-                      let reset = previous?.resetsAt,
-                      let windowMinutes,
-                      windowMinutes > 0
-                else {
-                    return nil
-                }
-                if let currentMinutes = window.windowMinutes,
-                   let previousMinutes = previous?.windowMinutes,
-                   currentMinutes != previousMinutes
-                {
-                    return nil
-                }
-                let duration = TimeInterval(windowMinutes) * 60
-                if reset > now,
-                   reset > snapshot.updatedAt,
-                   reset.timeIntervalSince(snapshot.updatedAt) <= duration
-                {
-                    return reset
-                }
-                guard platform == .claude else { return nil }
-                return Self.nextPeriodicReset(
-                    from: reset,
-                    every: duration,
-                    after: now)
-            }()
-            let scheduledWeeklyReset: Date? = {
-                guard platform == .claude,
-                      window.resetsAt == nil,
-                      inferredReset == nil,
-                      inheritedReset == nil,
-                      windowMinutes == 7 * 24 * 60
-                else {
-                    return nil
-                }
-                return Self.nextSundayAtEightPM(after: now, calendar: calendar)
-            }()
-            let resetsAt = window.resetsAt
-                ?? inferredReset
-                ?? inheritedReset
-                ?? scheduledWeeklyReset
-            let rolledOverAcrossSample: Bool = {
-                guard window.resetsAt == nil,
-                      let inheritedReset,
-                      let windowMinutes,
-                      windowMinutes > 0
-                else {
-                    return false
-                }
-                let windowStart = inheritedReset.addingTimeInterval(
-                    -TimeInterval(windowMinutes) * 60)
-                return snapshot.updatedAt < windowStart
-            }()
-            let inheritedUsage = Self.inheritedUsage(
-                for: window,
-                from: previous,
-                resetsAt: resetsAt)
-            return QuotaWindowSnapshot(
-                usedPercent: rolledOverAcrossSample ? 0 : (inheritedUsage ?? window.usedPercent),
-                windowMinutes: windowMinutes,
-                resetsAt: resetsAt,
-                usageKnown: rolledOverAcrossSample ? true : (inheritedUsage == nil ? window.usageKnown : true))
-        }
-        return QuotaSnapshot(
-            session: merge(snapshot.session, previous: previous?.session),
-            weekly: merge(snapshot.weekly, previous: previous?.weekly),
-            resetCredits: snapshot.resetCredits,
-            updatedAt: snapshot.updatedAt,
-            origin: snapshot.origin,
-            secondaryGroup: snapshot.secondaryGroup)
-    }
-
-    /// Keeps a percentage sampled in the same quota window when a newer provider
-    /// payload repeats the reset time but omits usage.
-    private static func inheritedUsage(
-        for window: QuotaWindowSnapshot,
-        from previous: QuotaWindowSnapshot?,
-        resetsAt: Date?) -> Double?
-    {
-        guard !window.usageKnown,
-              let previous,
-              previous.usageKnown,
-              previous.usedPercent.isFinite,
-              let resetsAt,
-              let previousReset = previous.resetsAt,
-              abs(previousReset.timeIntervalSince(resetsAt)) <= 1
-        else {
-            return nil
-        }
-        return previous.usedPercent
-    }
-
-    private static func nextPeriodicReset(
-        from reset: Date,
-        every duration: TimeInterval,
-        after referenceDate: Date) -> Date?
-    {
-        guard reset.timeIntervalSinceReferenceDate.isFinite,
-              referenceDate.timeIntervalSinceReferenceDate.isFinite,
-              duration.isFinite,
-              duration > 0
-        else {
-            return nil
-        }
-        if reset > referenceDate { return reset }
-        let elapsed = referenceDate.timeIntervalSince(reset)
-        let intervals = floor(elapsed / duration) + 1
-        let candidate = reset.addingTimeInterval(intervals * duration)
-        return candidate.timeIntervalSinceReferenceDate.isFinite ? candidate : nil
-    }
-
-    private static func nextSundayAtEightPM(
-        after referenceDate: Date,
-        calendar: Calendar) -> Date?
-    {
-        var components = DateComponents()
-        components.weekday = 1
-        components.hour = 20
-        components.minute = 0
-        components.second = 0
-        return calendar.nextDate(
-            after: referenceDate,
-            matching: components,
-            matchingPolicy: .nextTime,
-            repeatedTimePolicy: .first,
-            direction: .forward)
     }
 
     public var isRefreshing: Bool {

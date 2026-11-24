@@ -35,7 +35,9 @@ public enum RequestDetailServiceError: LocalizedError, Sendable {
     }
 }
 
-public struct CodexRequestDetailService: RequestDetailProviding, Sendable {
+public typealias CodexRequestDetailService = HelperRequestDetailService
+
+public struct HelperRequestDetailService: RequestDetailProviding, Sendable {
     private let environment: [String: String]
     private let timeout: TimeInterval
     private let resolveHelper: @Sendable () throws -> URL

@@ -1,8 +1,9 @@
 import Foundation
 
-/// Snapshots published by background launchers. The launcher owns the files;
-/// TokenBar only reads them and checks process identities, including after a restart.
-struct CodexBackgroundTaskReader: Sendable {
+/// Snapshots published by external background launchers. The launcher owns the
+/// files; TokenBar only reads them and checks process identities, including
+/// after a restart.
+struct ExternalBackgroundTaskReader: Sendable {
     struct Task: Sendable {
         let id: String
         let name: String
@@ -35,6 +36,10 @@ struct CodexBackgroundTaskReader: Sendable {
         }
     }
 
+    private struct PlatformProbe: Decodable {
+        let platform: String
+    }
+
     let directory: URL
 
     static func directory(environment: [String: String]) -> URL {
@@ -45,7 +50,48 @@ struct CodexBackgroundTaskReader: Sendable {
             .appendingPathComponent("Library/Application Support/TokenBar/background-tasks", isDirectory: true)
     }
 
-    func tasks(platform: String = "codex", now: Date) -> [String: Task] {
+    static func isSafeThreadID(_ id: String) -> Bool {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty
+            && trimmed == id
+            && !id.contains("/")
+            && !id.contains("\\")
+            && !id.contains("..")
+            && !id.contains("\0")
+    }
+
+    static func platform(atFilePath path: String) -> TokenPlatform? {
+        guard path.hasSuffix(".json") else { return nil }
+        let url = URL(fileURLWithPath: path, isDirectory: false)
+        guard let info = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+              info.isRegularFile == true,
+              (info.fileSize ?? .max) <= 64 * 1024,
+              let data = try? Data(contentsOf: url),
+              let probe = try? JSONDecoder().decode(PlatformProbe.self, from: data)
+        else {
+            return nil
+        }
+        let normalized = probe.platform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized.isEmpty ? nil : TokenPlatform(rawValue: normalized)
+    }
+
+    func filePlatforms() -> [String: TokenPlatform] {
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: self.directory,
+            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey])) ?? []
+        var mapping: [String: TokenPlatform] = [:]
+        for file in files where file.pathExtension == "json" {
+            let path = Self.canonicalPath(file) ?? file.path
+            if let platform = Self.platform(atFilePath: path) {
+                mapping[path] = platform
+            }
+        }
+        return mapping
+    }
+
+    func tasks(platform: String, now: Date) -> [String: Task] {
+        let normalizedTarget = platform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalizedTarget.isEmpty else { return [:] }
         let files = (try? FileManager.default.contentsOfDirectory(
             at: self.directory, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey])) ?? []
         let decoder = JSONDecoder()
@@ -55,9 +101,11 @@ struct CodexBackgroundTaskReader: Sendable {
                   info.isRegularFile == true, (info.fileSize ?? .max) <= 64 * 1024,
                   let data = try? Data(contentsOf: url),
                   let record = try? decoder.decode(Record.self, from: data),
-                  record.schemaVersion == 1, record.platform == platform,
-                  UUID(uuidString: record.threadID) != nil,
-                  !record.taskID.isEmpty, !record.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  record.schemaVersion == 1,
+                  record.platform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalizedTarget,
+                  Self.isSafeThreadID(record.threadID),
+                  !record.taskID.isEmpty,
+                  !record.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   ["starting", "running"].contains(record.status)
             else { return nil }
             return record
@@ -106,6 +154,12 @@ struct CodexBackgroundTaskReader: Sendable {
             ?? (try? Date(value, strategy: Date.ISO8601FormatStyle()))
     }
 
+    private static func canonicalPath(_ url: URL) -> String? {
+        guard let resolved = realpath(url.path, nil) else { return nil }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
     /// One bounded process query per refresh. Matching start times prevents PID
     /// reuse from keeping an abandoned task alive; zombies have already exited.
     private static func processIdentities(_ pids: Set<Int32>) -> [Int32: String] {
@@ -129,3 +183,5 @@ struct CodexBackgroundTaskReader: Sendable {
         return identities
     }
 }
+
+typealias CodexBackgroundTaskReader = ExternalBackgroundTaskReader

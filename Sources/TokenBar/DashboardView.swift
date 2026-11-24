@@ -14,34 +14,18 @@ enum DashboardLayout {
 
 struct DashboardSummaryView: View {
     @Bindable var model: DashboardModel
-    let showsClaude: Bool
-    let showsGrok: Bool
-    let showsAntigravity: Bool
-    let showsWorkBuddy: Bool
-    let showsWith: Bool
-    let showsOpenCode: Bool = true
     let usesWeekdayWeeklyPacing: Bool
     let accentColor: Color
 
     static func preferredHeight(
         quota: QuotaSnapshot?,
         providesQuota: Bool = true,
-        showsClaude: Bool,
-        showsGrok: Bool,
-        showsAntigravity: Bool,
-        showsWorkBuddy: Bool,
-        showsWith: Bool,
-        showsOpenCode: Bool = true) -> CGFloat
+        platformCount: Int) -> CGFloat
     {
         DashboardOverviewView.preferredHeight(
             quota: quota,
             providesQuota: providesQuota,
-            showsClaude: showsClaude,
-            showsGrok: showsGrok,
-            showsAntigravity: showsAntigravity,
-            showsWorkBuddy: showsWorkBuddy,
-            showsWith: showsWith,
-            showsOpenCode: showsOpenCode)
+            platformCount: platformCount)
             + ActivitySummarySection.preferredHeight
     }
 
@@ -49,12 +33,6 @@ struct DashboardSummaryView: View {
         VStack(spacing: 0) {
             DashboardOverviewView(
                 model: self.model,
-                showsClaude: self.showsClaude,
-                showsGrok: self.showsGrok,
-                showsAntigravity: self.showsAntigravity,
-                showsWorkBuddy: self.showsWorkBuddy,
-                showsWith: self.showsWith,
-                showsOpenCode: self.showsOpenCode,
                 usesWeekdayWeeklyPacing: self.usesWeekdayWeeklyPacing,
                 accentColor: self.accentColor)
             ActivitySummarySection(
@@ -77,52 +55,20 @@ struct DashboardOverviewView: View {
     static let todayHeight: CGFloat = 138
 
     @Bindable var model: DashboardModel
-    let showsClaude: Bool
-    let showsGrok: Bool
-    let showsAntigravity: Bool
-    let showsWorkBuddy: Bool
-    let showsWith: Bool
-    let showsOpenCode: Bool
     let usesWeekdayWeeklyPacing: Bool
     let accentColor: Color
 
     static func preferredHeight(
         quota: QuotaSnapshot?,
         providesQuota: Bool = true,
-        showsClaude: Bool,
-        showsGrok: Bool,
-        showsAntigravity: Bool,
-        showsWorkBuddy: Bool,
-        showsWith: Bool,
-        showsOpenCode: Bool = true) -> CGFloat
+        platformCount: Int) -> CGFloat
     {
-        self.headerHeight(
-            showsClaude: showsClaude,
-            showsGrok: showsGrok,
-            showsAntigravity: showsAntigravity,
-            showsWorkBuddy: showsWorkBuddy,
-            showsWith: showsWith,
-            showsOpenCode: showsOpenCode)
+        self.headerHeight(platformCount: platformCount)
             + self.contentHeight(quota: quota, providesQuota: providesQuota)
     }
 
-    static func headerHeight(
-        showsClaude: Bool,
-        showsGrok: Bool,
-        showsAntigravity: Bool,
-        showsWorkBuddy: Bool,
-        showsWith: Bool,
-        showsOpenCode: Bool = true) -> CGFloat
-    {
-        DashboardScope.visibleScopes(
-            showsClaude: showsClaude,
-            showsGrok: showsGrok,
-            showsAntigravity: showsAntigravity,
-            showsWorkBuddy: showsWorkBuddy,
-            showsWith: showsWith,
-            showsOpenCode: showsOpenCode).count > 1
-            ? self.headerHeight
-            : self.compactHeaderHeight
+    static func headerHeight(platformCount: Int) -> CGFloat {
+        platformCount > 1 ? self.headerHeight : self.compactHeaderHeight
     }
 
     static func contentHeight(
@@ -158,21 +104,9 @@ struct DashboardOverviewView: View {
         VStack(spacing: 0) {
             DashboardHeaderView(
                 model: self.model,
-                showsClaude: self.showsClaude,
-                showsGrok: self.showsGrok,
-                showsAntigravity: self.showsAntigravity,
-                showsWorkBuddy: self.showsWorkBuddy,
-                showsWith: self.showsWith,
-                showsOpenCode: self.showsOpenCode,
                 accentColor: self.accentColor,
-                onSelectScope: nil)
-                .frame(height: Self.headerHeight(
-                    showsClaude: self.showsClaude,
-                    showsGrok: self.showsGrok,
-                    showsAntigravity: self.showsAntigravity,
-                    showsWorkBuddy: self.showsWorkBuddy,
-                    showsWith: self.showsWith,
-                    showsOpenCode: self.showsOpenCode))
+                onSelectPlatform: nil)
+                .frame(height: Self.headerHeight(platformCount: self.model.enabledPlatforms.count))
             DashboardOverviewContentView(
                 model: self.model,
                 usesWeekdayWeeklyPacing: self.usesWeekdayWeeklyPacing,
@@ -186,43 +120,46 @@ struct DashboardOverviewView: View {
 
 struct DashboardHeaderView: View {
     @Bindable var model: DashboardModel
-    let showsClaude: Bool
-    let showsGrok: Bool
-    let showsAntigravity: Bool
-    let showsWorkBuddy: Bool
-    let showsWith: Bool
-    var showsOpenCode: Bool = true
     let accentColor: Color
-    let onSelectScope: ((DashboardScope) -> Void)?
+    let onSelectPlatform: ((TokenPlatform) -> Void)?
 
     var body: some View {
-        let scopes = DashboardScope.visibleScopes(
-            showsClaude: self.showsClaude,
-            showsGrok: self.showsGrok,
-            showsAntigravity: self.showsAntigravity,
-            showsWorkBuddy: self.showsWorkBuddy,
-            showsWith: self.showsWith,
-            showsOpenCode: self.showsOpenCode)
+        let platforms = self.model.enabledPlatforms
         HStack(spacing: 6) {
-            if scopes.count > 1 {
-                ForEach(scopes) { scope in
+            if platforms.count > 1 {
+                ForEach(platforms) { platform in
                     PlatformTab(
-                        scope: scope,
-                        remainingPercent: self.weeklyRemaining(for: scope),
-                        isSelected: self.model.scope == scope,
-                        showsName: scopes.count <= 2 || self.model.scope == scope,
+                        platform: platform,
+                        remainingPercent: self.weeklyRemaining(for: platform),
+                        isSelected: self.model.selectedPlatform == platform,
+                        showsName: platforms.count <= 2 || self.model.selectedPlatform == platform,
                         accentColor: self.accentColor)
                         .onTapGesture {
-                            self.select(scope)
+                            self.select(platform)
                         }
                 }
+            } else if let platform = platforms.first {
+                HStack(spacing: 6) {
+                    if let icon = PlatformStatusIcon.image(for: platform) {
+                        Image(nsImage: icon)
+                            .renderingMode(.template)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 13, height: 13)
+                            .foregroundStyle(.primary)
+                    }
+                    Text(platform.displayName)
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .padding(.leading, DashboardLayout.textInset - DashboardLayout.panelInset)
             } else {
                 Text("TokenBar")
                     .font(.system(size: 13, weight: .semibold))
                     .padding(.leading, DashboardLayout.textInset - DashboardLayout.panelInset)
             }
             Spacer(minLength: 6)
-            if scopes.count <= 2 {
+            if platforms.count <= 2 {
                 if self.model.isRefreshing {
                     ProgressView()
                         .controlSize(.mini)
@@ -236,14 +173,14 @@ struct DashboardHeaderView: View {
         }
         .padding(.leading, DashboardLayout.panelInset)
         .padding(.trailing, DashboardLayout.textInset)
-        .padding(.top, scopes.count > 1 ? 10 : 7)
+        .padding(.top, platforms.count > 1 ? 10 : 7)
         .frame(maxHeight: .infinity, alignment: .top)
         .accessibilityElement(children: .contain)
     }
 
-    private func weeklyRemaining(for scope: DashboardScope) -> Double? {
-        guard self.model.providesQuota(for: scope.platform),
-              let weekly = self.model.quotaState(for: scope.platform).value?.weekly,
+    private func weeklyRemaining(for platform: TokenPlatform) -> Double? {
+        guard self.model.providesQuota(for: platform),
+              let weekly = self.model.quotaState(for: platform).value?.weekly,
               weekly.usageKnown
         else {
             return nil
@@ -251,15 +188,15 @@ struct DashboardHeaderView: View {
         return weekly.remainingPercent.clamped(to: 0 ... 100)
     }
 
-    private func select(_ scope: DashboardScope) {
-        guard self.model.scope != scope else { return }
+    private func select(_ platform: TokenPlatform) {
+        guard self.model.selectedPlatform != platform else { return }
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
-            if let onSelectScope = self.onSelectScope {
-                onSelectScope(scope)
+            if let onSelectPlatform = self.onSelectPlatform {
+                onSelectPlatform(platform)
             } else {
-                self.model.scope = scope
+                self.model.selectedPlatform = platform
             }
         }
     }
@@ -279,7 +216,7 @@ struct DashboardHeaderView: View {
 
 /// Platform switch that also previews each platform's weekly headroom.
 private struct PlatformTab: View {
-    let scope: DashboardScope
+    let platform: TokenPlatform
     let remainingPercent: Double?
     let isSelected: Bool
     let showsName: Bool
@@ -287,7 +224,7 @@ private struct PlatformTab: View {
 
     var body: some View {
         HStack(spacing: 5) {
-            if let icon = PlatformStatusIcon.image(for: self.scope.platform) {
+            if let icon = PlatformStatusIcon.image(for: self.platform) {
                 Image(nsImage: icon)
                     .renderingMode(.template)
                     .resizable()
@@ -296,7 +233,7 @@ private struct PlatformTab: View {
                     .foregroundStyle(self.isSelected ? Color.primary : Color.secondary)
             }
             if self.showsName {
-                Text(self.scope.displayName)
+                Text(self.platform.displayName)
                     .font(.system(size: 12, weight: self.isSelected ? .semibold : .medium))
                     .foregroundStyle(self.isSelected ? Color.primary : Color.secondary)
                     .lineLimit(1)
@@ -324,8 +261,8 @@ private struct PlatformTab: View {
     }
 
     private var helpText: String {
-        guard let remainingPercent else { return self.scope.displayName }
-        return "\(self.scope.displayName): \(Int(remainingPercent.rounded()))% of the weekly quota left"
+        guard let remainingPercent else { return self.platform.displayName }
+        return "\(self.platform.displayName): \(Int(remainingPercent.rounded()))% of the weekly quota left"
     }
 }
 
@@ -337,10 +274,11 @@ struct DashboardOverviewContentView: View {
     let accentColor: Color
 
     var body: some View {
-        let platform = self.model.scope.platform
-        let quotaState = self.model.quotaState(for: platform)
+        let platform = self.model.selectedPlatform
+        let providesQuota = platform.map { self.model.providesQuota(for: $0) } ?? false
+        let quotaState = platform.map { self.model.quotaState(for: $0) } ?? DashboardSourceState()
         VStack(spacing: DashboardLayout.sectionGap) {
-            if self.model.providesQuota(for: platform) {
+            if providesQuota {
                 QuotaPanel(
                     state: quotaState,
                     usesWeekdayWeeklyPacing: self.usesWeekdayWeeklyPacing,
@@ -349,7 +287,7 @@ struct DashboardOverviewContentView: View {
             }
             TodaySection(
                 state: self.model.visibleActivity,
-                weeklyQuotaUsage: self.model.weeklyQuotaUsageToday(for: platform),
+                weeklyQuotaUsage: platform.flatMap { self.model.weeklyQuotaUsageToday(for: $0) },
                 usesWeekdayWeeklyPacing: self.usesWeekdayWeeklyPacing,
                 accentColor: self.accentColor)
                 .frame(height: DashboardOverviewView.todayHeight, alignment: .top)

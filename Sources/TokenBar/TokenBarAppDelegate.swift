@@ -14,12 +14,13 @@ final class TokenBarAppDelegate: NSObject, NSApplicationDelegate {
         #if DEBUG
         if ProcessInfo.processInfo.environment["TOKENBAR_DEMO_MODE"] == "1" {
             return DashboardModel(
-                quotaService: DemoQuotaProvider(),
-                additionalQuotaServices: [
+                quotaServices: [
+                    DemoQuotaProvider(),
                     DemoClaudeQuotaProvider(),
                     DemoGrokQuotaProvider(),
                     DemoAntigravityQuotaProvider(),
                 ],
+                enabledPlatforms: self.settings.enabledPlatforms,
                 activityService: DemoActivityProvider(),
                 cache: nil)
         }
@@ -28,7 +29,7 @@ final class TokenBarAppDelegate: NSObject, NSApplicationDelegate {
         let localActivity = ActivityService(
             memoryDatabaseURLProvider: { [weak settings = self.settings] in
                 await MainActor.run {
-                    settings?.monitorsCodexMemory == true ? memoryDatabaseURL : nil
+                    settings?.activelyMonitorsCodexMemory == true ? memoryDatabaseURL : nil
                 }
             },
             openAIPricingCatalog: self.openAIPricingCatalog,
@@ -43,12 +44,13 @@ final class TokenBarAppDelegate: NSObject, NSApplicationDelegate {
                 await activitySyncController?.accept(report)
             })
         return DashboardModel(
-            quotaService: CodexQuotaService(),
-            additionalQuotaServices: [
+            quotaServices: [
+                CodexQuotaService(),
                 ClaudeQuotaService(),
                 GrokQuotaService(),
                 AntigravityQuotaService(),
             ],
+            enabledPlatforms: self.settings.enabledPlatforms,
             activityService: synchronizedActivity,
             quotaCache: QuotaSnapshotCache(),
             weeklyQuotaUsageCache: WeeklyQuotaUsageCache())
@@ -143,15 +145,15 @@ final class TokenBarAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         #endif
-        if self.settings.monitorsCodexMemory {
+        if self.settings.activelyMonitorsCodexMemory {
             self.memoryTelemetryController.start()
         }
         #if DEBUG
         let requestDetailService: any RequestDetailProviding = environment["TOKENBAR_DEMO_MODE"] == "1"
             ? DemoRequestDetailProvider()
-            : CodexRequestDetailService()
+            : HelperRequestDetailService()
         #else
-        let requestDetailService: any RequestDetailProviding = CodexRequestDetailService()
+        let requestDetailService: any RequestDetailProviding = HelperRequestDetailService()
         #endif
         self.requestDetailService = requestDetailService
         let controller = TokenBarStatusItemController(
@@ -203,13 +205,20 @@ final class TokenBarAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func testResetAnimation() {
-        let platform = self.statusController == nil ? TokenPlatform.codex : self.model.scope.platform
-        let origin = self.statusController?.celebrationOriginPoint(for: platform)
+        let platform = self.statusController == nil
+            ? self.settings.enabledPlatforms.first
+            : self.model.selectedPlatform
+        let origin = platform.flatMap { self.statusController?.celebrationOriginPoint(for: $0) }
+            ?? self.statusController?.defaultCelebrationOriginPoint()
         self.confettiOverlayController.play(originInScreen: origin)
     }
 
     private func handleQuotaReset(_ event: QuotaResetEvent) {
-        guard self.settings.resetCelebration.includes(event.window) else { return }
+        guard self.settings.isPlatformEnabled(event.platform),
+              self.settings.resetCelebration.includes(event.window)
+        else {
+            return
+        }
         let origin = self.statusController?.celebrationOriginPoint(for: event.platform)
         self.confettiOverlayController.play(originInScreen: origin)
     }

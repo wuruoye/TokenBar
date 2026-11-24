@@ -698,43 +698,30 @@ private final class DemoMenuSeparatorView: NSView {
 @MainActor
 enum DemoPreviewRenderer {
     static func render(model: DashboardModel, path: String) throws {
-        if let rawScope = ProcessInfo.processInfo.environment["TOKENBAR_DEMO_SCOPE"],
-           let scope = DashboardScope(rawValue: rawScope)
-        {
-            model.scope = scope
+        let environment = ProcessInfo.processInfo.environment
+        let demoPlatforms: [TokenPlatform] = [
+            environment["TOKENBAR_DEMO_SHOWS_CODEX"] != "0" ? .codex : nil,
+            environment["TOKENBAR_DEMO_SHOWS_CLAUDE"] != "0" ? .claude : nil,
+            environment["TOKENBAR_DEMO_SHOWS_GROK"] != "0" ? .grok : nil,
+            environment["TOKENBAR_DEMO_SHOWS_ANTIGRAVITY"] != "0" ? .antigravity : nil,
+            environment["TOKENBAR_DEMO_SHOWS_WORKBUDDY"] != "0" ? .workbuddy : nil,
+            environment["TOKENBAR_DEMO_SHOWS_WITH"] != "0" ? .with : nil,
+            environment["TOKENBAR_DEMO_SHOWS_OPENCODE"] != "0" ? .opencode : nil,
+        ].compactMap { $0 }
+        _ = model.updateEnabledPlatforms(demoPlatforms)
+        if let rawScope = environment["TOKENBAR_DEMO_SCOPE"] {
+            let requested = TokenPlatform(rawValue: rawScope)
+            if model.enabledPlatforms.contains(requested) {
+                model.selectedPlatform = requested
+            }
         }
-        let showsClaude = ProcessInfo.processInfo.environment["TOKENBAR_DEMO_SHOWS_CLAUDE"] != "0"
-        let showsGrok = ProcessInfo.processInfo.environment["TOKENBAR_DEMO_SHOWS_GROK"] != "0"
-        let showsAntigravity = ProcessInfo.processInfo
-            .environment["TOKENBAR_DEMO_SHOWS_ANTIGRAVITY"] != "0"
-        let showsWorkBuddy = ProcessInfo.processInfo
-            .environment["TOKENBAR_DEMO_SHOWS_WORKBUDDY"] != "0"
-        let showsWith = ProcessInfo.processInfo
-            .environment["TOKENBAR_DEMO_SHOWS_WITH"] != "0"
-        let visibleScopes = DashboardScope.visibleScopes(
-            showsClaude: showsClaude,
-            showsGrok: showsGrok,
-            showsAntigravity: showsAntigravity,
-            showsWorkBuddy: showsWorkBuddy,
-            showsWith: showsWith)
-        if !visibleScopes.contains(model.scope) {
-            model.scope = .codex
-        }
+        let selectedPlatform = model.selectedPlatform
         let height = DashboardSummaryView.preferredHeight(
-            quota: model.quotaState(for: model.scope.platform).value,
-            providesQuota: model.providesQuota(for: model.scope.platform),
-            showsClaude: showsClaude,
-            showsGrok: showsGrok,
-            showsAntigravity: showsAntigravity,
-            showsWorkBuddy: showsWorkBuddy,
-            showsWith: showsWith)
+            quota: selectedPlatform.flatMap { model.quotaState(for: $0).value },
+            providesQuota: selectedPlatform.map { model.providesQuota(for: $0) } ?? false,
+            platformCount: model.enabledPlatforms.count)
         let content = DashboardSummaryView(
             model: model,
-            showsClaude: showsClaude,
-            showsGrok: showsGrok,
-            showsAntigravity: showsAntigravity,
-            showsWorkBuddy: showsWorkBuddy,
-            showsWith: showsWith,
             usesWeekdayWeeklyPacing: false,
             accentColor: .purple)
             .frame(width: 384, height: height, alignment: .top)
@@ -828,39 +815,38 @@ enum DemoPreviewRenderer {
     /// Approximates the whole dropdown: dashboard, recent session rows and footer actions.
     static func renderMenu(model: DashboardModel, path: String) throws {
         let environment = ProcessInfo.processInfo.environment
-        if let rawScope = environment["TOKENBAR_DEMO_SCOPE"],
-           let scope = DashboardScope(rawValue: rawScope)
-        {
-            model.scope = scope
+        let demoPlatforms: [TokenPlatform] = [
+            environment["TOKENBAR_DEMO_SHOWS_CODEX"] != "0" ? .codex : nil,
+            environment["TOKENBAR_DEMO_SHOWS_CLAUDE"] != "0" ? .claude : nil,
+            environment["TOKENBAR_DEMO_SHOWS_GROK"] == "1" ? .grok : nil,
+            environment["TOKENBAR_DEMO_SHOWS_ANTIGRAVITY"] == "1" ? .antigravity : nil,
+            environment["TOKENBAR_DEMO_SHOWS_WORKBUDDY"] == "1" ? .workbuddy : nil,
+            environment["TOKENBAR_DEMO_SHOWS_WITH"] == "1" ? .with : nil,
+            environment["TOKENBAR_DEMO_SHOWS_OPENCODE"] == "1" ? .opencode : nil,
+        ].compactMap { $0 }
+        _ = model.updateEnabledPlatforms(demoPlatforms)
+        if let rawScope = environment["TOKENBAR_DEMO_SCOPE"] {
+            let requested = TokenPlatform(rawValue: rawScope)
+            if model.enabledPlatforms.contains(requested) {
+                model.selectedPlatform = requested
+            }
         }
-        let showsGrok = environment["TOKENBAR_DEMO_SHOWS_GROK"] == "1"
-        let showsAntigravity = environment["TOKENBAR_DEMO_SHOWS_ANTIGRAVITY"] == "1"
-        let showsWorkBuddy = environment["TOKENBAR_DEMO_SHOWS_WORKBUDDY"] == "1"
-        let showsWith = environment["TOKENBAR_DEMO_SHOWS_WITH"] == "1"
         let isDark = environment["TOKENBAR_DEMO_APPEARANCE"] == "dark"
         let width: CGFloat = 384
         let accentColor = Color.blue
+        let selectedPlatform = model.selectedPlatform
         let headerHeight = DashboardOverviewView.headerHeight(
-            showsClaude: true,
-            showsGrok: showsGrok,
-            showsAntigravity: showsAntigravity,
-            showsWorkBuddy: showsWorkBuddy,
-            showsWith: showsWith)
+            platformCount: model.enabledPlatforms.count)
         let overviewHeight = DashboardOverviewView.contentHeight(
-            quota: model.quotaState(for: model.scope.platform).value,
-            providesQuota: model.providesQuota(for: model.scope.platform))
+            quota: selectedPlatform.flatMap { model.quotaState(for: $0).value },
+            providesQuota: selectedPlatform.map { model.providesQuota(for: $0) } ?? false)
         let activityHeight = ActivitySummarySection.preferredHeight
         let dashboardHeight = headerHeight + overviewHeight + activityHeight
         let dashboard = VStack(spacing: 0) {
             DashboardHeaderView(
                 model: model,
-                showsClaude: true,
-                showsGrok: showsGrok,
-                showsAntigravity: showsAntigravity,
-                showsWorkBuddy: showsWorkBuddy,
-                showsWith: showsWith,
                 accentColor: accentColor,
-                onSelectScope: nil)
+                onSelectPlatform: nil)
                 .frame(height: headerHeight)
             DashboardOverviewContentView(
                 model: model,
@@ -875,9 +861,11 @@ enum DemoPreviewRenderer {
         }
         .frame(width: width, height: dashboardHeight, alignment: .top)
 
-        let sessions = Array((model.activitySnapshot?
-            .scoped(to: model.scope.platform)
-            .sessionMenu(limit: nil).visibleSessions ?? []).prefix(6))
+        let sessions = Array((selectedPlatform.flatMap {
+            model.activitySnapshot?
+                .scoped(to: $0)
+                .sessionMenu(limit: nil).visibleSessions
+        } ?? []).prefix(6))
         let separatorHeight: CGFloat = 11
         let sectionHeaderHeight = MenuSectionHeaderView.height
         let footerRows = 3
@@ -1220,11 +1208,10 @@ enum DemoPreviewRenderer {
     }
 
     static func renderStatus(path: String) throws {
-        let statusImage = StatusLabelRenderer.layout(
-            codexToday: "359M",
-            codexWeekly: "68%",
-            claudeToday: "141K",
-            claudeWeekly: "54%").image
+        let statusImage = StatusLabelRenderer.layout(sections: [
+            .init(platform: .codex, today: "359M", weekly: "68%"),
+            .init(platform: .claude, today: "141K", weekly: "54%"),
+        ]).image
         let padding: CGFloat = 4
         let canvas = DemoRowPreviewCanvas(frame: NSRect(
             x: 0,

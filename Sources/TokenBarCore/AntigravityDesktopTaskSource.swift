@@ -1,0 +1,1799 @@
+import Foundation
+import SQLite3
+
+struct AntigravityAnnotation: Equatable, Sendable {
+    let modifiedAt: Date
+    let title: String?
+    let lastUserViewSeconds: Int64?
+    let lastUserViewMillis: Int64?
+    let lastUserViewAt: Date?
+    let markedAsUnread: Bool
+    let isArchived: Bool
+}
+
+struct AntigravitySubagentInfo: Equatable, Sendable {
+    let modifiedAt: Date
+    let typeName: String?
+    let role: String?
+    let isKilled: Bool
+}
+
+struct AntigravitySwarmMember: Equatable, Sendable {
+    let name: String
+    let conversationID: String?
+    let role: String?
+    let wakeMode: String?
+    let lastReadSeq: Int64
+    let lastNudgedSeq: Int64
+    let isKilled: Bool
+}
+
+struct AntigravitySwarmRoster: Equatable, Sendable {
+    let modifiedAt: Date
+    let title: String?
+    let members: [AntigravitySwarmMember]
+}
+
+struct AntigravityDelegatedChild: Equatable, Sendable {
+    enum Kind: String, Equatable, Sendable {
+        case browser
+        case subagent
+        case swarmWorker
+    }
+
+    let conversationID: String?
+    let kind: Kind
+    /// Member name for swarm workers, or role / agentName / title for subagents.
+    let label: String?
+    let lastModifiedAt: Date?
+    let startedAt: Date?
+}
+
+struct AntigravityDelegationSummary: Equatable, Sendable {
+    let isSwarm: Bool
+    let totalSwarmWorkers: Int
+    let activeChildren: [AntigravityDelegatedChild]
+    let startedAt: Date?
+    let lastModifiedAt: Date?
+}
+
+struct AntigravitySessionSnapshot: Equatable, Sendable {
+    let id: String
+    let title: String?
+    let preview: String?
+    let workspacePath: String?
+    let lastModifiedAt: Date?
+    let lastModifiedSeconds: Int64
+    let lastUserInputAt: Date?
+    let lastUserViewAt: Date?
+    let lastUserViewSeconds: Int64?
+    var lastUserViewMillis: Int64? = nil
+    var annotationModifiedAt: Date? = nil
+    let hasAnnotation: Bool
+    let markedAsUnread: Bool
+    let isArchived: Bool
+    let isKilled: Bool
+    let hasActiveRunStatus: Bool
+    let notFullyIdle: Bool
+    /// Active non-auxiliary delegation (`browser`, `research`/`self` subagent, or `swarm` workers).
+    var delegation: AntigravityDelegationSummary? = nil
+    /// Whether any descendant (including auxiliary `monitor`/`narrator`) has active status or `notFullyIdle`.
+    var hasAnyActiveChild = false
+
+    var hasActiveDelegation: Bool {
+        guard let delegation = self.delegation else { return false }
+        return !delegation.activeChildren.isEmpty
+    }
+
+    func focusAt(includingInput: Bool) -> Date? {
+        let viewAt = self.lastUserViewAt ?? .distantPast
+        let inputAt = includingInput ? (self.lastUserInputAt ?? .distantPast) : .distantPast
+        let latest = max(viewAt, inputAt)
+        return latest > .distantPast ? latest : nil
+    }
+
+    func focusMillis(includingInput: Bool) -> Int64 {
+        let viewMillis = self.lastUserViewMillis
+            ?? self.lastUserViewAt.map { Int64(($0.timeIntervalSince1970 * 1_000).rounded()) }
+            ?? 0
+        guard includingInput else { return viewMillis }
+        let inputMillis = self.lastUserInputAt.map { Int64(($0.timeIntervalSince1970 * 1_000).rounded()) } ?? 0
+        return max(viewMillis, inputMillis)
+    }
+}
+
+extension DesktopUnreadTaskReader {
+    func antigravityTranscriptURL(conversationID: String) -> URL? {
+        guard !conversationID.isEmpty,
+              !conversationID.contains("/"),
+              !conversationID.contains("..")
+        else {
+            return nil
+        }
+        return self.antigravityHome
+            .appendingPathComponent("brain", isDirectory: true)
+            .appendingPathComponent(conversationID, isDirectory: true)
+            .appendingPathComponent(".system_generated/logs/transcript.jsonl", isDirectory: false)
+    }
+
+    func antigravityConversationDatabaseURL(conversationID: String) -> URL? {
+        guard !conversationID.isEmpty,
+              !conversationID.contains("/"),
+              !conversationID.contains("..")
+        else {
+            return nil
+        }
+        return self.antigravityHome
+            .appendingPathComponent("conversations", isDirectory: true)
+            .appendingPathComponent(conversationID + ".db", isDirectory: false)
+    }
+
+    func antigravityConversationCreationDate(conversationID: String) -> Date? {
+        guard let url = self.antigravityConversationDatabaseURL(conversationID: conversationID),
+              let createdAt = (try? url.resourceValues(forKeys: [.creationDateKey]))?.creationDate,
+              createdAt.timeIntervalSince1970 > 0
+        else {
+            return nil
+        }
+        return createdAt
+    }
+
+    /// Returns the step indices currently marked `RUNNING` (`status == 2`) in
+    /// `conversations/<id>.db`, or `nil` when the conversation database cannot
+    /// be opened.
+    func antigravityRunningStepIndices(conversationID: String) -> Set<Int>? {
+        guard let url = self.antigravityConversationDatabaseURL(conversationID: conversationID),
+              FileManager.default.fileExists(atPath: url.path)
+        else {
+            return nil
+        }
+        var database: OpaquePointer?
+        defer { sqlite3_close(database) }
+        guard Self.openReadonlySQLite(at: url, probeTable: "steps", into: &database) else {
+            return nil
+        }
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        let sql = "SELECT idx FROM steps WHERE status = 2"
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
+            return nil
+        }
+        var indices = Set<Int>()
+        while sqlite3_step(statement) == SQLITE_ROW {
+            indices.insert(Int(sqlite3_column_int64(statement, 0)))
+        }
+        return indices
+    }
+
+    /// Whether any pausing tool step (`stepIndices`), or else the latest step
+    /// created after `stepIndex` in `conversations/<id>.db`, is still pending
+    /// (`1`), running (`2`), or waiting for the user (`9`).
+    func antigravityIsStepWaiting(
+        conversationID: String,
+        stepIndices: [Int] = [],
+        after stepIndex: Int?) -> Bool
+    {
+        guard let url = self.antigravityConversationDatabaseURL(conversationID: conversationID),
+              FileManager.default.fileExists(atPath: url.path)
+        else {
+            return true
+        }
+        var database: OpaquePointer?
+        defer { sqlite3_close(database) }
+        guard Self.openReadonlySQLite(at: url, probeTable: "steps", into: &database) else {
+            return true
+        }
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        if !stepIndices.isEmpty {
+            let placeholders = Array(repeating: "?", count: stepIndices.count).joined(separator: ",")
+            let sql = "SELECT status FROM steps WHERE idx IN (\(placeholders))"
+            guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
+                return true
+            }
+            for (offset, idx) in stepIndices.enumerated() {
+                sqlite3_bind_int64(statement, Int32(offset + 1), Int64(idx))
+            }
+            var foundCount = 0
+            while sqlite3_step(statement) == SQLITE_ROW {
+                foundCount += 1
+                let status = sqlite3_column_int64(statement, 0)
+                if status == 1 || status == 2 || status == 9 {
+                    return true
+                }
+            }
+            return foundCount < stepIndices.count
+        }
+        let sql = "SELECT status FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1"
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
+            return true
+        }
+        sqlite3_bind_int64(statement, 1, Int64(stepIndex ?? -1))
+        guard sqlite3_step(statement) == SQLITE_ROW else {
+            return true
+        }
+        let status = sqlite3_column_int64(statement, 0)
+        return status == 1 || status == 2 || status == 9
+    }
+
+    /// Whether the last step recorded in `conversations/<id>.db` was cancelled (`6`)
+    /// or interrupted (`12`) by the user.
+    func antigravityIsLastStepCancelled(conversationID: String) -> Bool {
+        guard let url = self.antigravityConversationDatabaseURL(conversationID: conversationID),
+              FileManager.default.fileExists(atPath: url.path)
+        else {
+            return false
+        }
+        var database: OpaquePointer?
+        defer { sqlite3_close(database) }
+        guard Self.openReadonlySQLite(at: url, probeTable: "steps", into: &database) else {
+            return false
+        }
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        let sql = "SELECT status FROM steps ORDER BY idx DESC LIMIT 1"
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK,
+              sqlite3_step(statement) == SQLITE_ROW
+        else {
+            return false
+        }
+        let status = sqlite3_column_int64(statement, 0)
+        return status == 6 || status == 12
+    }
+
+    static func isAntigravityAuxiliaryOrCoordinator(_ rawName: String?) -> Bool {
+        guard let lower = rawName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !lower.isEmpty
+        else {
+            return false
+        }
+        return lower == "monitor"
+            || lower.hasPrefix("monitor-")
+            || lower == "narrator"
+            || lower.hasPrefix("narrator-")
+            || lower == "coordinator"
+            || lower.hasPrefix("coordinator-")
+    }
+
+    /// Reads Antigravity's conversation summary database, side-question parent
+    /// lineage (`conversation_parents`), `.pbtxt` annotations, and per-root
+    /// `subagents/*.json` / `swarm/members.json` metadata.
+    func antigravitySessions(
+        reusingSessions knownSessions: [String: AntigravitySessionSnapshot] = [:],
+        reusingAnnotations knownAnnotations: [String: AntigravityAnnotation],
+        reusingSubagents knownSubagents: [String: AntigravitySubagentInfo] = [:],
+        reusingSwarms knownSwarms: [String: AntigravitySwarmRoster] = [:])
+        -> (
+            sessions: [String: AntigravitySessionSnapshot],
+            annotations: [String: AntigravityAnnotation],
+            subagents: [String: AntigravitySubagentInfo],
+            swarms: [String: AntigravitySwarmRoster],
+            needsRetry: Bool
+        )
+    {
+        let annotations = self.antigravityAnnotations(reusing: knownAnnotations)
+        let databaseURL = self.antigravityHome.appendingPathComponent("conversation_summaries.db", isDirectory: false)
+        guard FileManager.default.fileExists(atPath: databaseURL.path) else {
+            return ([:], annotations, [:], [:], false)
+        }
+        var database: OpaquePointer?
+        defer { sqlite3_close(database) }
+        guard Self.openReadonlySQLite(at: databaseURL, probeTable: "conversation_summaries", into: &database) else {
+            return (knownSessions, annotations, knownSubagents, knownSwarms, true)
+        }
+
+        let columns = Self.columnNames(of: "conversation_summaries", in: database)
+        guard columns.contains("conversation_id") else {
+            return (knownSessions, annotations, knownSubagents, knownSwarms, true)
+        }
+        func column(_ name: String) -> String {
+            columns.contains(name) ? name : "NULL"
+        }
+
+        let archivedFromFTS = Self.antigravityArchivedIDs(in: database)
+        let conversationParents = Self.antigravityConversationParents(in: database)
+        let sql = """
+            SELECT conversation_id, \(column("title")), \(column("preview")),
+                   \(column("step_count")), \(column("last_modified_time")),
+                   \(column("last_user_input_time")), \(column("workspace_uris")),
+                   \(column("status")), \(column("agent_name")),
+                   \(column("parent_conversation_id")), \(column("nesting_depth")),
+                   \(column("not_fully_idle")), \(column("killed"))
+            FROM conversation_summaries
+            """
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
+            return (knownSessions, annotations, knownSubagents, knownSwarms, true)
+        }
+
+        struct RawSummary {
+            let id: String
+            let title: String?
+            let preview: String?
+            let stepCount: Int
+            let lastModifiedAt: Date?
+            let lastUserInputAt: Date?
+            let workspacePath: String?
+            let hasActiveRunStatus: Bool
+            let agentName: String?
+            let parentID: String?
+            let nestingDepth: Int
+            let notFullyIdle: Bool
+            let isKilled: Bool
+        }
+
+        var rows: [String: RawSummary] = [:]
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let id = Self.text(statement, 0) else { continue }
+            let status = Self.text(statement, 7) ?? ""
+            let hasActiveRunStatus = switch status {
+            case "CASCADE_RUN_STATUS_RUNNING", "CASCADE_RUN_STATUS_BUSY", "CASCADE_RUN_STATUS_CANCELING":
+                true
+            default:
+                false
+            }
+            rows[id] = RawSummary(
+                id: id,
+                title: Self.text(statement, 1).flatMap(DesktopUnreadTurnReader.flattened),
+                preview: Self.text(statement, 2),
+                stepCount: Int(sqlite3_column_int64(statement, 3)),
+                lastModifiedAt: Self.text(statement, 4).flatMap(Self.antigravitySQLiteDate),
+                lastUserInputAt: Self.text(statement, 5).flatMap(Self.antigravitySQLiteDate),
+                workspacePath: Self.text(statement, 6).flatMap(Self.antigravityWorkspacePath),
+                hasActiveRunStatus: hasActiveRunStatus,
+                agentName: Self.text(statement, 8).flatMap(DesktopUnreadTurnReader.flattened),
+                parentID: Self.text(statement, 9),
+                nestingDepth: Int(sqlite3_column_int64(statement, 10)),
+                notFullyIdle: sqlite3_column_int64(statement, 11) != 0,
+                isKilled: sqlite3_column_int64(statement, 12) != 0)
+        }
+
+        func directParent(of id: String) -> String? {
+            if let parent = rows[id]?.parentID, !parent.isEmpty {
+                return parent
+            }
+            if let parent = conversationParents[id], !parent.isEmpty {
+                return parent
+            }
+            return nil
+        }
+
+        func rootConversationID(for id: String) -> String? {
+            var current = id
+            var visited: Set<String> = [id]
+            var hops = 0
+            while let parent = directParent(of: current), hops < 16 {
+                guard visited.insert(parent).inserted else { break }
+                current = parent
+                hops += 1
+            }
+            return current != id ? current : nil
+        }
+
+        var descendantsByRoot: [String: [RawSummary]] = [:]
+        var rootsWithAnyActiveChild = Set<String>()
+        for row in rows.values {
+            guard let rootID = rootConversationID(for: row.id), rows[rootID] != nil else { continue }
+            descendantsByRoot[rootID, default: []].append(row)
+            if !row.isKilled && (row.hasActiveRunStatus || row.notFullyIdle) {
+                rootsWithAnyActiveChild.insert(rootID)
+            }
+        }
+
+        var updatedSubagents: [String: AntigravitySubagentInfo] = [:]
+        var updatedSwarms: [String: AntigravitySwarmRoster] = [:]
+        var delegations: [String: AntigravityDelegationSummary] = [:]
+
+        func subagentInfo(childID: String, rootID: String, immediateParentID: String?) -> AntigravitySubagentInfo? {
+            var owners = [rootID]
+            if let immediateParentID, immediateParentID != rootID {
+                owners.append(immediateParentID)
+            }
+            for owner in owners {
+                guard let url = self.antigravitySubagentMetadataURL(ownerID: owner, childID: childID) else {
+                    continue
+                }
+                let path = url.path
+                if let alreadyLoaded = updatedSubagents[path] {
+                    return alreadyLoaded
+                }
+                guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+                      let modifiedAt = values.contentModificationDate,
+                      (values.fileSize ?? .max) <= 64 * 1024
+                else {
+                    continue
+                }
+                if let cached = knownSubagents[path], cached.modifiedAt == modifiedAt {
+                    updatedSubagents[path] = cached
+                    return cached
+                }
+                if let data = try? Data(contentsOf: url),
+                   let parsed = Self.parseAntigravitySubagentInfo(data, modifiedAt: modifiedAt)
+                {
+                    updatedSubagents[path] = parsed
+                    return parsed
+                }
+            }
+            return nil
+        }
+
+        func swarmRoster(rootID: String) -> AntigravitySwarmRoster? {
+            if let alreadyLoaded = updatedSwarms[rootID] {
+                return alreadyLoaded
+            }
+            guard let url = self.antigravitySwarmMembersURL(rootID: rootID),
+                  let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+                  let modifiedAt = values.contentModificationDate,
+                  (values.fileSize ?? .max) <= 512 * 1024
+            else {
+                return nil
+            }
+            if let cached = knownSwarms[rootID], cached.modifiedAt == modifiedAt {
+                updatedSwarms[rootID] = cached
+                return cached
+            }
+            guard let data = try? Data(contentsOf: url),
+                  let parsed = Self.parseAntigravitySwarmRoster(data, modifiedAt: modifiedAt)
+            else {
+                return nil
+            }
+            updatedSwarms[rootID] = parsed
+            return parsed
+        }
+
+        // Check roots that either have descendant rows in SQLite or have a swarm
+        // roster while active/notFullyIdle.
+        var candidateRoots = Set(descendantsByRoot.keys)
+        for row in rows.values
+            where directParent(of: row.id) == nil
+                && row.nestingDepth == 0
+                && !row.isKilled
+                && (row.hasActiveRunStatus || row.notFullyIdle)
+        {
+            candidateRoots.insert(row.id)
+        }
+
+        for rootID in candidateRoots {
+            let descendants = descendantsByRoot[rootID] ?? []
+            let roster = swarmRoster(rootID: rootID)
+            var memberByConversationID: [String: AntigravitySwarmMember] = [:]
+            if let roster {
+                for member in roster.members {
+                    if let cid = member.conversationID {
+                        memberByConversationID[cid] = member
+                    }
+                }
+            }
+
+            var activeChildren: [AntigravityDelegatedChild] = []
+            var seenChildIDs = Set<String>()
+            var earliestStartedAt: Date?
+            var latestModifiedAt: Date?
+
+            func recordTimestamps(startedAt: Date?, modifiedAt: Date?) {
+                if let startedAt {
+                    earliestStartedAt = earliestStartedAt.map { min($0, startedAt) } ?? startedAt
+                }
+                if let modifiedAt {
+                    latestModifiedAt = latestModifiedAt.map { max($0, modifiedAt) } ?? modifiedAt
+                }
+            }
+
+            var totalSwarmWorkers = 0
+            if let roster {
+                let businessWorkers = roster.members.filter { member in
+                    guard !member.isKilled else { return false }
+                    if let cid = member.conversationID, rows[cid]?.isKilled == true {
+                        return false
+                    }
+                    if member.role?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "coordinator" {
+                        return false
+                    }
+                    if Self.isAntigravityAuxiliaryOrCoordinator(member.name) {
+                        return false
+                    }
+                    if let cid = member.conversationID,
+                       Self.isAntigravityAuxiliaryOrCoordinator(rows[cid]?.agentName)
+                    {
+                        return false
+                    }
+                    return true
+                }
+                totalSwarmWorkers = businessWorkers.count
+
+                for worker in businessWorkers {
+                    let childRow = worker.conversationID.flatMap { rows[$0] }
+                    let isRunningInSQLite = childRow?.hasActiveRunStatus == true || childRow?.notFullyIdle == true
+                    let isWorkingWakeMode = worker.wakeMode?.lowercased() == "working" && childRow == nil
+                    let isHandoffPending = worker.lastNudgedSeq > worker.lastReadSeq
+                    guard isRunningInSQLite || isWorkingWakeMode || isHandoffPending else { continue }
+                    if let cid = worker.conversationID {
+                        seenChildIDs.insert(cid)
+                    }
+                    let childStarted = childRow?.lastUserInputAt
+                        ?? worker.conversationID.flatMap(self.antigravityConversationCreationDate(conversationID:))
+                        ?? childRow?.lastModifiedAt
+                        ?? roster.modifiedAt
+                    let childModified = max(
+                        childRow?.lastModifiedAt ?? .distantPast,
+                        isHandoffPending ? roster.modifiedAt : .distantPast)
+                    let effectiveModified = childModified > .distantPast ? childModified : nil
+                    recordTimestamps(startedAt: childStarted, modifiedAt: effectiveModified)
+                    activeChildren.append(AntigravityDelegatedChild(
+                        conversationID: worker.conversationID,
+                        kind: .swarmWorker,
+                        label: worker.name,
+                        lastModifiedAt: effectiveModified,
+                        startedAt: childStarted))
+                }
+            }
+
+            // Also inspect direct/nested subagents not already accounted for as
+            // swarm members (such as `browser`, `research`, `self`, or helper
+            // subagents spawned by a conversation).
+            let orderedDescendants = descendants.sorted { ($0.id) < ($1.id) }
+            for child in orderedDescendants where !seenChildIDs.contains(child.id) {
+                guard !child.isKilled else { continue }
+                if let member = memberByConversationID[child.id] {
+                    // Already evaluated in the swarm roster above (including killed,
+                    // coordinator, or auxiliary `monitor`/`narrator` members).
+                    _ = member
+                    continue
+                }
+                guard !Self.isAntigravityAuxiliaryOrCoordinator(child.agentName) else { continue }
+                guard child.hasActiveRunStatus || child.notFullyIdle else { continue }
+                let info = subagentInfo(
+                    childID: child.id,
+                    rootID: rootID,
+                    immediateParentID: directParent(of: child.id))
+                guard info?.isKilled != true else { continue }
+
+                let typeName = info?.typeName?.lowercased()
+                let kind: AntigravityDelegatedChild.Kind = if typeName == "browser"
+                    || child.agentName?.lowercased() == "browser"
+                {
+                    .browser
+                } else if typeName == "worker" || roster != nil {
+                    .swarmWorker
+                } else {
+                    .subagent
+                }
+
+                let label: String? = switch kind {
+                case .browser:
+                    info?.role.flatMap { $0.lowercased() == "browser" ? nil : $0 }
+                        ?? child.title
+                case .swarmWorker:
+                    child.agentName ?? info?.role ?? child.title
+                case .subagent:
+                    info?.role ?? child.agentName ?? child.title
+                }
+
+                let childStarted = child.lastUserInputAt
+                    ?? self.antigravityConversationCreationDate(conversationID: child.id)
+                    ?? child.lastModifiedAt
+                recordTimestamps(startedAt: childStarted, modifiedAt: child.lastModifiedAt)
+                activeChildren.append(AntigravityDelegatedChild(
+                    conversationID: child.id,
+                    kind: kind,
+                    label: label,
+                    lastModifiedAt: child.lastModifiedAt,
+                    startedAt: childStarted))
+            }
+
+            guard !activeChildren.isEmpty else { continue }
+            let isSwarm = roster != nil
+                || activeChildren.filter { $0.kind == .swarmWorker }.count > 0
+            let swarmWorkerCount = isSwarm
+                ? max(totalSwarmWorkers, activeChildren.filter { $0.kind == .swarmWorker }.count)
+                : 0
+            delegations[rootID] = AntigravityDelegationSummary(
+                isSwarm: isSwarm,
+                totalSwarmWorkers: swarmWorkerCount,
+                activeChildren: activeChildren,
+                startedAt: earliestStartedAt,
+                lastModifiedAt: latestModifiedAt)
+        }
+
+        var sessions: [String: AntigravitySessionSnapshot] = [:]
+        for row in rows.values
+            where directParent(of: row.id) == nil
+                && row.nestingDepth == 0
+                && (row.stepCount > 0 || row.hasActiveRunStatus || row.notFullyIdle || delegations[row.id] != nil)
+        {
+            let annotation = annotations[row.id]
+            let lastModifiedSeconds = row.lastModifiedAt.map { Int64(floor($0.timeIntervalSince1970)) } ?? 0
+            sessions[row.id] = AntigravitySessionSnapshot(
+                id: row.id,
+                title: annotation?.title ?? row.title,
+                preview: row.preview,
+                workspacePath: row.workspacePath,
+                lastModifiedAt: row.lastModifiedAt,
+                lastModifiedSeconds: lastModifiedSeconds,
+                lastUserInputAt: row.lastUserInputAt,
+                lastUserViewAt: annotation?.lastUserViewAt,
+                lastUserViewSeconds: annotation?.lastUserViewSeconds,
+                lastUserViewMillis: annotation?.lastUserViewMillis,
+                annotationModifiedAt: annotation?.modifiedAt,
+                hasAnnotation: annotation != nil,
+                markedAsUnread: annotation?.markedAsUnread == true,
+                isArchived: archivedFromFTS.contains(row.id) || annotation?.isArchived == true,
+                isKilled: row.isKilled,
+                hasActiveRunStatus: row.hasActiveRunStatus,
+                notFullyIdle: row.notFullyIdle,
+                delegation: delegations[row.id],
+                hasAnyActiveChild: rootsWithAnyActiveChild.contains(row.id))
+        }
+        return (sessions, annotations, updatedSubagents, updatedSwarms, false)
+    }
+
+    private func antigravitySubagentMetadataURL(ownerID: String, childID: String) -> URL? {
+        guard !ownerID.isEmpty, !ownerID.contains("/"), !ownerID.contains(".."),
+              !childID.isEmpty, !childID.contains("/"), !childID.contains("..")
+        else {
+            return nil
+        }
+        return self.antigravityHome
+            .appendingPathComponent("brain", isDirectory: true)
+            .appendingPathComponent(ownerID, isDirectory: true)
+            .appendingPathComponent(".system_generated/subagents", isDirectory: true)
+            .appendingPathComponent(childID + ".json", isDirectory: false)
+    }
+
+    private func antigravitySwarmMembersURL(rootID: String) -> URL? {
+        guard !rootID.isEmpty, !rootID.contains("/"), !rootID.contains("..") else {
+            return nil
+        }
+        return self.antigravityHome
+            .appendingPathComponent("brain", isDirectory: true)
+            .appendingPathComponent(rootID, isDirectory: true)
+            .appendingPathComponent(".system_generated/swarm/members.json", isDirectory: false)
+    }
+
+    private static func parseAntigravitySubagentInfo(_ data: Data, modifiedAt: Date) -> AntigravitySubagentInfo? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let descriptor = object["subagentDescriptor"] as? [String: Any]
+        let typeName = (descriptor?["typeName"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let role = (descriptor?["role"] as? String).flatMap(DesktopUnreadTurnReader.flattened)
+        let state = (object["state"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return AntigravitySubagentInfo(
+            modifiedAt: modifiedAt,
+            typeName: typeName?.isEmpty == true ? nil : typeName,
+            role: role,
+            isKilled: state == "SUBAGENT_STATE_KILLED")
+    }
+
+    private static func parseAntigravitySwarmRoster(_ data: Data, modifiedAt: Date) -> AntigravitySwarmRoster? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawMembers = object["members"] as? [String: Any]
+        else {
+            return nil
+        }
+        let title = (object["title"] as? String).flatMap(DesktopUnreadTurnReader.flattened)
+        let members = rawMembers.keys.sorted().compactMap { name -> AntigravitySwarmMember? in
+            guard let item = rawMembers[name] as? [String: Any] else { return nil }
+            let cid = (item["conversation_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let role = (item["role"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let wakeMode = (item["wake_mode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lastReadSeq = (item["last_read_seq"] as? NSNumber)?.int64Value ?? 0
+            let lastNudgedSeq = (item["last_nudged_seq"] as? NSNumber)?.int64Value ?? 0
+            let desiredState = (item["desired_state"] as? String)?.uppercased()
+            let phase = (item["phase"] as? String)?.uppercased()
+            let killed = (item["killed"] as? Bool == true) || desiredState == "KILLED" || phase == "KILLED"
+            return AntigravitySwarmMember(
+                name: name,
+                conversationID: cid?.isEmpty == true ? nil : cid,
+                role: role?.isEmpty == true ? nil : role,
+                wakeMode: wakeMode?.isEmpty == true ? nil : wakeMode,
+                lastReadSeq: lastReadSeq,
+                lastNudgedSeq: lastNudgedSeq,
+                isKilled: killed)
+        }
+        return AntigravitySwarmRoster(modifiedAt: modifiedAt, title: title, members: members)
+    }
+
+    private func antigravityAnnotations(
+        reusing known: [String: AntigravityAnnotation]) -> [String: AntigravityAnnotation]
+    {
+        let directory = self.antigravityHome.appendingPathComponent("annotations", isDirectory: true)
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+            options: [.skipsHiddenFiles])) ?? []
+        var annotations: [String: AntigravityAnnotation] = [:]
+        for file in files where file.pathExtension == "pbtxt" {
+            let id = file.deletingPathExtension().lastPathComponent
+            guard let values = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+                  let modifiedAt = values.contentModificationDate,
+                  (values.fileSize ?? .max) <= 256 * 1024
+            else {
+                continue
+            }
+            if let cached = known[id], cached.modifiedAt == modifiedAt {
+                annotations[id] = cached
+            } else if let data = try? Data(contentsOf: file),
+                      let text = String(data: data, encoding: .utf8)
+            {
+                annotations[id] = Self.parseAntigravityAnnotation(text, modifiedAt: modifiedAt)
+            }
+        }
+        return annotations
+    }
+
+    static func parseAntigravityAnnotation(_ text: String, modifiedAt: Date) -> AntigravityAnnotation {
+        var title: String?
+        if let match = text.firstMatch(of: #/(?:^|\s)title\s*:\s*"((?:\\.|[^"\\])*)"/#) {
+            title = Self.unescapePbtxtString(String(match.output.1)).flatMap(DesktopUnreadTurnReader.flattened)
+        }
+        var lastUserViewSeconds: Int64?
+        var lastUserViewMillis: Int64?
+        var lastUserViewAt: Date?
+        if let match = text.firstMatch(
+            of: #/last_user_view_time\s*:\s*\{[^}]*\bseconds\s*:\s*(-?\d+)(?:\s+nanos\s*:\s*(-?\d+))?[^}]*\}/#)
+        {
+            if let seconds = Int64(match.output.1) {
+                let nanos = match.output.2.flatMap { Int64($0) } ?? 0
+                lastUserViewSeconds = seconds
+                lastUserViewMillis = seconds * 1_000 + nanos / 1_000_000
+                lastUserViewAt = Date(
+                    timeIntervalSince1970: TimeInterval(seconds) + TimeInterval(nanos) / 1_000_000_000)
+            }
+        }
+        let markedAsUnread = text.contains(#/marked_as_unread\s*:\s*true\b/#)
+        let isArchived = text.contains(#/\barchived\s*:\s*true\b/#)
+        return AntigravityAnnotation(
+            modifiedAt: modifiedAt,
+            title: title,
+            lastUserViewSeconds: lastUserViewSeconds,
+            lastUserViewMillis: lastUserViewMillis,
+            lastUserViewAt: lastUserViewAt,
+            markedAsUnread: markedAsUnread,
+            isArchived: isArchived)
+    }
+
+    private static func unescapePbtxtString(_ escaped: String) -> String? {
+        var bytes: [UInt8] = []
+        var index = escaped.startIndex
+        while index < escaped.endIndex {
+            let char = escaped[index]
+            guard char == "\\" else {
+                bytes.append(contentsOf: String(char).utf8)
+                index = escaped.index(after: index)
+                continue
+            }
+            let next = escaped.index(after: index)
+            guard next < escaped.endIndex else { break }
+            let code = escaped[next]
+            switch code {
+            case "n":
+                bytes.append(0x0A)
+                index = escaped.index(after: next)
+            case "r":
+                bytes.append(0x0D)
+                index = escaped.index(after: next)
+            case "t":
+                bytes.append(0x09)
+                index = escaped.index(after: next)
+            case "\"":
+                bytes.append(0x22)
+                index = escaped.index(after: next)
+            case "'":
+                bytes.append(0x27)
+                index = escaped.index(after: next)
+            case "\\":
+                bytes.append(0x5C)
+                index = escaped.index(after: next)
+            case "0" ... "7":
+                var end = next
+                var count = 0
+                while end < escaped.endIndex, ("0" ... "7").contains(escaped[end]), count < 3 {
+                    end = escaped.index(after: end)
+                    count += 1
+                }
+                if let value = UInt8(escaped[next ..< end], radix: 8) {
+                    bytes.append(value)
+                }
+                index = end
+            default:
+                bytes.append(contentsOf: String(code).utf8)
+                index = escaped.index(after: next)
+            }
+        }
+        return String(bytes: bytes, encoding: .utf8)
+    }
+
+    private static func antigravityArchivedIDs(in database: OpaquePointer?) -> Set<String> {
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        let sql = "SELECT DISTINCT conversation_id FROM conversations_fts WHERE archived != 0"
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
+            return []
+        }
+        var ids = Set<String>()
+        while sqlite3_step(statement) == SQLITE_ROW {
+            if let id = Self.text(statement, 0) {
+                ids.insert(id)
+            }
+        }
+        return ids
+    }
+
+    private static func antigravityConversationParents(in database: OpaquePointer?) -> [String: String] {
+        guard !Self.columnNames(of: "conversation_parents", in: database).isEmpty else {
+            return [:]
+        }
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        let sql = "SELECT conversation_id, parent_id FROM conversation_parents"
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
+            return [:]
+        }
+        var parents: [String: String] = [:]
+        while sqlite3_step(statement) == SQLITE_ROW {
+            if let childID = Self.text(statement, 0), let parentID = Self.text(statement, 1) {
+                parents[childID] = parentID
+            }
+        }
+        return parents
+    }
+
+    static func antigravitySQLiteDate(_ raw: String) -> Date? {
+        var normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return nil }
+        if let space = normalized.firstIndex(of: " ") {
+            normalized.replaceSubrange(space ... space, with: "T")
+        }
+        if let tIndex = normalized.firstIndex(of: "T") {
+            let timePart = normalized[normalized.index(after: tIndex)...]
+            if !timePart.hasSuffix("Z"),
+               !timePart.hasSuffix("z"),
+               !timePart.contains("+"),
+               !timePart.contains("-")
+            {
+                normalized.append("Z")
+            }
+        }
+        let date = (try? Date(normalized, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+            ?? (try? Date(normalized, strategy: Date.ISO8601FormatStyle()))
+        return date.flatMap { $0.timeIntervalSince1970 > 0 ? $0 : nil }
+    }
+
+    static func antigravityWorkspacePath(_ raw: String) -> String? {
+        guard let data = raw.data(using: .utf8),
+              let uris = try? JSONDecoder().decode([String].self, from: data),
+              let first = uris.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !first.isEmpty
+        else {
+            return nil
+        }
+        if let url = URL(string: first), url.isFileURL {
+            return url.path.isEmpty ? nil : url.path
+        }
+        let stripped = first.hasPrefix("file://") ? String(first.dropFirst("file://".count)) : first
+        return stripped.isEmpty ? nil : stripped
+    }
+}
+
+/// Tracks Antigravity's unread conversations. Antigravity writes
+/// `last_user_view_time` to `annotations/<id>.pbtxt` when switching views or
+/// focusing its window, and suppresses unread in memory while the user stays in
+/// the focused window watching the active conversation finish. Recording the
+/// `lastModifiedSeconds` observed on that active conversation while Antigravity
+/// is in front keeps it from flashing unread, without hiding turns that finish
+/// in other conversations or while Antigravity is in the background.
+struct AntigravityUnreadTracker {
+    static let openSwitchLag: TimeInterval = 10
+    static let focusHistoryLimit: TimeInterval = 4 * 60 * 60
+
+    struct Progress: Codable, Equatable {
+        var lastModifiedSeconds: Int64
+        var isWorking: Bool
+        var lastFocusMillis: Int64? = nil
+    }
+
+    struct State: Codable, Equatable {
+        var progress: [String: Progress] = [:]
+        var viewedSeconds: [String: Int64] = [:]
+        /// `last_user_view_time` values (in milliseconds) written while the
+        /// user did not actually view the conversation — such as when
+        /// Antigravity rewrites the outgoing conversation's annotation while
+        /// TokenBar switches the window to another conversation.
+        var unseenViewMillis: [String: Int64] = [:]
+        var waitingUnreadIDs: Set<String> = []
+        var shownSessionID: String? = nil
+        var focusChanges: [DesktopFocusChange] = []
+
+        init(
+            progress: [String: Progress] = [:],
+            viewedSeconds: [String: Int64] = [:],
+            unseenViewMillis: [String: Int64] = [:],
+            waitingUnreadIDs: Set<String> = [],
+            shownSessionID: String? = nil,
+            focusChanges: [DesktopFocusChange] = [])
+        {
+            self.progress = progress
+            self.viewedSeconds = viewedSeconds
+            self.unseenViewMillis = unseenViewMillis
+            self.waitingUnreadIDs = waitingUnreadIDs
+            self.shownSessionID = shownSessionID
+            self.focusChanges = focusChanges
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.progress = try container.decodeIfPresent([String: Progress].self, forKey: .progress) ?? [:]
+            self.viewedSeconds = try container.decodeIfPresent([String: Int64].self, forKey: .viewedSeconds) ?? [:]
+            self.unseenViewMillis = try container.decodeIfPresent([String: Int64].self, forKey: .unseenViewMillis) ?? [:]
+            self.waitingUnreadIDs = try container.decodeIfPresent(Set<String>.self, forKey: .waitingUnreadIDs) ?? []
+            self.shownSessionID = try container.decodeIfPresent(String.self, forKey: .shownSessionID)
+            self.focusChanges = try container.decodeIfPresent([DesktopFocusChange].self, forKey: .focusChanges) ?? []
+        }
+    }
+
+    private struct PendingOpen: Equatable {
+        let id: String
+        let at: Date
+        let atMillis: Int64
+        let baselineViewMillis: Int64
+        var switchedAtMillis: Int64?
+    }
+
+    private(set) var sessions: [String: AntigravitySessionSnapshot] = [:]
+    private(set) var state: State
+    private var hasBaseline: Bool
+    private var pendingOpen: PendingOpen?
+    private var waiting: Set<String> = []
+
+    init(restoring state: State? = nil) {
+        self.state = state ?? State()
+        self.hasBaseline = state != nil
+    }
+
+    mutating func update(
+        sessions: [String: AntigravitySessionSnapshot],
+        foregroundRunningIDs: Set<String>,
+        waiting: Set<String> = [],
+        isAntigravityActive: Bool,
+        now: Date) -> Set<String>
+    {
+        if let pending = self.pendingOpen {
+            if now.timeIntervalSince(pending.at) >= Self.openSwitchLag {
+                self.pendingOpen = nil
+            } else if pending.switchedAtMillis == nil,
+                      let targetViewMillis = sessions[pending.id]?.focusMillis(includingInput: false),
+                      targetViewMillis > pending.baselineViewMillis
+            {
+                self.pendingOpen?.switchedAtMillis = targetViewMillis
+            }
+        }
+
+        func isOpenSwitchSideEffect(id: String, viewMillis: Int64) -> Bool {
+            guard let pending = self.pendingOpen,
+                  pending.id != id,
+                  now.timeIntervalSince(pending.at) < Self.openSwitchLag
+            else {
+                return false
+            }
+            if let switchedAt = pending.switchedAtMillis {
+                return viewMillis <= switchedAt + 100
+            }
+            return viewMillis <= pending.atMillis + 3_000
+        }
+
+        if !self.hasBaseline {
+            if self.state.shownSessionID == nil,
+               let initial = Self.initialShownSession(in: sessions)
+            {
+                self.state.shownSessionID = initial.id
+                if self.state.focusChanges.isEmpty {
+                    self.state.focusChanges = [DesktopFocusChange(sessionID: initial.id, at: initial.at)]
+                }
+            }
+        } else {
+            for (id, session) in sessions where !session.isArchived {
+                let previousFocusMillis = self.state.progress[id]?.lastFocusMillis
+                    ?? self.sessions[id]?.focusMillis(includingInput: true)
+                    ?? 0
+                let previousAnnotationSeconds: Int64 = if let unseen = self.state.unseenViewMillis[id],
+                                                         previousFocusMillis <= unseen
+                {
+                    0
+                } else {
+                    previousFocusMillis / 1_000
+                }
+                let previousEffectiveViewed = max(
+                    previousAnnotationSeconds,
+                    self.state.viewedSeconds[id] ?? 0)
+                let hadUnreadTurn = session.markedAsUnread
+                    || session.lastModifiedSeconds > previousEffectiveViewed
+                let currentViewMillis = session.focusMillis(includingInput: false)
+                if hadUnreadTurn, currentViewMillis > previousFocusMillis {
+                    let isWorking = foregroundRunningIDs.contains(id)
+                    let turnAdvancedInBackground = !isAntigravityActive
+                        && (self.state.progress[id].map { previous in
+                            session.lastModifiedSeconds > previous.lastModifiedSeconds
+                                || (previous.isWorking && !isWorking)
+                        } ?? false)
+                    if isOpenSwitchSideEffect(id: id, viewMillis: currentViewMillis) || turnAdvancedInBackground {
+                        self.state.unseenViewMillis[id] = max(
+                            self.state.unseenViewMillis[id] ?? 0,
+                            currentViewMillis)
+                    }
+                }
+            }
+
+            let currentShownID = self.state.shownSessionID
+            let pendingID = self.pendingOpen?.id
+            let advancedCandidates = sessions.values.compactMap { session
+                -> (id: String, at: Date, millis: Int64, previousMillis: Int64)? in
+                guard !session.isArchived,
+                      let at = session.focusAt(includingInput: isAntigravityActive)
+                else {
+                    return nil
+                }
+                let millis = session.focusMillis(includingInput: isAntigravityActive)
+                let previousMillis = self.state.progress[session.id]?.lastFocusMillis
+                    ?? self.sessions[session.id]?.focusMillis(includingInput: true)
+                    ?? 0
+                guard millis > previousMillis,
+                      !isOpenSwitchSideEffect(id: session.id, viewMillis: millis)
+                else {
+                    return nil
+                }
+                return (session.id, at, millis, previousMillis)
+            }
+            if let nextShown = advancedCandidates.max(by: { lhs, rhs in
+                let lhsIsPending = lhs.id == pendingID
+                let rhsIsPending = rhs.id == pendingID
+                if lhsIsPending != rhsIsPending {
+                    return !lhsIsPending
+                }
+                let lhsIsSwitch = lhs.id != currentShownID
+                let rhsIsSwitch = rhs.id != currentShownID
+                if lhsIsSwitch != rhsIsSwitch {
+                    return !lhsIsSwitch
+                }
+                if lhs.millis != rhs.millis {
+                    return lhs.millis < rhs.millis
+                }
+                return lhs.previousMillis > rhs.previousMillis
+            }) {
+                self.recordFocusChange(to: nextShown.id, at: nextShown.at, now: now)
+            }
+        }
+
+        let activeShownID = isAntigravityActive
+            ? (self.state.shownSessionID ?? Self.initialShownSession(in: sessions)?.id)
+            : nil
+        for id in self.waiting.subtracting(waiting) where !foregroundRunningIDs.contains(id) {
+            if let session = sessions[id], session.lastModifiedSeconds > 0 {
+                self.state.viewedSeconds[id] = max(
+                    self.state.viewedSeconds[id] ?? 0,
+                    session.lastModifiedSeconds)
+                self.state.unseenViewMillis.removeValue(forKey: id)
+            }
+        }
+        for id in waiting.subtracting(self.waiting) where id != activeShownID {
+            self.state.waitingUnreadIDs.insert(id)
+        }
+        self.state.waitingUnreadIDs.formIntersection(waiting)
+        if let activeShownID {
+            self.state.waitingUnreadIDs.remove(activeShownID)
+        }
+
+        if self.hasBaseline,
+           isAntigravityActive,
+           let shownID = activeShownID,
+           let shown = sessions[shownID]
+        {
+            let isWorking = foregroundRunningIDs.contains(shownID)
+            let advanced = self.state.progress[shownID].map { previous in
+                shown.lastModifiedSeconds > previous.lastModifiedSeconds
+                    || (previous.isWorking && !isWorking)
+            } ?? true
+            if !isWorking || advanced, shown.lastModifiedSeconds > 0 {
+                self.state.viewedSeconds[shownID] = max(
+                    self.state.viewedSeconds[shownID] ?? 0,
+                    shown.lastModifiedSeconds)
+                self.state.unseenViewMillis.removeValue(forKey: shownID)
+            }
+        }
+
+        self.sessions = sessions
+        self.waiting = waiting
+        self.state.progress = Dictionary(uniqueKeysWithValues: sessions.map { id, session in
+            (
+                id,
+                Progress(
+                    lastModifiedSeconds: session.lastModifiedSeconds,
+                    isWorking: foregroundRunningIDs.contains(id),
+                    lastFocusMillis: session.focusMillis(includingInput: true))
+            )
+        })
+        self.state.unseenViewMillis = self.state.unseenViewMillis.filter { id, unseen in
+            guard let session = sessions[id], !session.isArchived else { return false }
+            let viewMillis = session.focusMillis(includingInput: false)
+            guard viewMillis > 0, viewMillis <= unseen else { return false }
+            return (self.state.viewedSeconds[id] ?? 0) < session.lastModifiedSeconds
+        }
+        self.state.viewedSeconds = self.state.viewedSeconds.filter { id, viewed in
+            guard let session = sessions[id], !session.isArchived else { return false }
+            let annotationSeconds = Self.effectiveAnnotationViewSeconds(
+                for: session,
+                unseenViewMillis: self.state.unseenViewMillis[id])
+            return annotationSeconds < viewed
+        }
+        self.state.focusChanges = self.state.focusChanges.filter {
+            now.timeIntervalSince($0.at) < Self.focusHistoryLimit
+        }
+        self.hasBaseline = true
+
+        return Set(sessions.compactMap { id, session -> String? in
+            guard !session.isArchived else { return nil }
+            if waiting.contains(id) || session.markedAsUnread || self.state.waitingUnreadIDs.contains(id) {
+                return id
+            }
+            guard !foregroundRunningIDs.contains(id) else { return nil }
+            if !session.hasAnnotation {
+                guard let modifiedAt = session.lastModifiedAt,
+                      now.timeIntervalSince(modifiedAt) < 7 * 24 * 60 * 60
+                else {
+                    return nil
+                }
+            }
+            let annotationSeconds = Self.effectiveAnnotationViewSeconds(
+                for: session,
+                unseenViewMillis: self.state.unseenViewMillis[id])
+            let viewed = max(annotationSeconds, self.state.viewedSeconds[id] ?? 0)
+            return session.lastModifiedSeconds > viewed ? id : nil
+        })
+    }
+
+    mutating func markViewed(id: String, at effectiveOpenedAt: Date, now: Date = Date()) {
+        let effectiveSeconds = Int64(floor(effectiveOpenedAt.timeIntervalSince1970))
+        let sessionModified = self.sessions[id]?.lastModifiedSeconds ?? 0
+        self.state.viewedSeconds[id] = max(
+            self.state.viewedSeconds[id] ?? 0,
+            max(sessionModified, effectiveSeconds))
+        self.state.unseenViewMillis.removeValue(forKey: id)
+        self.state.waitingUnreadIDs.remove(id)
+        let nowMillis = Int64((now.timeIntervalSince1970 * 1_000).rounded())
+        let baselineViewMillis = self.sessions[id]?.focusMillis(includingInput: false) ?? 0
+        self.pendingOpen = PendingOpen(
+            id: id,
+            at: now,
+            atMillis: nowMillis,
+            baselineViewMillis: baselineViewMillis,
+            switchedAtMillis: nil)
+        self.recordFocusChange(to: id, at: now, now: now, forceAppend: true)
+    }
+
+    mutating func markCancelledViewed(id: String, lastModifiedSeconds: Int64) {
+        guard lastModifiedSeconds > 0 else { return }
+        self.state.viewedSeconds[id] = max(self.state.viewedSeconds[id] ?? 0, lastModifiedSeconds)
+        self.state.unseenViewMillis.removeValue(forKey: id)
+        self.state.waitingUnreadIDs.remove(id)
+    }
+
+    private mutating func recordFocusChange(
+        to sessionID: String,
+        at: Date,
+        now: Date,
+        forceAppend: Bool = false)
+    {
+        let changed = self.state.shownSessionID != sessionID
+        self.state.shownSessionID = sessionID
+        guard changed || forceAppend || self.state.focusChanges.isEmpty else { return }
+        self.state.focusChanges = self.state.focusChanges.filter {
+            now.timeIntervalSince($0.at) < Self.focusHistoryLimit
+        } + [DesktopFocusChange(sessionID: sessionID, at: at)]
+    }
+
+    private static func effectiveAnnotationViewSeconds(
+        for session: AntigravitySessionSnapshot,
+        unseenViewMillis: Int64?) -> Int64
+    {
+        if let unseenViewMillis, session.focusMillis(includingInput: false) <= unseenViewMillis {
+            return 0
+        }
+        return session.lastUserViewSeconds ?? 0
+    }
+
+    private static func initialShownSession(
+        in sessions: [String: AntigravitySessionSnapshot]) -> (id: String, at: Date, millis: Int64)?
+    {
+        sessions.values
+            .filter { !$0.isArchived }
+            .compactMap { session -> (id: String, at: Date, millis: Int64, inputAt: Date, modifiedAt: Date)? in
+                guard let at = session.focusAt(includingInput: true) else { return nil }
+                return (
+                    session.id,
+                    at,
+                    session.focusMillis(includingInput: true),
+                    session.lastUserInputAt ?? .distantPast,
+                    session.annotationModifiedAt ?? .distantPast
+                )
+            }
+            .max {
+                if $0.millis != $1.millis {
+                    return $0.millis < $1.millis
+                }
+                if $0.inputAt != $1.inputAt {
+                    return $0.inputAt < $1.inputAt
+                }
+                return $0.modifiedAt < $1.modifiedAt
+            }
+            .map { ($0.id, $0.at, $0.millis) }
+    }
+}
+
+final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked Sendable {
+    let platform = TokenPlatform.antigravity
+
+    private let queue: DispatchQueue
+    private let reader: DesktopUnreadTaskReader
+    private let turns: DesktopUnreadTurnReader
+    private let stateURL: URL?
+    private let publish: DesktopPlatformPublish
+    private let publishRunning: DesktopPlatformPublishRunning
+
+    private let activities = AntigravityActivityReader()
+    private var tracker = AntigravityUnreadTracker()
+    private var savedTrackerState: AntigravityUnreadTracker.State?
+    private var hasRestoredTracker = false
+    private var annotations: [String: AntigravityAnnotation] = [:]
+    private var subagentCache: [String: AntigravitySubagentInfo] = [:]
+    private var swarmCache: [String: AntigravitySwarmRoster] = [:]
+    private var runningIDs: Set<String> = []
+    private var backgroundIDs: Set<String> = []
+    private var waiting: [String: String] = [:]
+    private var isAppActive = true
+    private var launch: DesktopUnreadTaskReader.ClaudeLaunch?
+
+    private var summaryDBPath: String?
+    private var summaryProtoPath: String?
+    private var annotationsPrefix: String?
+    private var brainPrefix: String?
+    private var conversationsPrefix: String?
+
+    private var generation: UInt64 = 0
+    private var isEnabled = false
+    private var appendRecountScheduled = false
+    private var stateRecountScheduled = false
+    private var retryScheduled = false
+
+    private lazy var transcripts = AppendedFileWatcher(queue: self.queue) { [weak self] in
+        self?.scheduleAppendRecount()
+    }
+    private lazy var stateFiles = AppendedFileWatcher(queue: self.queue) { [weak self] in
+        self?.scheduleStateRecount()
+    }
+
+    init(
+        queue: DispatchQueue,
+        reader: DesktopUnreadTaskReader,
+        turns: DesktopUnreadTurnReader,
+        stateURL: URL?,
+        publish: @escaping DesktopPlatformPublish,
+        publishRunning: @escaping DesktopPlatformPublishRunning)
+    {
+        self.queue = queue
+        self.reader = reader
+        self.turns = turns
+        self.stateURL = stateURL
+        self.publish = publish
+        self.publishRunning = publishRunning
+    }
+
+    func start() {
+        self.isEnabled = true
+        self.restoreTrackerIfNeeded()
+        self.recountFull()
+    }
+
+    func stopWatching() {
+        self.isEnabled = false
+        self.generation &+= 1
+        self.appendRecountScheduled = false
+        self.stateRecountScheduled = false
+        self.retryScheduled = false
+        self.transcripts.watch([])
+        self.stateFiles.watch([])
+        self.activities.forget(except: [])
+        self.runningIDs = []
+        self.backgroundIDs = []
+        self.waiting = [:]
+    }
+
+    func watchRoots() -> [String] {
+        guard let root = DesktopUnreadTaskWatcher.canonicalPath(self.reader.antigravityHome) else {
+            self.summaryDBPath = nil
+            self.summaryProtoPath = nil
+            self.annotationsPrefix = nil
+            self.brainPrefix = nil
+            self.conversationsPrefix = nil
+            return []
+        }
+        self.summaryDBPath = root + "/conversation_summaries.db"
+        self.summaryProtoPath = root + "/agyhub_summaries_proto.pb"
+        self.annotationsPrefix = root + "/annotations/"
+        self.brainPrefix = root + "/brain/"
+        self.conversationsPrefix = root + "/conversations/"
+        return [root]
+    }
+
+    func matchEvent(path: String) -> DesktopEventMatch {
+        if let summaryDB = self.summaryDBPath, path == summaryDB || path.hasPrefix(summaryDB + "-") {
+            return .full
+        }
+        if let summaryProto = self.summaryProtoPath, path == summaryProto {
+            return .full
+        }
+        if let annotations = self.annotationsPrefix,
+           path.hasPrefix(annotations) || path == String(annotations.dropLast())
+        {
+            return .full
+        }
+        if let conversations = self.conversationsPrefix,
+           path.hasPrefix(conversations) || path == String(conversations.dropLast())
+        {
+            return .full
+        }
+        if let brain = self.brainPrefix, path.hasPrefix(brain) {
+            if path.hasSuffix("/transcript.jsonl")
+                || path.hasSuffix("/transcript_full.jsonl")
+                || path.hasSuffix("/.system_generated/swarm/members.json")
+                || (path.contains("/.system_generated/subagents/") && path.hasSuffix(".json"))
+            {
+                return .runningOnly
+            }
+        }
+        return .none
+    }
+
+    func handleEvent(_ match: DesktopEventMatch) {
+        guard self.isEnabled else { return }
+        switch match {
+        case .none:
+            break
+        case .runningOnly, .full:
+            self.recountFull()
+        }
+    }
+
+    func handleExternalBackgroundChange() {
+        guard self.isEnabled else { return }
+        self.recountFull()
+    }
+
+    func recountFull() {
+        guard self.isEnabled else { return }
+        let (sessions, annotations, subagents, swarms, needsRetry) = self.reader.antigravitySessions(
+            reusingSessions: self.tracker.sessions,
+            reusingAnnotations: self.annotations,
+            reusingSubagents: self.subagentCache,
+            reusingSwarms: self.swarmCache)
+        self.annotations = annotations
+        self.subagentCache = subagents
+        self.swarmCache = swarms
+        self.watchStateFiles()
+        self.recount(sessions: sessions)
+        if needsRetry {
+            self.scheduleRetry()
+        }
+    }
+
+    func recountPeriodic() {
+        self.recountFull()
+    }
+
+    func setAppActive(_ isActive: Bool) {
+        guard isActive != self.isAppActive else { return }
+        self.isAppActive = isActive
+        if isActive, self.isEnabled {
+            self.recountFull()
+        }
+    }
+
+    func markViewed(id: String, at date: Date) {
+        guard self.isEnabled else { return }
+        self.tracker.markViewed(id: id, at: date)
+        self.saveTracker()
+        self.recountFull()
+    }
+
+    private func watchStateFiles() {
+        let candidates = [
+            self.reader.antigravityHome.appendingPathComponent("conversation_summaries.db").path,
+            self.reader.antigravityHome.appendingPathComponent("conversation_summaries.db-wal").path,
+            self.reader.antigravityHome.appendingPathComponent("agyhub_summaries_proto.pb").path,
+        ]
+        self.stateFiles.watch(Set(candidates.filter { FileManager.default.fileExists(atPath: $0) }))
+    }
+
+    private func scheduleAppendRecount() {
+        guard self.isEnabled, !self.appendRecountScheduled else { return }
+        self.appendRecountScheduled = true
+        let token = self.generation
+        self.queue.asyncAfter(deadline: .now() + DesktopUnreadTaskWatcher.appendCoalescingDelay) { [weak self] in
+            guard let self, self.isEnabled, self.generation == token else { return }
+            self.appendRecountScheduled = false
+            self.recountFull()
+        }
+    }
+
+    private func scheduleStateRecount() {
+        guard self.isEnabled, !self.stateRecountScheduled else { return }
+        self.stateRecountScheduled = true
+        let token = self.generation
+        self.queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self, self.isEnabled, self.generation == token else { return }
+            self.stateRecountScheduled = false
+            self.recountFull()
+        }
+    }
+
+    private func scheduleRetry() {
+        guard self.isEnabled, !self.retryScheduled else { return }
+        self.retryScheduled = true
+        let token = self.generation
+        self.queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, self.isEnabled, self.generation == token else { return }
+            self.retryScheduled = false
+            self.recountFull()
+        }
+    }
+
+    private func recount(sessions: [String: AntigravitySessionSnapshot]) {
+        let now = Date()
+        let (running, waiting, watchedTranscripts) = self.runningTasks(sessions, now: now)
+        let foregroundIDs = Set(running.filter { !$0.isInBackground }.map(\.id))
+        var unreadIDs = self.tracker.update(
+            sessions: sessions,
+            foregroundRunningIDs: foregroundIDs,
+            waiting: Set(waiting.keys),
+            isAntigravityActive: self.isAppActive,
+            now: now)
+        for id in Array(unreadIDs) where waiting[id] == nil && sessions[id]?.markedAsUnread != true {
+            if self.reader.antigravityIsLastStepCancelled(conversationID: id) {
+                self.tracker.markCancelledViewed(
+                    id: id,
+                    lastModifiedSeconds: sessions[id]?.lastModifiedSeconds ?? 0)
+                unreadIDs.remove(id)
+            }
+        }
+        let watchedPaths = Set(watchedTranscripts.values.map(\.path))
+        self.transcripts.watch(watchedPaths)
+        self.activities.forget(except: watchedPaths)
+        self.runningIDs = Set(running.map(\.id))
+        self.backgroundIDs = Set(running.filter(\.isInBackground).map(\.id))
+        self.waiting = waiting
+        self.publish(
+            .antigravity,
+            self.unreadTasks(unreadIDs, waiting: waiting, sessions: sessions),
+            Set(sessions.filter { !$0.value.isArchived }.keys),
+            self.tracker.state.focusChanges)
+        self.publishRunning(.antigravity, running)
+        self.saveTracker()
+    }
+
+    private func runningTasks(
+        _ sessions: [String: AntigravitySessionSnapshot],
+        now: Date) -> (tasks: [DesktopRunningTask], waiting: [String: String], transcripts: [String: URL])
+    {
+        var waiting: [String: String] = [:]
+        var watchedTranscripts: [String: URL] = [:]
+        let externalBackground = ExternalBackgroundTaskReader(directory: self.reader.backgroundTasksDirectory)
+            .tasks(platform: TokenPlatform.antigravity.rawValue, now: now)
+        self.launch = self.reader.antigravityLaunch(reusing: self.launch)
+        let antigravityLaunchedAt = self.launch?.startedAt
+        let isAppRunning = antigravityLaunchedAt != nil
+
+        let tasks = sessions.compactMap { id, session -> DesktopRunningTask? in
+            guard !session.isArchived else { return nil }
+            let externalTask = externalBackground[id].map { task in
+                DesktopRunningTask(
+                    platform: .antigravity,
+                    id: id,
+                    title: session.title ?? task.name,
+                    startedAt: task.startedAt,
+                    activity: task.activity,
+                    isInBackground: true,
+                    isInterrupted: task.isInterrupted)
+            }
+            guard isAppRunning, !session.isKilled else {
+                return externalTask
+            }
+            let wantsStatusCheck = session.hasActiveRunStatus
+                || session.hasActiveDelegation
+                || session.notFullyIdle
+                || self.waiting[id] != nil
+                || self.backgroundIDs.contains(id)
+                || session.lastModifiedAt.map({ now.timeIntervalSince($0) < 6 * 60 * 60 }) == true
+            guard wantsStatusCheck else {
+                return externalTask
+            }
+
+            var rootTranscript: URL?
+            var rootTranscriptSize: UInt64?
+            var rootTranscriptModifiedAt: Date?
+            var rootTranscriptActivity: String?
+            if let transcript = self.reader.antigravityTranscriptURL(conversationID: id),
+               let attributes = try? FileManager.default.attributesOfItem(atPath: transcript.path),
+               let size = (attributes[.size] as? NSNumber)?.uint64Value,
+               let modifiedAt = attributes[.modificationDate] as? Date
+            {
+                rootTranscript = transcript
+                rootTranscriptSize = size
+                rootTranscriptModifiedAt = modifiedAt
+                if session.hasActiveRunStatus
+                    || session.hasActiveDelegation
+                    || session.notFullyIdle
+                    || self.backgroundIDs.contains(id)
+                    || now.timeIntervalSince(modifiedAt) < DesktopRunningTaskLiveness.quietLimit
+                {
+                    watchedTranscripts[id] = transcript
+                }
+                if session.hasActiveRunStatus,
+                   let candidate = self.turns.antigravityWaitingQuestion(
+                       transcript: transcript,
+                       size: size,
+                       modifiedAt: modifiedAt),
+                   self.reader.antigravityIsStepWaiting(
+                       conversationID: id,
+                       stepIndices: candidate.pendingStepIndices,
+                       after: candidate.responseStepIndex)
+                {
+                    waiting[id] = candidate.question
+                    return externalTask
+                }
+                if session.hasActiveRunStatus || session.notFullyIdle {
+                    rootTranscriptActivity = self.activities.activity(in: transcript, size: size)
+                }
+            }
+
+            // (a) Active foreground execution: root turn active OR active
+            // non-auxiliary delegation (`browser`, `research`/`self` subagents,
+            // or `swarm` workers including handoff).
+            var delegationActivity: String?
+            var latestDelegationAt: Date = session.delegation?.lastModifiedAt ?? .distantPast
+            if let delegation = session.delegation, !delegation.activeChildren.isEmpty {
+                delegationActivity = self.resolveDelegationActivity(
+                    delegation,
+                    watchedTranscripts: &watchedTranscripts,
+                    latestActivityAt: &latestDelegationAt)
+            }
+
+            let latestRootAt = max(
+                session.lastModifiedAt ?? .distantPast,
+                rootTranscriptModifiedAt ?? .distantPast)
+            let isRootForeground = session.hasActiveRunStatus
+                && now.timeIntervalSince(latestRootAt) < DesktopRunningTaskLiveness.quietLimit
+            let isDelegationForeground = session.hasActiveDelegation
+                && now.timeIntervalSince(max(latestDelegationAt, latestRootAt)) < DesktopRunningTaskLiveness.quietLimit
+
+            if isRootForeground || isDelegationForeground {
+                let activity = if isRootForeground {
+                    rootTranscriptActivity ?? delegationActivity
+                } else {
+                    delegationActivity ?? rootTranscriptActivity
+                }
+                return DesktopRunningTask(
+                    platform: .antigravity,
+                    id: id,
+                    title: session.title,
+                    startedAt: session.lastUserInputAt
+                        ?? session.delegation?.startedAt
+                        ?? session.lastModifiedAt,
+                    activity: activity,
+                    isInBackground: false)
+            }
+
+            // (b) True background work: external background task snapshots OR
+            // root `conversations/<root>.db` `steps.status == 2` (NOT gated on
+            // `session.notFullyIdle` so root `IsDaemon: true` tasks stay visible).
+            let runningStepIndices = self.reader.antigravityRunningStepIndices(conversationID: id)
+            var rootBackgroundTask: (startedAt: Date, activity: String?)?
+            if let activeStepIndices = runningStepIndices,
+               !activeStepIndices.isEmpty,
+               let antigravityLaunchedAt,
+               let rootTranscript,
+               let rootTranscriptSize
+            {
+                watchedTranscripts[id] = rootTranscript
+                rootBackgroundTask = self.activities.runningBackgroundTasks(
+                    in: rootTranscript,
+                    size: rootTranscriptSize,
+                    activeStepIndices: activeStepIndices,
+                    after: antigravityLaunchedAt)
+            }
+
+            if let rootBackgroundTask {
+                let combinedStartedAt = externalTask?.startedAt.map { min($0, rootBackgroundTask.startedAt) }
+                    ?? rootBackgroundTask.startedAt
+                let activities = [rootBackgroundTask.activity, externalTask?.activity].compactMap { $0 }
+                return DesktopRunningTask(
+                    platform: .antigravity,
+                    id: id,
+                    title: session.title,
+                    startedAt: combinedStartedAt,
+                    activity: activities.isEmpty ? nil : activities.joined(separator: " · "),
+                    isInBackground: true,
+                    isInterrupted: false)
+            }
+
+            if let externalTask {
+                return externalTask
+            }
+
+            // Fallback only when `conversations/<root>.db` could not be opened
+            // and `notFullyIdle` comes from the root itself rather than a child.
+            if runningStepIndices == nil, session.notFullyIdle, !session.hasAnyActiveChild {
+                return DesktopRunningTask(
+                    platform: .antigravity,
+                    id: id,
+                    title: session.title,
+                    startedAt: session.lastUserInputAt ?? session.lastModifiedAt,
+                    activity: rootTranscriptActivity,
+                    isInBackground: true)
+            }
+
+            return nil
+        }.sorted {
+            ($0.startedAt ?? .distantPast, $0.id) > ($1.startedAt ?? .distantPast, $1.id)
+        }
+        return (tasks, waiting, watchedTranscripts)
+    }
+
+    private func resolveDelegationActivity(
+        _ delegation: AntigravityDelegationSummary,
+        watchedTranscripts: inout [String: URL],
+        latestActivityAt: inout Date) -> String?
+    {
+        var childTranscriptActivities: [String: String] = [:]
+        for child in delegation.activeChildren {
+            guard let childID = child.conversationID,
+                  let url = self.reader.antigravityTranscriptURL(conversationID: childID),
+                  let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let size = (attributes[.size] as? NSNumber)?.uint64Value,
+                  let modifiedAt = attributes[.modificationDate] as? Date
+            else {
+                continue
+            }
+            watchedTranscripts[childID] = url
+            if modifiedAt > latestActivityAt {
+                latestActivityAt = modifiedAt
+            }
+            if let activity = self.activities.activity(in: url, size: size) {
+                childTranscriptActivities[childID] = activity
+            }
+        }
+
+        if delegation.isSwarm {
+            let swarmWorkers = delegation.activeChildren.filter { $0.kind == .swarmWorker }
+            let names = swarmWorkers.compactMap(\.label)
+            let activeCount = swarmWorkers.count
+            let totalCount = max(delegation.totalSwarmWorkers, activeCount)
+            if names.isEmpty {
+                return "Swarm (\(activeCount)/\(totalCount))"
+            }
+            return "Swarm (\(activeCount)/\(totalCount)) · \(names.joined(separator: ", "))"
+        }
+
+        if delegation.activeChildren.count == 1, let child = delegation.activeChildren.first {
+            let liveActivity = child.conversationID.flatMap { childTranscriptActivities[$0] }
+            return Self.formatSingleSubagentSubtitle(child: child, liveActivity: liveActivity)
+        }
+
+        let parts = delegation.activeChildren.map { child in
+            let liveActivity = child.conversationID.flatMap { childTranscriptActivities[$0] }
+            return Self.formatCompactSubagentSubtitle(child: child, liveActivity: liveActivity)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private static func formatSingleSubagentSubtitle(
+        child: AntigravityDelegatedChild,
+        liveActivity: String?) -> String
+    {
+        switch child.kind {
+        case .browser:
+            let detail = Self.strippingPrefix("Browser · ", from: liveActivity ?? child.label)
+            return detail.map { "Browser · \($0)" } ?? "Browser"
+        case .subagent, .swarmWorker:
+            let role = Self.strippingPrefix("Subagent · ", from: child.label) ?? "agent"
+            let cleanLive = Self.strippingPrefix("Subagent · ", from: liveActivity)
+            if let cleanLive, cleanLive != role {
+                return "Subagent · \(role) · \(cleanLive)"
+            }
+            return "Subagent · \(role)"
+        }
+    }
+
+    private static func formatCompactSubagentSubtitle(
+        child: AntigravityDelegatedChild,
+        liveActivity: String?) -> String
+    {
+        switch child.kind {
+        case .browser:
+            let detail = Self.strippingPrefix("Browser · ", from: child.label ?? liveActivity)
+            return detail.map { "Browser · \($0)" } ?? "Browser"
+        case .subagent, .swarmWorker:
+            let role = Self.strippingPrefix("Subagent · ", from: child.label) ?? "agent"
+            return "Subagent · \(role)"
+        }
+    }
+
+    private static func strippingPrefix(_ prefix: String, from value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty
+        else {
+            return nil
+        }
+        if trimmed.hasPrefix(prefix) {
+            let rest = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return rest.isEmpty ? nil : rest
+        }
+        return trimmed
+    }
+
+    private func unreadTasks(
+        _ ids: Set<String>,
+        waiting: [String: String],
+        sessions: [String: AntigravitySessionSnapshot]) -> [DesktopUnreadTask]
+    {
+        ids.compactMap { id -> DesktopUnreadTask? in
+            guard let session = sessions[id] else { return nil }
+            let turn = self.reader.antigravityTranscriptURL(conversationID: id).map {
+                self.turns.antigravityTurn(transcriptURL: $0, fallbackPreview: session.preview)
+            }
+            return DesktopUnreadTask(
+                platform: .antigravity,
+                id: id,
+                title: session.title,
+                prompt: turn?.prompt,
+                reply: turn?.reply,
+                askQuestion: waiting[id],
+                turnDuration: turn?.duration,
+                workspacePath: session.workspacePath,
+                updatedAt: session.lastModifiedAt)
+        }.sorted {
+            ($0.updatedAt ?? .distantPast, $0.id) > ($1.updatedAt ?? .distantPast, $1.id)
+        }
+    }
+
+    private func restoreTrackerIfNeeded() {
+        guard !self.hasRestoredTracker else { return }
+        self.hasRestoredTracker = true
+        guard let url = self.stateURL,
+              let data = try? Data(contentsOf: url),
+              let state = try? JSONDecoder().decode(AntigravityUnreadTracker.State.self, from: data)
+        else {
+            return
+        }
+        self.tracker = AntigravityUnreadTracker(restoring: state)
+        self.savedTrackerState = state
+    }
+
+    private func saveTracker() {
+        guard let url = self.stateURL,
+              self.tracker.state != self.savedTrackerState
+        else {
+            return
+        }
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try JSONEncoder().encode(self.tracker.state).write(to: url, options: [.atomic])
+            self.savedTrackerState = self.tracker.state
+        } catch {
+            NSLog("TokenBar could not save the Antigravity unread state: %@", String(describing: error))
+        }
+    }
+}

@@ -135,9 +135,29 @@ struct AgySession {
     killed: bool,
     active_status: bool,
     not_fully_idle: bool,
-    background_subagents: bool,
-    subagent_activity: Option<String>,
-    subagent_started_ms: Option<i64>,
+    has_active_delegation: bool,
+    delegation_activity: Option<String>,
+    delegation_started_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AgySubagentMeta {
+    type_name: Option<String>,
+    role: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AgySwarmMember {
+    conversation_id: String,
+    role: String,
+    last_read_seq: i64,
+    last_nudged_seq: i64,
+    killed: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AgySwarmManifest {
+    members: BTreeMap<String, AgySwarmMember>,
 }
 
 impl AgySession {
@@ -541,6 +561,7 @@ struct PersistedState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileStamp {
     modified_ms: i64,
+    modified_ns: u32,
     len: u64,
 }
 
@@ -590,6 +611,9 @@ pub struct DesktopTaskMonitor {
     pbtxt_cache: HashMap<PathBuf, (FileStamp, PbtxtAnnotation)>,
     agy_turns: HashMap<PathBuf, AgyTurnProgress>,
     agy_backgrounds: HashMap<PathBuf, AgyBackgroundProgress>,
+    agy_background_ids: HashSet<String>,
+    agy_subagent_cache: HashMap<PathBuf, (FileStamp, AgySubagentMeta)>,
+    agy_swarm_cache: HashMap<PathBuf, (FileStamp, AgySwarmManifest)>,
     codex_turns: HashMap<PathBuf, CodexTurnProgress>,
     codex_previews: HashMap<PathBuf, (FileStamp, CodexPreview)>,
     codex_unread_cache: Option<(PathBuf, FileStamp, HashSet<String>)>,
@@ -634,6 +658,9 @@ impl DesktopTaskMonitor {
             pbtxt_cache: HashMap::new(),
             agy_turns: HashMap::new(),
             agy_backgrounds: HashMap::new(),
+            agy_background_ids: HashSet::new(),
+            agy_subagent_cache: HashMap::new(),
+            agy_swarm_cache: HashMap::new(),
             codex_turns: HashMap::new(),
             codex_previews: HashMap::new(),
             codex_unread_cache: None,
@@ -1052,22 +1079,37 @@ impl DesktopTaskMonitor {
         root: &Path,
         now_ms: i64,
     ) -> Option<(Vec<DesktopUnreadTask>, HashSet<String>, Vec<DesktopRunningTask>)> {
-        let sessions = self.read_antigravity_sessions(root)?;
+        let mut followed = HashSet::new();
+        let sessions = self.read_antigravity_sessions(root, now_ms, &mut followed)?;
         let brain = root.join("brain");
         let app = self.app("antigravity");
+        let external_bg = if app.running {
+            self.read_external_background_tasks(root, "antigravity", now_ms)
+        } else {
+            HashMap::new()
+        };
         let mut running = Vec::new();
         let mut foreground_ids = HashSet::new();
         let mut waiting = HashSet::new();
-        let mut followed = HashSet::new();
+        let mut next_background_ids = HashSet::new();
 
         for session in sessions.values() {
             if session.archived || session.killed || !app.running {
                 continue;
             }
+            let external_task = external_bg.get(&session.id);
+            let modified_since_launch = app.launched_at_ms.is_some_and(|launched| {
+                session
+                    .last_modified_ms
+                    .is_some_and(|m| m >= launched.saturating_sub(60_000))
+            });
             let wants_status_check = session.active_status
+                || session.has_active_delegation
                 || session.not_fully_idle
-                || session.background_subagents
+                || external_task.is_some()
+                || self.agy_background_ids.contains(&session.id)
                 || self.agy.waiting.contains(&session.id)
+                || modified_since_launch
                 || session
                     .last_modified_ms
                     .is_some_and(|m| now_ms - m < STATUS_CHECK_WINDOW_MS);
@@ -1076,55 +1118,100 @@ impl DesktopTaskMonitor {
             }
             let transcript = agy_transcript(&brain, &session.id);
             let stamp = file_stamp(&transcript);
+            let title = session_title(session.title.as_deref(), session.preview.as_deref(), "Antigravity 会话");
+            let workspace_label = session
+                .workspace_path
+                .as_deref()
+                .and_then(workspace_basename)
+                .map(str::to_string);
             let mut activity = None;
-            let mut background_task = None;
             if let Some(stamp) = &stamp {
                 followed.insert(transcript.clone());
                 let turn = self.agy_turn(&transcript, stamp.len);
                 if session.active_status && turn.waiting {
                     waiting.insert(session.id.clone());
+                    if let Some((ext_started, ext_step)) = external_task {
+                        next_background_ids.insert(session.id.clone());
+                        running.push(DesktopRunningTask {
+                            id: session.id.clone(),
+                            platform: "antigravity".into(),
+                            title,
+                            workspace_path: session.workspace_path.clone(),
+                            workspace_label,
+                            started_at_ms: *ext_started,
+                            current_step: (!ext_step.is_empty()).then(|| ext_step.clone()),
+                            is_background: true,
+                        });
+                    }
                     continue;
                 }
-                if session.active_status
-                    || session.not_fully_idle
-                    || session.background_subagents
-                {
+                if session.active_status || session.has_active_delegation {
                     activity = turn.activity();
                 }
-                if session.not_fully_idle {
-                    if let Some(launched) = app.launched_at_ms {
-                        background_task = self.agy_background(&transcript, stamp.len, launched);
-                    }
-                }
             }
+
             let latest_activity = session
                 .last_modified_ms
                 .unwrap_or(0)
                 .max(stamp.as_ref().map_or(0, |s| s.modified_ms));
-            let title = session_title(session.title.as_deref(), session.preview.as_deref(), "Antigravity 会话");
-            let workspace_label = session.workspace_path.as_deref().and_then(workspace_basename).map(str::to_string);
-            if session.active_status && now_ms - latest_activity < QUIET_LIMIT_MS {
+            let root_running = session.active_status && now_ms - latest_activity < QUIET_LIMIT_MS;
+            if root_running || session.has_active_delegation {
                 foreground_ids.insert(session.id.clone());
+                let current_step = if root_running {
+                    activity.or_else(|| session.delegation_activity.clone())
+                } else {
+                    session.delegation_activity.clone().or(activity)
+                };
                 running.push(DesktopRunningTask {
                     id: session.id.clone(),
                     platform: "antigravity".into(),
                     title,
                     workspace_path: session.workspace_path.clone(),
                     workspace_label,
-                    started_at_ms: session.last_user_input_ms.or(session.last_modified_ms).unwrap_or(now_ms),
-                    current_step: activity.or_else(|| session.subagent_activity.clone()),
+                    started_at_ms: session
+                        .last_user_input_ms
+                        .or(session.delegation_started_ms)
+                        .or(session.last_modified_ms)
+                        .unwrap_or(now_ms),
+                    current_step,
                     is_background: false,
                 });
-            } else if session.not_fully_idle || session.background_subagents {
-                let mut parts: Vec<String> = Vec::new();
-                if let Some(sub) = &session.subagent_activity {
-                    parts.push(sub.clone());
+                continue;
+            }
+
+            // Do not gate behind `session.not_fully_idle`: `IsDaemon: true` tasks set
+            // `not_fully_idle = 0` on the summary row while keeping `steps.status = 2`.
+            let db_running_steps = self.read_agy_running_steps(root, &session.id);
+            let db_background = if db_running_steps.is_empty() {
+                None
+            } else {
+                if stamp.is_some() {
+                    followed.insert(transcript.clone());
                 }
-                if let Some(bg) = background_task.as_ref().and_then(|b| b.1.clone()) {
-                    parts.push(bg);
-                } else if session.subagent_activity.is_none() {
-                    if let Some(a) = &activity {
-                        parts.push(a.clone());
+                self.agy_background_for_steps(
+                    &transcript,
+                    stamp.as_ref().map_or(0, |s| s.len),
+                    &db_running_steps,
+                    session.last_modified_ms,
+                    app.launched_at_ms,
+                )
+            };
+            if external_task.is_some() || db_background.is_some() {
+                next_background_ids.insert(session.id.clone());
+                let mut started_candidates = Vec::new();
+                let mut parts: Vec<String> = Vec::new();
+                if let Some((ext_started, ext_step)) = external_task {
+                    started_candidates.push(*ext_started);
+                    if !ext_step.is_empty() {
+                        parts.push(ext_step.clone());
+                    }
+                }
+                if let Some((bg_started, bg_step)) = db_background {
+                    started_candidates.push(bg_started);
+                    if let Some(bg_step) = bg_step {
+                        if !parts.contains(&bg_step) {
+                            parts.push(bg_step);
+                        }
                     }
                 }
                 running.push(DesktopRunningTask {
@@ -1133,10 +1220,9 @@ impl DesktopTaskMonitor {
                     title,
                     workspace_path: session.workspace_path.clone(),
                     workspace_label,
-                    started_at_ms: background_task
-                        .as_ref()
-                        .map(|b| b.0)
-                        .or(session.subagent_started_ms)
+                    started_at_ms: started_candidates
+                        .into_iter()
+                        .min()
                         .or(session.last_user_input_ms)
                         .or(session.last_modified_ms)
                         .unwrap_or(now_ms),
@@ -1145,6 +1231,7 @@ impl DesktopTaskMonitor {
                 });
             }
         }
+        self.agy_background_ids = next_background_ids;
 
         let active = self.was_active_since("antigravity", self.previous.generated_at_ms);
         let unread_ids = self.agy.update(&sessions, &foreground_ids, &waiting, active, now_ms);
@@ -1222,41 +1309,323 @@ impl DesktopTaskMonitor {
         progress.turn
     }
 
-    fn agy_background(&mut self, path: &Path, len: u64, cutoff_ms: i64) -> Option<(i64, Option<String>)> {
-        let known = self
-            .agy_backgrounds
-            .get(path)
-            .filter(|k| k.offset <= len)
-            .cloned()
-            .unwrap_or_else(|| AgyBackgroundProgress {
-                offset: len.saturating_sub(MAX_SCAN_BYTES),
-                ..AgyBackgroundProgress::default()
-            });
-        let known = if known.offset < len {
-            advance_lines(path, known.offset, len, known, |progress, line| progress.apply(line))
+    fn agy_background_for_steps(
+        &mut self,
+        path: &Path,
+        len: u64,
+        db_running_steps: &BTreeMap<i64, Option<i64>>,
+        fallback_started_ms: Option<i64>,
+        launched_at_ms: Option<i64>,
+    ) -> Option<(i64, Option<String>)> {
+        let progress = if len > 0 {
+            let known = self
+                .agy_backgrounds
+                .get(path)
+                .filter(|k| k.offset <= len)
+                .cloned()
+                .unwrap_or_else(|| AgyBackgroundProgress {
+                    offset: len.saturating_sub(MAX_SCAN_BYTES),
+                    ..AgyBackgroundProgress::default()
+                });
+            let next = if known.offset < len {
+                advance_lines(path, known.offset, len, known, |p, line| p.apply(line))
+            } else {
+                known
+            };
+            self.agy_backgrounds.insert(path.to_path_buf(), next.clone());
+            Some(next)
         } else {
-            known
+            None
         };
-        self.agy_backgrounds.insert(path.to_path_buf(), known.clone());
-        let mut running: Vec<&AgyBackgroundTask> =
-            known.pending.values().filter(|t| t.started_ms > cutoff_ms).collect();
-        running.sort_by_key(|t| t.started_ms);
-        let first = running.first()?;
-        let activities: Vec<String> = running.iter().filter_map(|t| t.activity.clone()).collect();
-        Some((first.started_ms, (!activities.is_empty()).then(|| activities.join(" · "))))
+
+        let mut min_started: Option<i64> = None;
+        let mut activities: Vec<String> = Vec::new();
+        for (&step_idx, &db_started_ms) in db_running_steps {
+            let step_info = progress.as_ref().and_then(|p| p.steps.get(&step_idx));
+            let Some(started_ms) = step_info
+                .and_then(|s| s.started_ms)
+                .or(db_started_ms)
+                .or(fallback_started_ms)
+            else {
+                continue;
+            };
+            if launched_at_ms.is_some_and(|launched| started_ms <= launched) {
+                continue;
+            }
+            min_started = Some(min_started.map_or(started_ms, |cur| cur.min(started_ms)));
+            if let Some(act) = step_info.and_then(AgyBackgroundStep::activity) {
+                if !activities.contains(&act) {
+                    activities.push(act);
+                }
+            }
+        }
+        let started_ms = min_started?;
+        Some((started_ms, (!activities.is_empty()).then(|| activities.join(" · "))))
     }
 
-    fn read_antigravity_sessions(&mut self, root: &Path) -> Option<HashMap<String, AgySession>> {
+    fn read_agy_running_steps(&self, root: &Path, id: &str) -> BTreeMap<i64, Option<i64>> {
+        if !is_safe_agy_id(id) {
+            return BTreeMap::new();
+        }
+        let db_path = root.join("conversations").join(format!("{id}.db"));
+        if !db_path.is_file() {
+            return BTreeMap::new();
+        }
+        let mut running = BTreeMap::new();
+        if let Some(conn) = open_sqlite_readonly(&db_path) {
+            let cols = column_names(&conn, "steps");
+            if cols.contains("idx") && cols.contains("status") {
+                let sql = if cols.contains("metadata") {
+                    "SELECT idx, metadata FROM steps WHERE status = 2 ORDER BY idx"
+                } else {
+                    "SELECT idx, NULL FROM steps WHERE status = 2 ORDER BY idx"
+                };
+                if let Ok(mut stmt) = conn.prepare(sql) {
+                    if let Ok(rows) = stmt.query_map([], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, Option<Vec<u8>>>(1)?,
+                        ))
+                    }) {
+                        for (idx, metadata) in rows.flatten() {
+                            let started_ms = metadata
+                                .as_deref()
+                                .and_then(crate::antigravity::step_started_at_ms);
+                            running.insert(idx, started_ms);
+                        }
+                    }
+                }
+            }
+        }
+        running
+    }
+
+    fn external_background_tasks_dir(&self, root: &Path) -> Option<PathBuf> {
+        let local = root.join("background-tasks");
+        if local.is_dir() {
+            return Some(local);
+        }
+        let state_path = self.state_path.as_ref()?;
+        if let Some(dir) = std::env::var_os("TOKENBAR_BACKGROUND_TASKS_DIR").filter(|s| !s.is_empty()) {
+            let path = PathBuf::from(dir);
+            if path.is_dir() {
+                return Some(path);
+            }
+        }
+        if let Some(sibling) = state_path.parent().map(|p| p.join("background-tasks")) {
+            if sibling.is_dir() {
+                return Some(sibling);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(appdata) = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA")) {
+            let path = PathBuf::from(appdata).join("TokenBar/background-tasks");
+            if path.is_dir() {
+                return Some(path);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(home) = std::env::var_os("HOME") {
+            let path = PathBuf::from(home).join("Library/Application Support/TokenBar/background-tasks");
+            if path.is_dir() {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    fn read_external_background_tasks(
+        &self,
+        root: &Path,
+        platform: &str,
+        now_ms: i64,
+    ) -> HashMap<String, (i64, String)> {
+        let Some(dir) = self.external_background_tasks_dir(root) else {
+            return HashMap::new();
+        };
+        let Ok(entries) = fs::read_dir(dir) else {
+            return HashMap::new();
+        };
+        let mut grouped: HashMap<String, Vec<(i64, String, String)>> = HashMap::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > 64 * 1024 {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(record) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            if record.get("schema_version").and_then(Value::as_i64) != Some(1)
+                || record.get("platform").and_then(Value::as_str) != Some(platform)
+            {
+                continue;
+            }
+            let Some(thread_id) = record
+                .get("thread_id")
+                .and_then(Value::as_str)
+                .filter(|id| is_safe_agy_id(id))
+            else {
+                continue;
+            };
+            let Some(task_id) = record
+                .get("task_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            let Some(name) = record
+                .get("name")
+                .and_then(Value::as_str)
+                .and_then(flattened)
+            else {
+                continue;
+            };
+            let status = record.get("status").and_then(Value::as_str).unwrap_or("");
+            if !matches!(status, "starting" | "running") {
+                continue;
+            }
+            let Some(created_ms) = record
+                .get("created_at")
+                .and_then(Value::as_str)
+                .and_then(parse_timestamp_ms)
+            else {
+                continue;
+            };
+            if now_ms - created_ms >= HOLD_LIMIT_MS {
+                continue;
+            }
+            let started_ms = record
+                .get("started_at")
+                .and_then(Value::as_str)
+                .and_then(parse_timestamp_ms)
+                .unwrap_or(created_ms);
+            let activity = record
+                .get("activity")
+                .and_then(Value::as_str)
+                .and_then(flattened)
+                .unwrap_or(name);
+            grouped
+                .entry(thread_id.to_string())
+                .or_default()
+                .push((started_ms, task_id.to_string(), activity));
+        }
+        grouped
+            .into_iter()
+            .map(|(thread_id, mut tasks)| {
+                tasks.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let started_ms = tasks[0].0;
+                let mut labels: Vec<String> = Vec::new();
+                for (_, _, label) in tasks {
+                    if !labels.contains(&label) {
+                        labels.push(label);
+                    }
+                }
+                (thread_id, (started_ms, labels.join(" · ")))
+            })
+            .collect()
+    }
+
+    fn read_agy_subagent_cached(&mut self, path: &Path) -> Option<AgySubagentMeta> {
+        let Some(stamp) = file_stamp(path) else {
+            self.agy_subagent_cache.remove(path);
+            return None;
+        };
+        if let Some((cached_stamp, cached)) = self.agy_subagent_cache.get(path) {
+            if cached_stamp == &stamp {
+                return Some(cached.clone());
+            }
+        }
+        if stamp.len > 64 * 1024 {
+            return None;
+        }
+        let bytes = fs::read(path).ok()?;
+        let val: Value = serde_json::from_slice(&bytes).ok()?;
+        let desc = val.get("subagentDescriptor");
+        let parsed = AgySubagentMeta {
+            type_name: desc
+                .and_then(|d| d.get("typeName"))
+                .and_then(Value::as_str)
+                .and_then(flattened),
+            role: desc
+                .and_then(|d| d.get("role"))
+                .and_then(Value::as_str)
+                .and_then(flattened),
+        };
+        self.agy_subagent_cache
+            .insert(path.to_path_buf(), (stamp, parsed.clone()));
+        Some(parsed)
+    }
+
+    fn read_agy_swarm_cached(&mut self, path: &Path) -> Option<(FileStamp, AgySwarmManifest)> {
+        let Some(stamp) = file_stamp(path) else {
+            self.agy_swarm_cache.remove(path);
+            return None;
+        };
+        if let Some((cached_stamp, cached)) = self.agy_swarm_cache.get(path) {
+            if cached_stamp == &stamp {
+                return Some((stamp, cached.clone()));
+            }
+        }
+        if stamp.len > 256 * 1024 {
+            return None;
+        }
+        let bytes = fs::read(path).ok()?;
+        let val: Value = serde_json::from_slice(&bytes).ok()?;
+        let mut members = BTreeMap::new();
+        if let Some(map) = val.get("members").and_then(Value::as_object) {
+            for (name, item) in map {
+                let Some(conv_id) = item
+                    .get("conversation_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                members.insert(
+                    name.trim().to_string(),
+                    AgySwarmMember {
+                        conversation_id: conv_id.to_string(),
+                        role: item
+                            .get("role")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string(),
+                        last_read_seq: item.get("last_read_seq").and_then(Value::as_i64).unwrap_or(0),
+                        last_nudged_seq: item.get("last_nudged_seq").and_then(Value::as_i64).unwrap_or(0),
+                        killed: item.get("killed").and_then(Value::as_bool).unwrap_or(false),
+                    },
+                );
+            }
+        }
+        let manifest = AgySwarmManifest { members };
+        self.agy_swarm_cache
+            .insert(path.to_path_buf(), (stamp.clone(), manifest.clone()));
+        Some((stamp, manifest))
+    }
+
+    fn read_antigravity_sessions(
+        &mut self,
+        root: &Path,
+        now_ms: i64,
+        followed: &mut HashSet<PathBuf>,
+    ) -> Option<HashMap<String, AgySession>> {
         let db_path = root.join("conversation_summaries.db");
         if !db_path.is_file() {
             return None;
         }
-        let conn = Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .ok()?;
-        let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
+        let conn = open_sqlite_readonly(&db_path)?;
         let columns = column_names(&conn, "conversation_summaries");
         if !columns.contains("conversation_id") {
             return None;
@@ -1269,6 +1638,31 @@ impl DesktopTaskMonitor {
         {
             if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
                 archived_ids.extend(rows.flatten());
+            }
+        }
+
+        let mut extra_parents: HashMap<String, String> = HashMap::new();
+        let parent_cols = column_names(&conn, "conversation_parents");
+        if parent_cols.contains("conversation_id") && parent_cols.contains("parent_id") {
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT conversation_id, parent_id FROM conversation_parents")
+            {
+                if let Ok(rows) = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                }) {
+                    for (child_id, parent_id) in rows.flatten() {
+                        let Some(child_id) = child_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+                            continue;
+                        };
+                        let Some(parent_id) = parent_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+                            continue;
+                        };
+                        extra_parents.insert(child_id, parent_id);
+                    }
+                }
             }
         }
 
@@ -1342,27 +1736,110 @@ impl DesktopTaskMonitor {
             .ok()?;
         let raws: BTreeMap<String, Raw> = rows.flatten().map(|r| (r.id.clone(), r)).collect();
 
-        let mut bg_subagents = HashSet::new();
-        let mut activities: HashMap<String, Vec<String>> = HashMap::new();
-        let mut sub_started: HashMap<String, i64> = HashMap::new();
-        for row in raws.values().filter(|r| r.parent_id.is_some() && !r.killed) {
+        let ancestors_of = |start_id: &str| -> Vec<String> {
+            let mut chain = Vec::new();
+            let mut visited = HashSet::new();
+            visited.insert(start_id.to_string());
+            let mut current = start_id;
+            for _ in 0..16 {
+                let next = raws
+                    .get(current)
+                    .and_then(|r| r.parent_id.as_deref())
+                    .or_else(|| extra_parents.get(current).map(String::as_str))
+                    .filter(|p| !p.is_empty());
+                let Some(parent) = next else {
+                    break;
+                };
+                if !visited.insert(parent.to_string()) {
+                    break;
+                }
+                chain.push(parent.to_string());
+                current = chain.last().map(String::as_str).unwrap_or("");
+            }
+            chain
+        };
+
+        let brain = root.join("brain");
+        let mut swarms: HashMap<String, (FileStamp, AgySwarmManifest)> = HashMap::new();
+        for row in raws.values() {
+            if row.parent_id.is_some()
+                || extra_parents.contains_key(&row.id)
+                || row.nesting_depth != 0
+                || !(row.step_count > 0 || row.active_status || row.not_fully_idle)
+            {
+                continue;
+            }
+            let members_path = brain.join(&row.id).join(".system_generated/swarm/members.json");
+            if let Some(swarm) = self.read_agy_swarm_cached(&members_path) {
+                swarms.insert(row.id.clone(), swarm);
+            }
+        }
+
+        struct ActiveChild {
+            id: String,
+            ancestors: Vec<String>,
+            agent_name: Option<String>,
+            title: Option<String>,
+            meta: AgySubagentMeta,
+            activity: Option<String>,
+        }
+
+        let mut active_descendant_ids: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut active_children: HashMap<String, Vec<ActiveChild>> = HashMap::new();
+        let mut delegation_started: HashMap<String, i64> = HashMap::new();
+
+        for row in raws.values() {
+            if row.killed || (row.parent_id.is_none() && !extra_parents.contains_key(&row.id)) {
+                continue;
+            }
+            if row.agent_name.as_deref().is_some_and(is_auxiliary_agy_agent) {
+                continue;
+            }
             if !(row.active_status || row.not_fully_idle) {
                 continue;
             }
-            let mut current = row.id.clone();
-            let mut hops = 0;
-            while let Some(parent) = raws.get(&current).and_then(|r| r.parent_id.clone()) {
-                if hops >= 16 {
-                    break;
-                }
-                current = parent;
-                hops += 1;
-            }
-            if current == row.id {
+            let ancestors = ancestors_of(&row.id);
+            let Some(root_id) = ancestors.last().cloned() else {
+                continue;
+            };
+            if root_id == row.id {
                 continue;
             }
-            bg_subagents.insert(current.clone());
-            let created_ms = (!row.id.contains('/') && !row.id.contains(".."))
+            let intermediate = &ancestors[..ancestors.len() - 1];
+            if intermediate.iter().any(|anc_id| {
+                raws.get(anc_id).is_some_and(|anc| {
+                    anc.killed || anc.agent_name.as_deref().is_some_and(is_auxiliary_agy_agent)
+                })
+            }) {
+                continue;
+            }
+            if let Some((_, swarm)) = swarms.get(&root_id) {
+                let blocked_by_swarm = swarm.members.iter().any(|(name, m)| {
+                    (m.conversation_id == row.id || intermediate.contains(&m.conversation_id))
+                        && (m.killed || m.role == "coordinator" || is_auxiliary_agy_agent(name))
+                });
+                if blocked_by_swarm {
+                    continue;
+                }
+            }
+
+            let child_transcript = agy_transcript(&brain, &row.id);
+            let child_stamp = file_stamp(&child_transcript);
+            let child_latest_ms = row
+                .last_modified_ms
+                .unwrap_or(0)
+                .max(child_stamp.as_ref().map_or(0, |s| s.modified_ms));
+            if child_latest_ms > 0 && now_ms - child_latest_ms >= QUIET_LIMIT_MS {
+                continue;
+            }
+
+            let desc_set = active_descendant_ids.entry(root_id.clone()).or_default();
+            desc_set.insert(row.id.clone());
+            for anc_id in intermediate {
+                desc_set.insert(anc_id.clone());
+            }
+
+            let created_ms = is_safe_agy_id(&row.id)
                 .then(|| root.join("conversations").join(format!("{}.db", row.id)))
                 .and_then(|p| fs::metadata(p).ok())
                 .and_then(|m| m.created().ok())
@@ -1370,22 +1847,97 @@ impl DesktopTaskMonitor {
                 .map(|d| d.as_millis() as i64)
                 .filter(|&ms| ms > 0);
             if let Some(started) = row.last_user_input_ms.or(created_ms).or(row.last_modified_ms) {
-                let entry = sub_started.entry(current.clone()).or_insert(started);
+                let entry = delegation_started.entry(root_id.clone()).or_insert(started);
                 *entry = (*entry).min(started);
             }
-            if let Some(label) = row.agent_name.clone().or_else(|| row.title.clone()) {
-                let text = format!("Subagent · {label}");
-                let list = activities.entry(current.clone()).or_default();
-                if !list.contains(&text) {
-                    list.push(text);
+
+            let child_activity = child_stamp.as_ref().and_then(|stamp| {
+                followed.insert(child_transcript.clone());
+                self.agy_turn(&child_transcript, stamp.len).activity()
+            });
+            let direct_parent = ancestors.first().map(String::as_str).unwrap_or(root_id.as_str());
+            let meta = is_safe_agy_id(&row.id)
+                .then(|| {
+                    let primary = brain
+                        .join(direct_parent)
+                        .join(".system_generated/subagents")
+                        .join(format!("{}.json", row.id));
+                    self.read_agy_subagent_cached(&primary).or_else(|| {
+                        if direct_parent == root_id {
+                            None
+                        } else {
+                            let fallback = brain
+                                .join(&root_id)
+                                .join(".system_generated/subagents")
+                                .join(format!("{}.json", row.id));
+                            self.read_agy_subagent_cached(&fallback)
+                        }
+                    })
+                })
+                .flatten()
+                .unwrap_or_default();
+
+            active_children.entry(root_id).or_default().push(ActiveChild {
+                id: row.id.clone(),
+                ancestors,
+                agent_name: row.agent_name.clone(),
+                title: row.title.clone(),
+                meta,
+                activity: child_activity,
+            });
+        }
+
+        let format_subagent = |child: &ActiveChild| -> String {
+            let is_browser = child
+                .meta
+                .type_name
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("browser"))
+                || child
+                    .agent_name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("browser"));
+            if is_browser {
+                let detail = child
+                    .activity
+                    .clone()
+                    .or_else(|| {
+                        child
+                            .meta
+                            .role
+                            .clone()
+                            .filter(|r| !r.eq_ignore_ascii_case("browser"))
+                    })
+                    .or_else(|| {
+                        child
+                            .title
+                            .clone()
+                            .filter(|t| !t.eq_ignore_ascii_case("browser"))
+                    });
+                match detail {
+                    Some(detail) => format!("Browser · {detail}"),
+                    None => "Browser".to_string(),
+                }
+            } else {
+                let role = child
+                    .meta
+                    .role
+                    .clone()
+                    .or_else(|| child.agent_name.clone())
+                    .or_else(|| child.title.clone())
+                    .unwrap_or_else(|| "subagent".to_string());
+                match child.activity.as_deref().filter(|a| *a != role) {
+                    Some(act) => format!("Subagent · {role} · {act}"),
+                    None => format!("Subagent · {role}"),
                 }
             }
-        }
+        };
 
         let annotations = root.join("annotations");
         let mut sessions = HashMap::new();
         for row in raws.values() {
             if row.parent_id.is_some()
+                || extra_parents.contains_key(&row.id)
                 || row.nesting_depth != 0
                 || !(row.step_count > 0 || row.active_status || row.not_fully_idle)
             {
@@ -1393,6 +1945,75 @@ impl DesktopTaskMonitor {
             }
             let pbtxt = annotations.join(format!("{}.pbtxt", row.id));
             let (annotation, annotation_stamp) = self.read_pbtxt_cached(&pbtxt);
+
+            let children = active_children.remove(&row.id).unwrap_or_default();
+            let desc_ids = active_descendant_ids.remove(&row.id).unwrap_or_default();
+            let mut delegation_parts: Vec<String> = Vec::new();
+            let has_active_delegation = if let Some((swarm_stamp, swarm)) = swarms.get(&row.id) {
+                let eligible: Vec<(&String, &AgySwarmMember)> = swarm
+                    .members
+                    .iter()
+                    .filter(|(name, m)| {
+                        !m.killed
+                            && m.role != "coordinator"
+                            && !is_auxiliary_agy_agent(name)
+                            && !raws.get(&m.conversation_id).is_some_and(|r| r.killed)
+                    })
+                    .collect();
+                let swarm_latest_ms = swarm_stamp
+                    .modified_ms
+                    .max(row.last_modified_ms.unwrap_or(0));
+                let swarm_recent =
+                    swarm_latest_ms == 0 || now_ms - swarm_latest_ms < QUIET_LIMIT_MS;
+                let active_names: Vec<&str> = eligible
+                    .iter()
+                    .filter(|(_, m)| {
+                        desc_ids.contains(&m.conversation_id)
+                            || (swarm_recent && m.last_nudged_seq > m.last_read_seq)
+                    })
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                if !active_names.is_empty() {
+                    let total = eligible.len().max(active_names.len());
+                    delegation_parts.push(format!(
+                        "Swarm ({}/{}) · {}",
+                        active_names.len(),
+                        total,
+                        active_names.join(", ")
+                    ));
+                }
+                let swarm_conv_ids: HashSet<&str> = swarm
+                    .members
+                    .values()
+                    .map(|m| m.conversation_id.as_str())
+                    .collect();
+                let mut has_extra = false;
+                for child in &children {
+                    let in_swarm = swarm_conv_ids.contains(child.id.as_str())
+                        || child
+                            .ancestors
+                            .iter()
+                            .take(child.ancestors.len().saturating_sub(1))
+                            .any(|anc| swarm_conv_ids.contains(anc.as_str()));
+                    if !in_swarm {
+                        has_extra = true;
+                        let label = format_subagent(child);
+                        if !delegation_parts.contains(&label) {
+                            delegation_parts.push(label);
+                        }
+                    }
+                }
+                !active_names.is_empty() || has_extra
+            } else {
+                for child in &children {
+                    let label = format_subagent(child);
+                    if !delegation_parts.contains(&label) {
+                        delegation_parts.push(label);
+                    }
+                }
+                !children.is_empty()
+            };
+
             sessions.insert(
                 row.id.clone(),
                 AgySession {
@@ -1412,9 +2033,10 @@ impl DesktopTaskMonitor {
                     killed: row.killed,
                     active_status: row.active_status,
                     not_fully_idle: row.not_fully_idle,
-                    background_subagents: bg_subagents.contains(&row.id),
-                    subagent_activity: activities.get(&row.id).map(|a| a.join(" · ")),
-                    subagent_started_ms: sub_started.get(&row.id).copied(),
+                    has_active_delegation,
+                    delegation_activity: (!delegation_parts.is_empty())
+                        .then(|| delegation_parts.join(" · ")),
+                    delegation_started_ms: delegation_started.get(&row.id).copied(),
                 },
             );
         }
@@ -1843,19 +2465,27 @@ impl HasOffset for AgyTurnProgress {
     }
 }
 
-#[derive(Debug, Clone)]
-struct AgyBackgroundTask {
-    started_ms: i64,
-    activity: Option<String>,
-    is_timer: bool,
+#[derive(Debug, Clone, Default)]
+struct AgyBackgroundStep {
+    started_ms: Option<i64>,
+    call_activity: Option<String>,
+    fallback_activity: Option<String>,
 }
 
-/// Port of `AntigravityActivityReader.runningBackgroundTasks`.
+impl AgyBackgroundStep {
+    fn activity(&self) -> Option<String> {
+        self.call_activity
+            .clone()
+            .or_else(|| self.fallback_activity.clone())
+    }
+}
+
+/// Maps Antigravity background step indices (`steps.status == 2` in
+/// `conversations/<id>.db`) to their tool call and `GENERIC` descriptors.
 #[derive(Debug, Clone, Default)]
 struct AgyBackgroundProgress {
     offset: u64,
-    pending: HashMap<String, AgyBackgroundTask>,
-    last_call_activity: Option<String>,
+    steps: HashMap<i64, AgyBackgroundStep>,
 }
 
 impl HasOffset for AgyBackgroundProgress {
@@ -1866,41 +2496,44 @@ impl HasOffset for AgyBackgroundProgress {
 
 impl AgyBackgroundProgress {
     fn apply(&mut self, line: &str) {
-        let relevant = line.contains("\"PLANNER_RESPONSE\"")
-            || line.contains("Tool is running as a background task")
-            || line.contains("\"SYSTEM_MESSAGE\"")
-            || line.contains("\"USER_INPUT\"")
-            || line.contains("Task id ");
-        if !relevant {
+        let is_bg_generic = line.contains("Tool is running as a background task");
+        let is_bg_call = line.contains("\"PLANNER_RESPONSE\"")
+            && (line.contains("\"run_command\"")
+                || line.contains("\"schedule\"")
+                || line.contains("\"run_workflow\""));
+        if !(is_bg_generic || is_bg_call) {
             return;
-        }
-        for id in finished_task_ids(line) {
-            self.pending.remove(&id);
         }
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
             return;
         };
+        let ts = entry
+            .get("created_at")
+            .and_then(Value::as_str)
+            .and_then(parse_timestamp_ms);
         match entry.get("type").and_then(Value::as_str) {
-            Some("SYSTEM_MESSAGE") | Some("USER_INPUT") => {
-                // One-shot schedule timers wake the turn or cancel when a watched task reports back.
-                self.pending.retain(|_, task| !task.is_timer);
-            }
             Some("PLANNER_RESPONSE") if entry.get("source").and_then(Value::as_str) == Some("MODEL") => {
-                for call in entry.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
-                    let name = call.get("name").and_then(Value::as_str).unwrap_or("");
-                    let args = call_args(call);
-                    if name == "manage_task" && arg_string(args, "Action").as_deref() == Some("kill") {
-                        if let Some(id) = arg_string(args, "TaskId") {
-                            self.pending.remove(&id);
-                        }
-                    } else if name == "run_command" || name == "schedule" {
-                        if let Some(activity) = antigravity_tool_activity(call) {
-                            self.last_call_activity = Some(activity);
+                let Some(resp_idx) = entry.get("step_index").and_then(Value::as_i64) else {
+                    return;
+                };
+                for (offset, call) in entry
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                {
+                    if let Some(activity) = agy_background_call_activity(call) {
+                        let step_idx = resp_idx + (offset as i64) + 1;
+                        let slot = self.steps.entry(step_idx).or_default();
+                        slot.call_activity = Some(activity);
+                        if slot.started_ms.is_none() {
+                            slot.started_ms = ts;
                         }
                     }
                 }
             }
-            Some("GENERIC") if entry.get("status").and_then(Value::as_str) == Some("RUNNING") => {
+            Some("GENERIC") => {
                 let Some(content) = entry.get("content").and_then(Value::as_str) else {
                     return;
                 };
@@ -1908,57 +2541,150 @@ impl AgyBackgroundProgress {
                 let Some(at) = content.find(MARKER) else {
                     return;
                 };
-                let Some(id) = content[at + MARKER.len()..].split_whitespace().next() else {
+                let task_id = content[at + MARKER.len()..]
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("");
+                let step_idx = entry
+                    .get("step_index")
+                    .and_then(Value::as_i64)
+                    .or_else(|| {
+                        task_id
+                            .rsplit_once("/task-")
+                            .and_then(|(_, idx)| idx.parse::<i64>().ok())
+                    });
+                let Some(step_idx) = step_idx else {
                     return;
                 };
-                let Some(started) = entry.get("created_at").and_then(Value::as_str).and_then(parse_timestamp_ms) else {
-                    return;
-                };
-                let desc = content
-                    .find("Task Description:")
-                    .and_then(|i| content[i + "Task Description:".len()..].lines().next())
-                    .and_then(flattened);
-                let is_timer = desc.as_deref().is_some_and(|d| d.starts_with("Timer:"));
-                let fallback = desc.map(|d| format!("Run {d}"));
-                self.pending.insert(
-                    id.to_string(),
-                    AgyBackgroundTask {
-                        started_ms: started,
-                        activity: self.last_call_activity.take().or(fallback),
-                        is_timer,
-                    },
-                );
+                let slot = self.steps.entry(step_idx).or_default();
+                if ts.is_some() {
+                    slot.started_ms = ts;
+                }
+                if let Some(fallback) = agy_generic_background_fallback(content) {
+                    slot.fallback_activity = Some(fallback);
+                }
             }
             _ => {}
         }
     }
 }
 
-/// Task ids reported as finished or canceled, and message senders.
-fn finished_task_ids(line: &str) -> Vec<String> {
-    let mut ids = Vec::new();
-    let mut rest = line;
-    while let Some(i) = rest.find("Task id ") {
-        rest = &rest[i + "Task id ".len()..];
-        let body = rest.trim_start_matches('\\').trim_start_matches('"');
-        let end = body.find(['"', '\\']).unwrap_or(body.len());
-        let id = &body[..end];
-        let after = body[end..].trim_start_matches('\\').trim_start_matches('"');
-        if !id.is_empty() && (after.starts_with(" finished") || after.starts_with(" was canceled")) {
-            ids.push(id.to_string());
+fn agy_background_call_activity(call: &Value) -> Option<String> {
+    let name = call.get("name").and_then(Value::as_str)?;
+    let args = call_args(call);
+    match name {
+        "run_command" => {
+            let is_daemon = arg_bool(args.and_then(|a| a.get("IsDaemon")));
+            let summary = ["toolSummary", "toolAction", "Description"]
+                .into_iter()
+                .find_map(|key| arg_string(args, key).as_deref().and_then(flattened));
+            let command = || {
+                arg_string(args, "CommandLine")
+                    .and_then(|v| v.lines().next().and_then(flattened))
+            };
+            if is_daemon {
+                Some(match summary.or_else(command) {
+                    Some(label) => format!("Daemon · {label}"),
+                    None => "Daemon".to_string(),
+                })
+            } else {
+                summary.or_else(|| command().map(|cmd| format!("Run {cmd}")))
+            }
+        }
+        "schedule" => {
+            let cron = arg_string(args, "CronExpression")
+                .as_deref()
+                .and_then(flattened);
+            let prompt = arg_string(args, "Prompt").as_deref().and_then(flattened);
+            if cron.is_some() {
+                Some(match prompt.or(cron) {
+                    Some(detail) => format!("Cron · {detail}"),
+                    None => "Cron".to_string(),
+                })
+            } else {
+                Some(match prompt {
+                    Some(detail) => format!("Timer · {detail}"),
+                    None => "Timer".to_string(),
+                })
+            }
+        }
+        "run_workflow" => antigravity_tool_activity(call),
+        _ => None,
+    }
+}
+
+fn agy_generic_background_fallback(content: &str) -> Option<String> {
+    let at = content.find("Task Description:")?;
+    let after = &content[at + "Task Description:".len()..];
+    let first_line = after.lines().next().unwrap_or("").trim();
+    if first_line.is_empty() {
+        return None;
+    }
+    let extract_prompt = || -> Option<String> {
+        first_line
+            .split_once(", Prompt:")
+            .map(|(_, p)| p)
+            .or_else(|| {
+                after
+                    .lines()
+                    .skip(1)
+                    .find_map(|l| l.trim_start().strip_prefix("Prompt:"))
+            })
+            .and_then(flattened)
+    };
+    if let Some(rest) = first_line.strip_prefix("Timer:") {
+        Some(match extract_prompt().or_else(|| flattened(rest)) {
+            Some(detail) => format!("Timer · {detail}"),
+            None => "Timer".to_string(),
+        })
+    } else if let Some(rest) = first_line.strip_prefix("Cron:") {
+        Some(match extract_prompt().or_else(|| flattened(rest)) {
+            Some(detail) => format!("Cron · {detail}"),
+            None => "Cron".to_string(),
+        })
+    } else {
+        flattened(first_line).map(|desc| format!("Run {desc}"))
+    }
+}
+
+fn is_safe_agy_id(id: &str) -> bool {
+    !id.is_empty() && !id.contains('/') && !id.contains('\\') && !id.contains("..")
+}
+
+fn is_auxiliary_agy_agent(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "coordinator"
+        || lower == "monitor"
+        || lower.starts_with("monitor-")
+        || lower == "narrator"
+        || lower.starts_with("narrator-")
+}
+
+fn open_sqlite_readonly(path: &Path) -> Option<Connection> {
+    match Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        Ok(conn) => {
+            let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
+            Some(conn)
+        }
+        Err(_) => {
+            let encoded = path
+                .to_string_lossy()
+                .replace('%', "%25")
+                .replace('?', "%3f")
+                .replace('#', "%23");
+            let uri = format!("file:{encoded}?immutable=1");
+            Connection::open_with_flags(
+                uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .ok()
         }
     }
-    let mut rest = line;
-    while let Some(i) = rest.find("sender=") {
-        rest = &rest[i + "sender=".len()..];
-        let end = rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '/' || c == '_'))
-            .unwrap_or(rest.len());
-        if end >= 8 {
-            ids.push(rest[..end].to_string());
-        }
-    }
-    ids
 }
 
 fn call_args(call: &Value) -> Option<&Value> {
@@ -2535,14 +3261,15 @@ fn column_names(conn: &Connection, table: &str) -> HashSet<String> {
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
     let meta = fs::metadata(path).ok()?;
-    let modified_ms = meta
+    let duration = meta
         .modified()
         .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+    let modified_ms = duration.map(|d| d.as_millis() as i64).unwrap_or(0);
+    let modified_ns = duration.map(|d| d.subsec_nanos()).unwrap_or(0);
     Some(FileStamp {
         modified_ms,
+        modified_ns,
         len: meta.len(),
     })
 }
@@ -2840,10 +3567,21 @@ mod tests {
     }
 
     #[test]
-    fn idle_parent_with_running_subagent_is_unread_and_then_background() {
-        let dir = std::env::temp_dir().join(format!("tokenbar-agy-subagent-{}", std::process::id()));
+    fn idle_parent_waiting_on_delegation_runs_in_foreground_until_done() {
+        let dir = std::env::temp_dir().join(format!(
+            "tokenbar-agy-delegation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("annotations")).unwrap();
+        fs::create_dir_all(dir.join("conversations")).unwrap();
+        fs::create_dir_all(dir.join("brain/root-1/.system_generated/subagents")).unwrap();
+        fs::create_dir_all(dir.join("brain/side-1/.system_generated/subagents")).unwrap();
+        fs::create_dir_all(dir.join("brain/sub-1/.system_generated/logs")).unwrap();
         let db_path = dir.join("conversation_summaries.db");
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
@@ -2861,7 +3599,11 @@ mod tests {
                 nesting_depth INTEGER NOT NULL DEFAULT 0,
                 not_fully_idle INTEGER NOT NULL DEFAULT 0,
                 killed INTEGER NOT NULL DEFAULT 0
-            );",
+            );
+            CREATE TABLE conversation_parents (
+                conversation_id TEXT PRIMARY KEY,
+                parent_id TEXT NOT NULL
+            ) WITHOUT ROWID;",
         )
         .unwrap();
         conn.execute(
@@ -2874,17 +3616,27 @@ mod tests {
             [],
         )
         .unwrap();
+        // Phase 1: Browser subagent running while parent turn is parked IDLE.
         conn.execute(
             "INSERT INTO conversation_summaries VALUES (
                 'sub-1', '', '', 20,
                 '2026-11-12 12:31:00+00:00', '0001-01-01 00:00:00+00:00',
                 '[\"file:///tmp/mini-harness\"]', 'CASCADE_RUN_STATUS_RUNNING',
-                'self', 'root-1', 1, 1, 0
+                'browser', 'root-1', 1, 1, 0
             )",
             [],
         )
         .unwrap();
-        drop(conn);
+        fs::write(
+            dir.join("brain/root-1/.system_generated/subagents/sub-1.json"),
+            r#"{"conversationId":"sub-1","subagentDescriptor":{"typeName":"browser","role":"Ting Web Verifier"},"state":"SUBAGENT_STATE_ALIVE"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("brain/sub-1/.system_generated/logs/transcript.jsonl"),
+            "{\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"tool_calls\":[{\"name\":\"update_focus\",\"args\":{\"focus\":\"\\\"Checking dark mode\\\"\"}}]}\n",
+        )
+        .unwrap();
         fs::write(
             dir.join("annotations/root-1.pbtxt"),
             "title:\"Mini Harness\" last_user_view_time:{seconds:1794485696 nanos:0}\n",
@@ -2896,21 +3648,150 @@ mod tests {
         let mut monitor = DesktopTaskMonitor::new(None);
         monitor.set_app_state("antigravity", true, Some(1_794_480_000_000));
         let snap = monitor.poll(&codex_dir, &dir, now_ms);
-        assert!(snap.running.is_empty());
+        assert!(snap.unread.is_empty());
         assert!(snap.background.is_empty());
-        assert_eq!(snap.unread.len(), 1);
-        assert_eq!(snap.unread[0].id, "root-1");
-        assert_eq!(snap.unread[0].background_activity.as_deref(), Some("Subagent · self"));
+        assert_eq!(snap.running.len(), 1);
+        assert_eq!(snap.running[0].id, "root-1");
+        assert!(!snap.running[0].is_background);
+        assert_eq!(
+            snap.running[0].current_step.as_deref(),
+            Some("Browser · Checking dark mode")
+        );
 
-        // Once the user opens the parent conversation, it moves to Background while the subagent runs.
-        monitor.mark_opened("antigravity", "root-1", now_ms + 1_000);
-        let snap_after = monitor.poll(&codex_dir, &dir, now_ms + 2_000);
-        assert!(snap_after.unread.is_empty());
-        assert!(snap_after.running.is_empty());
-        assert_eq!(snap_after.background.len(), 1);
-        assert_eq!(snap_after.background[0].id, "root-1");
-        assert_eq!(snap_after.background[0].current_step.as_deref(), Some("Subagent · self"));
+        // Phase 2: Browser subagent finishes (kept SUBAGENT_STATE_ALIVE on disk, IDLE in DB),
+        // while a research subagent spawned inside a side question (`conversation_parents`) runs.
+        conn.execute(
+            "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = 'sub-1'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_parents VALUES ('side-1', 'root-1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (
+                'sub-2', '', '', 8,
+                '2026-11-12 12:31:10+00:00', '0001-01-01 00:00:00+00:00',
+                '[\"file:///tmp/mini-harness\"]', 'CASCADE_RUN_STATUS_RUNNING',
+                'research', 'side-1', 2, 1, 0
+            )",
+            [],
+        )
+        .unwrap();
+        fs::write(
+            dir.join("brain/side-1/.system_generated/subagents/sub-2.json"),
+            r#"{"conversationId":"sub-2","subagentDescriptor":{"typeName":"research","role":"Repo Explorer"},"state":"SUBAGENT_STATE_ALIVE"}"#,
+        )
+        .unwrap();
+        let snap_side = monitor.poll(&codex_dir, &dir, now_ms + 5_000);
+        assert!(snap_side.unread.is_empty());
+        assert!(snap_side.background.is_empty());
+        assert_eq!(snap_side.running.len(), 1);
+        assert_eq!(
+            snap_side.running[0].current_step.as_deref(),
+            Some("Subagent · Repo Explorer")
+        );
 
+        // Phase 3: Swarm active worker + handoff debounce (`last_nudged_seq > last_read_seq`),
+        // excluding `killed`, `coordinator`, and `monitor` from worker counts.
+        conn.execute(
+            "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = 'sub-2'",
+            [],
+        )
+        .unwrap();
+        for (cid, name, status, nfi, killed) in [
+            ("w-a", "worker-a", "CASCADE_RUN_STATUS_RUNNING", 1, 0),
+            ("w-b", "worker-b", "CASCADE_RUN_STATUS_IDLE", 0, 0),
+            ("w-c", "worker-c", "CASCADE_RUN_STATUS_IDLE", 0, 0),
+            ("w-dead", "old-scout", "CASCADE_RUN_STATUS_IDLE", 0, 1),
+            ("mon-1", "monitor", "CASCADE_RUN_STATUS_RUNNING", 1, 0),
+        ] {
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (
+                    ?1, '', '', 5,
+                    '2026-11-12 12:31:20+00:00', '0001-01-01 00:00:00+00:00',
+                    '[\"file:///tmp/mini-harness\"]', ?2,
+                    ?3, 'root-1', 1, ?4, ?5
+                )",
+                rusqlite::params![cid, status, name, nfi, killed],
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(dir.join("brain/root-1/.system_generated/swarm")).unwrap();
+        fs::write(
+            dir.join("brain/root-1/.system_generated/swarm/members.json"),
+            serde_json::json!({
+                "title": "Test Swarm",
+                "members": {
+                    "coordinator": {"conversation_id": "root-1", "role": "coordinator", "last_read_seq": 4, "last_nudged_seq": 4, "killed": false},
+                    "monitor": {"conversation_id": "mon-1", "role": "worker", "last_read_seq": 4, "last_nudged_seq": 4, "killed": false},
+                    "old-scout": {"conversation_id": "w-dead", "role": "worker", "last_read_seq": 2, "last_nudged_seq": 2, "killed": true},
+                    "worker-a": {"conversation_id": "w-a", "role": "worker", "last_read_seq": 4, "last_nudged_seq": 4, "killed": false},
+                    "worker-b": {"conversation_id": "w-b", "role": "worker", "last_read_seq": 4, "last_nudged_seq": 5, "killed": false},
+                    "worker-c": {"conversation_id": "w-c", "role": "worker", "last_read_seq": 4, "last_nudged_seq": 4, "killed": false}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let snap_swarm = monitor.poll(&codex_dir, &dir, now_ms + 10_000);
+        assert!(snap_swarm.unread.is_empty());
+        assert!(snap_swarm.background.is_empty());
+        assert_eq!(snap_swarm.running.len(), 1);
+        assert_eq!(
+            snap_swarm.running[0].current_step.as_deref(),
+            Some("Swarm (2/3) · worker-a, worker-b")
+        );
+
+        // Phase 4: All workers finish while `monitor` still wakes up on its cron (`steps.status = 2`).
+        // Root now becomes Unread once, and `monitor` does NOT keep root Running or Background.
+        conn.execute(
+            "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = 'w-a'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE conversation_summaries SET last_modified_time = '2026-11-12 12:31:40+00:00', not_fully_idle = 1 WHERE conversation_id = 'root-1'",
+            [],
+        )
+        .unwrap();
+        let mon_db = Connection::open(dir.join("conversations/mon-1.db")).unwrap();
+        mon_db
+            .execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER NOT NULL); INSERT INTO steps VALUES (6, 2);")
+            .unwrap();
+        drop(mon_db);
+        fs::write(
+            dir.join("brain/root-1/.system_generated/swarm/members.json"),
+            serde_json::json!({
+                "title": "Test Swarm",
+                "members": {
+                    "coordinator": {"conversation_id": "root-1", "role": "coordinator", "last_read_seq": 6, "last_nudged_seq": 6, "killed": false},
+                    "monitor": {"conversation_id": "mon-1", "role": "worker", "last_read_seq": 6, "last_nudged_seq": 6, "killed": false},
+                    "old-scout": {"conversation_id": "w-dead", "role": "worker", "last_read_seq": 2, "last_nudged_seq": 2, "killed": true},
+                    "worker-a": {"conversation_id": "w-a", "role": "worker", "last_read_seq": 6, "last_nudged_seq": 6, "killed": false},
+                    "worker-b": {"conversation_id": "w-b", "role": "worker", "last_read_seq": 6, "last_nudged_seq": 6, "killed": false},
+                    "worker-c": {"conversation_id": "w-c", "role": "worker", "last_read_seq": 6, "last_nudged_seq": 6, "killed": false}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let snap_done = monitor.poll(&codex_dir, &dir, now_ms + 25_000);
+        assert!(snap_done.running.is_empty());
+        assert!(snap_done.background.is_empty());
+        assert_eq!(snap_done.unread.len(), 1);
+        assert_eq!(snap_done.unread[0].id, "root-1");
+        assert_eq!(snap_done.unread[0].background_activity, None);
+
+        monitor.mark_opened("antigravity", "root-1", now_ms + 26_000);
+        let snap_opened = monitor.poll(&codex_dir, &dir, now_ms + 27_000);
+        assert!(snap_opened.unread.is_empty());
+        assert!(snap_opened.running.is_empty());
+        assert!(snap_opened.background.is_empty());
+
+        drop(conn);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3015,16 +3896,165 @@ mod tests {
     }
 
     #[test]
-    fn background_task_tracked_until_finished() {
-        let mut progress = AgyBackgroundProgress::default();
-        progress.apply(r#"{"type":"PLANNER_RESPONSE","source":"MODEL","tool_calls":[{"name":"run_command","args":{"toolSummary":"\"Build app\""}}]}"#);
-        progress.apply(r#"{"type":"GENERIC","status":"RUNNING","created_at":"2026-11-06T16:00:00Z","content":"Tool is running as a background task with task id: conv/task-7\nTask Description: cargo build"}"#);
-        progress.apply(r#"{"type":"PLANNER_RESPONSE","source":"MODEL","tool_calls":[{"name":"schedule","args":{"Prompt":"\"Check task-7\"","TimerCondition":"\"conv/task-7\""}}]}"#);
-        progress.apply(r#"{"type":"GENERIC","status":"RUNNING","created_at":"2026-11-06T16:00:01Z","content":"Tool is running as a background task with task id: conv/task-8\nTask Description: Timer: 3m (until 2026-11-06T16:03:01Z)\nPrompt: Check task-7"}"#);
-        assert_eq!(progress.pending.get("conv/task-7").and_then(|t| t.activity.clone()).as_deref(), Some("Build app"));
-        assert!(progress.pending.get("conv/task-8").is_some_and(|t| t.is_timer));
-        progress.apply(r#"{"type":"SYSTEM_MESSAGE","content":"[Message] sender=conv/task-7 content=Task id \"conv/task-7\" finished with result"}"#);
-        assert!(progress.pending.is_empty());
+    fn root_running_steps_classify_daemon_command_timer_and_cron_as_background() {
+        let dir = std::env::temp_dir().join(format!(
+            "tokenbar-agy-bg-steps-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("annotations")).unwrap();
+        fs::create_dir_all(dir.join("conversations")).unwrap();
+        fs::create_dir_all(dir.join("brain/root-bg/.system_generated/logs")).unwrap();
+
+        let summary_conn = Connection::open(dir.join("conversation_summaries.db")).unwrap();
+        summary_conn
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    preview TEXT NOT NULL DEFAULT '',
+                    step_count INTEGER NOT NULL DEFAULT 0,
+                    last_modified_time TEXT NOT NULL,
+                    last_user_input_time TEXT NOT NULL,
+                    workspace_uris TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT '',
+                    agent_name TEXT NOT NULL DEFAULT '',
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    nesting_depth INTEGER NOT NULL DEFAULT 0,
+                    not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                    killed INTEGER NOT NULL DEFAULT 0
+                );",
+            )
+            .unwrap();
+        // `not_fully_idle = 0` mirrors Antigravity's real state when only `IsDaemon: true` runs.
+        summary_conn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (
+                    'root-bg', 'Preview Server', 'started', 20,
+                    '2026-11-12 12:30:00+00:00', '2026-11-12 12:29:00+00:00',
+                    '[\"file:///tmp/web\"]', 'CASCADE_RUN_STATUS_IDLE',
+                    '', '', 0, 0, 0
+                )",
+                [],
+            )
+            .unwrap();
+        drop(summary_conn);
+
+        // Already viewed by user, so true background tasks show under `background`.
+        fs::write(
+            dir.join("annotations/root-bg.pbtxt"),
+            "title:\"Preview Server\" last_user_view_time:{seconds:1794486610 nanos:0}\n",
+        )
+        .unwrap();
+
+        let lines = [
+            serde_json::json!({
+                "step_index": 10,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "created_at": "2026-11-12T12:29:50Z",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "\"npm run dev\"", "IsDaemon": "true", "toolSummary": "\"Dev server startup\""}},
+                    {"name": "run_command", "args": {"CommandLine": "\"cargo build\"", "toolSummary": "\"Build preview\""}},
+                    {"name": "schedule", "args": {"DurationSeconds": "180", "Prompt": "\"Check preview\""}},
+                    {"name": "schedule", "args": {"CronExpression": "\"*/5 * * * *\"", "Prompt": "\"Sync status\""}}
+                ]
+            }),
+            serde_json::json!({
+                "step_index": 11,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "RUNNING",
+                "created_at": "2026-11-12T12:29:51Z",
+                "content": "Tool is running as a background task with task id: root-bg/task-11\nTask Description: npm run dev"
+            }),
+            serde_json::json!({
+                "step_index": 12,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "RUNNING",
+                "created_at": "2026-11-12T12:29:52Z",
+                "content": "Tool is running as a background task with task id: root-bg/task-12\nTask Description: cargo build"
+            }),
+            serde_json::json!({
+                "step_index": 13,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "RUNNING",
+                "created_at": "2026-11-12T12:29:53Z",
+                "content": "Tool is running as a background task with task id: root-bg/task-13\nTask Description: Timer: 3m, Prompt: Check preview"
+            }),
+            serde_json::json!({
+                "step_index": 14,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "RUNNING",
+                "created_at": "2026-11-12T12:29:54Z",
+                "content": "Tool is running as a background task with task id: root-bg/task-14\nTask Description: Cron: */5 * * * *, Prompt: Sync status"
+            }),
+            // NotificationTimeoutSeconds emits `sender=root-bg/task-12` while task-12 is still running.
+            serde_json::json!({
+                "step_index": 15,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-11-12T12:31:52Z",
+                "content": "[Message] sender=root-bg/task-12 content=Background command is still running after 120s"
+            }),
+        ];
+        let transcript_text: String = lines.iter().map(|v| format!("{v}\n")).collect();
+        fs::write(
+            dir.join("brain/root-bg/.system_generated/logs/transcript.jsonl"),
+            transcript_text,
+        )
+        .unwrap();
+
+        let conv_db = Connection::open(dir.join("conversations/root-bg.db")).unwrap();
+        conv_db
+            .execute_batch(
+                "CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER NOT NULL, metadata BLOB);
+                 INSERT INTO steps (idx, status) VALUES (11, 2), (12, 2), (13, 2), (14, 2);",
+            )
+            .unwrap();
+
+        let now_ms = 1_794_486_750_000;
+        let codex_dir = dir.join("empty-codex");
+        let mut monitor = DesktopTaskMonitor::new(None);
+        monitor.set_app_state("antigravity", true, Some(1_794_480_000_000));
+
+        let snap = monitor.poll(&codex_dir, &dir, now_ms);
+        assert!(snap.running.is_empty());
+        assert!(snap.unread.is_empty());
+        assert_eq!(snap.background.len(), 1);
+        assert!(snap.background[0].is_background);
+        assert_eq!(
+            snap.background[0].current_step.as_deref(),
+            Some("Daemon · Dev server startup · Build preview · Timer · Check preview · Cron · Sync status")
+        );
+
+        // Non-daemon tasks finish (`status = 3`), leaving only the `IsDaemon: true` step (`not_fully_idle = 0`).
+        // Touch mtime via a step update and advance time past the 6h window to verify `agy_background_ids` retention.
+        conv_db
+            .execute("UPDATE steps SET status = 3 WHERE idx IN (12, 13, 14)", [])
+            .unwrap();
+        let snap_daemon = monitor.poll(&codex_dir, &dir, now_ms + 7 * 60 * 60 * 1000);
+        assert_eq!(snap_daemon.background.len(), 1);
+        assert_eq!(
+            snap_daemon.background[0].current_step.as_deref(),
+            Some("Daemon · Dev server startup")
+        );
+
+        // Daemon cancelled (`status = 6`) -> background clears immediately.
+        conv_db
+            .execute("UPDATE steps SET status = 6 WHERE idx = 11", [])
+            .unwrap();
+        let snap_cleared = monitor.poll(&codex_dir, &dir, now_ms + 7 * 60 * 60 * 1000 + 1_000);
+        assert!(snap_cleared.background.is_empty());
+
+        drop(conv_db);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

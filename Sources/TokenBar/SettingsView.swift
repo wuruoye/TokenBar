@@ -69,14 +69,15 @@ struct TokenBarSettingsView: View {
             }
 
             Section("Platforms") {
-                Toggle("Show Claude Code", isOn: self.$settings.showsClaude)
-                Toggle("Show Grok Build", isOn: self.$settings.showsGrok)
-                Toggle("Show Antigravity", isOn: self.$settings.showsAntigravity)
-                Toggle("Show WorkBuddy", isOn: self.$settings.showsWorkBuddy)
-                Toggle("Show With", isOn: self.$settings.showsWith)
-                Toggle("Show OpenCode", isOn: self.$settings.showsOpenCode)
+                ForEach(TokenProviderRegistry.all) { descriptor in
+                    Toggle(
+                        descriptor.settingsTitle,
+                        isOn: Binding(
+                            get: { self.settings.isPlatformEnabled(descriptor.platform) },
+                            set: { self.settings.setPlatformEnabled($0, for: descriptor.platform) }))
+                }
 
-                Text("Adds each provider's T/W section and dashboard tab. Changes take effect immediately.")
+                Text("Controls which providers appear in the menu bar, dashboard, and desktop card. Local activity logs are still read for multi-device sync when enabled.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -84,7 +85,7 @@ struct TokenBarSettingsView: View {
             Section("Desktop") {
                 Toggle("Show desktop card", isOn: self.$settings.showsDesktopCard)
 
-                Text("A card on the desktop, below your windows, lists unread and running Codex, Claude, Antigravity, WorkBuddy, With, and OpenCode tasks and glows while anything is unread. Drag it to move it; right-click it to hide it.")
+                Text("A card on the desktop, below your windows, lists unread and running tasks for enabled desktop platforms and glows while anything is unread. Drag it to move it; right-click it to hide it.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -96,7 +97,7 @@ struct TokenBarSettingsView: View {
                     }
                 }
 
-                Text("UTC aligns today and daily totals with the Codex usage dashboard.")
+                Text("UTC groups today and daily totals by Coordinated Universal Time instead of your Mac's local timezone.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -179,7 +180,9 @@ struct TokenBarSettingsView: View {
                 }
             }
 
-            if let memoryTelemetry = self.memoryTelemetry {
+            if let memoryTelemetry = self.memoryTelemetry,
+               self.settings.isPlatformEnabled(.codex)
+            {
                 Section("Codex Memory") {
                     Toggle(
                         "Monitor Codex Memory usage",

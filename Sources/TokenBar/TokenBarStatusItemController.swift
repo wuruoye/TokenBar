@@ -1,10 +1,12 @@
 import AppKit
 import Observation
+import OSLog
 import SwiftUI
 import TokenBarCore
 
 @MainActor
 final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenuPersistentActionDelegate {
+    private static let logger = Logger(subsystem: "com.wuruoye.TokenBar", category: "StatusItemController")
     private static let menuWidth: CGFloat = 384
     private static let requestDetailCacheLimit = 64
 
@@ -48,11 +50,12 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
     private let statusItem: NSStatusItem
     private let rootMenu = TokenBarMenu()
     private var statusLabelLayout: StatusLabelLayout?
-    private var nextMenuScopeOverride: DashboardScope?
+    private var nextMenuPlatformOverride: TokenPlatform?
     private var sessionItems: [NSMenuItem] = []
     private var renderedSessionProjection: RenderedSessionProjection?
     private var renderedSessions: [SessionSummary] = []
-    private var renderedMenuScope: DashboardScope?
+    private var renderedMenuPlatform: TokenPlatform?
+    private var renderedEnabledPlatforms: [TokenPlatform]
     private var submenuSessions: [ObjectIdentifier: SessionSummary] = [:]
     private var requestDetailMenus: [ObjectIdentifier: RequestDetailMenuContext] = [:]
     private var requestDetailTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
@@ -84,7 +87,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
     private var shortcutMonitor: MenuTrackingShortcutMonitor?
     private var syncSettingsSignature: SyncSettingsSignature
     private var activationObserver: (any NSObjectProtocol)?
-    private var monitorsCodexMemory: Bool
+    private var activelyMonitorsCodexMemory: Bool
 
     init(
         model: DashboardModel,
@@ -92,7 +95,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         memoryTelemetry: MemoryTelemetryController,
         activitySync: ActivitySyncController,
         showSettings: @escaping () -> Void,
-        requestDetailService: any RequestDetailProviding = CodexRequestDetailService(),
+        requestDetailService: any RequestDetailProviding = HelperRequestDetailService(),
         sessionLauncher: SessionLauncher = SessionLauncher(),
         unreadTasks: DesktopUnreadTaskMonitor = DesktopUnreadTaskMonitor())
     {
@@ -108,7 +111,8 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         self.syncSettingsSignature = SyncSettingsSignature(
             settings,
             activitySync: activitySync)
-        self.monitorsCodexMemory = settings.monitorsCodexMemory
+        self.renderedEnabledPlatforms = settings.enabledPlatforms
+        self.activelyMonitorsCodexMemory = settings.activelyMonitorsCodexMemory
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
 
@@ -117,17 +121,14 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         self.rootMenu.delegate = self
         self.rootMenu.persistentActionDelegate = self
         self.statusItem.menu = self.rootMenu
-        self.configureStatusButton()
+        self.unreadTasks.setEnabledPlatforms(Set(settings.enabledPlatforms))
         self.model.updateBackgroundRefreshInterval(settings.backgroundRefreshDuration)
         self.model.updateStatisticsTimeZone(settings.statisticsTimeZone)
-        self.model.updateQuotaRefreshEnabled(settings.showsClaude, for: .claude)
-        self.model.updateQuotaRefreshEnabled(settings.showsGrok, for: .grok)
-        self.model.updateQuotaRefreshEnabled(
-            settings.showsAntigravity,
-            for: .antigravity)
+        _ = self.model.updateEnabledPlatforms(settings.enabledPlatforms)
+        self.configureStatusButton()
         self.rebuildRootMenu()
         self.observeModel()
-        self.observeScope()
+        self.observeSelectedPlatform()
         self.observeSettings()
         self.observeUnreadTasks()
     }
@@ -149,10 +150,12 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
             await self.model.start()
             #if DEBUG
             let environment = ProcessInfo.processInfo.environment
-            let demoScope = environment["TOKENBAR_DEMO_SCOPE"]
-                .flatMap(DashboardScope.init(rawValue:)) ?? .codex
+            let demoPlatform = environment["TOKENBAR_DEMO_SCOPE"]
+                .map(TokenPlatform.init(rawValue:))
+                .flatMap { self.settings.isPlatformEnabled($0) ? $0 : nil }
+                ?? self.settings.enabledPlatforms.first
             if environment["TOKENBAR_DEMO_OPEN_MENU"] == "1" {
-                self.nextMenuScopeOverride = demoScope
+                self.nextMenuPlatformOverride = demoPlatform
                 try? await Task.sleep(for: .milliseconds(250))
                 self.statusItem.button?.performClick(nil)
             }
@@ -201,13 +204,11 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         if menu === self.rootMenu {
-            let requestedScope = self.nextMenuScopeOverride ?? self.scopeForCurrentStatusClick()
-            self.nextMenuScopeOverride = nil
-            if let requestedScope {
-                self.model.scope = requestedScope
-            }
-            if !self.visibleScopes.contains(self.model.scope) {
-                self.model.scope = .codex
+            _ = self.model.updateEnabledPlatforms(self.settings.enabledPlatforms)
+            let requestedPlatform = self.nextMenuPlatformOverride ?? self.platformForCurrentStatusClick()
+            self.nextMenuPlatformOverride = nil
+            if let requestedPlatform, self.model.enabledPlatforms.contains(requestedPlatform) {
+                self.model.selectedPlatform = requestedPlatform
             }
             self.rebuildRootMenu()
             return
@@ -291,80 +292,41 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         self.updateStatusButton()
     }
 
-    private var visibleScopes: [DashboardScope] {
-        DashboardScope.visibleScopes(
-            showsClaude: self.settings.showsClaude,
-            showsGrok: self.settings.showsGrok,
-            showsAntigravity: self.settings.showsAntigravity,
-            showsWorkBuddy: self.settings.showsWorkBuddy,
-            showsWith: self.settings.showsWith,
-            showsOpenCode: self.settings.showsOpenCode)
-    }
-
     private func updateStatusButton() {
         guard let button = self.statusItem.button else { return }
-        let codex = self.statusValues(for: .codex)
-        let claude = self.settings.showsClaude ? self.statusValues(for: .claude) : nil
-        let grok = self.settings.showsGrok ? self.statusValues(for: .grok) : nil
-        let antigravity = self.settings.showsAntigravity
-            ? self.statusValues(for: .antigravity)
-            : nil
-        let workbuddy = self.settings.showsWorkBuddy ? self.statusValues(for: .workbuddy) : nil
-        let with = self.settings.showsWith ? self.statusValues(for: .with) : nil
-        let opencode = self.settings.showsOpenCode ? self.statusValues(for: .opencode) : nil
-        let codexUnread = self.unreadTasks.count(for: .codex)
-        let claudeUnread = self.unreadTasks.count(for: .claude)
-        let antigravityUnread = self.unreadTasks.count(for: .antigravity)
-        let workbuddyUnread = self.unreadTasks.count(for: .workbuddy)
-        let withUnread = self.unreadTasks.count(for: .with)
-        let opencodeUnread = self.unreadTasks.count(for: .opencode)
-        let layout = StatusLabelRenderer.layout(
-            codexToday: codex.today,
-            codexWeekly: codex.weekly,
-            codexUnreadCount: codexUnread,
-            claudeToday: claude?.today,
-            claudeWeekly: claude?.weekly,
-            claudeUnreadCount: claudeUnread,
-            grokToday: grok?.today,
-            grokWeekly: grok?.weekly,
-            antigravityToday: antigravity?.today,
-            antigravityWeekly: antigravity?.weekly,
-            antigravityUnreadCount: antigravityUnread,
-            workbuddyToday: workbuddy?.today,
-            workbuddyUnreadCount: workbuddyUnread,
-            withToday: with?.today,
-            withUnreadCount: withUnread,
-            opencodeToday: opencode?.today,
-            opencodeUnreadCount: opencodeUnread)
+        let sections: [StatusLabelRenderer.StatusSection] = self.settings.enabledPlatforms.map { platform in
+            let descriptor = TokenProviderRegistry.descriptor(for: platform)
+            let showsWeekly = descriptor?.showsStatusWeeklyQuota ?? self.model.providesQuota(for: platform)
+            let values = self.statusValues(for: platform, showsWeekly: showsWeekly)
+            let unread = (descriptor?.supportsDesktopTasks ?? false)
+                ? self.unreadTasks.count(for: platform)
+                : 0
+            return StatusLabelRenderer.StatusSection(
+                platform: platform,
+                today: values.today,
+                weekly: values.weekly,
+                unreadCount: unread)
+        }
+        let layout = StatusLabelRenderer.layout(sections: sections)
         self.statusLabelLayout = layout
         button.image = layout.image
 
-        var accessibilityLabels = [
-            "Codex. Today, \(codex.today) tokens. Weekly quota, \(codex.weekly) remaining.\(Self.unreadAccessibilityText(codexUnread))",
-        ]
-        if let claude {
-            accessibilityLabels.append(
-                "Claude Code. Today, \(claude.today) tokens. Weekly quota, \(claude.weekly) remaining.\(Self.unreadAccessibilityText(claudeUnread))")
+        guard !sections.isEmpty else {
+            button.setAccessibilityLabel("TokenBar. No platforms enabled.")
+            return
         }
-        if let grok {
-            accessibilityLabels.append(
-                "Grok Build. Today, \(grok.today) tokens. Weekly quota, \(grok.weekly) remaining.")
-        }
-        if let antigravity {
-            accessibilityLabels.append(
-                "Antigravity. Today, \(antigravity.today) tokens. Weekly quota, \(antigravity.weekly) remaining.\(Self.unreadAccessibilityText(antigravityUnread))")
-        }
-        if let workbuddy {
-            accessibilityLabels.append(
-                "WorkBuddy. Today, \(workbuddy.today) tokens.\(Self.unreadAccessibilityText(workbuddyUnread))")
-        }
-        if let with {
-            accessibilityLabels.append(
-                "With. Today, \(with.today) tokens.\(Self.unreadAccessibilityText(withUnread))")
-        }
-        if let opencode {
-            accessibilityLabels.append(
-                "OpenCode. Today, \(opencode.today) tokens.\(Self.unreadAccessibilityText(opencodeUnread))")
+
+        let accessibilityLabels = sections.map { section -> String in
+            let descriptor = TokenProviderRegistry.descriptor(for: section.platform)
+            let name = descriptor?.statusAccessibilityName ?? section.platform.displayName
+            let showsWeekly = descriptor?.showsStatusWeeklyQuota ?? self.model.providesQuota(for: section.platform)
+            let unreadText = (descriptor?.supportsDesktopTasks ?? false)
+                ? Self.unreadAccessibilityText(section.unreadCount)
+                : ""
+            if showsWeekly {
+                return "\(name). Today, \(section.today) tokens. Weekly quota, \(section.weekly) remaining.\(unreadText)"
+            }
+            return "\(name). Today, \(section.today) tokens.\(unreadText)"
         }
         button.setAccessibilityLabel(accessibilityLabels.joined(separator: " "))
     }
@@ -374,11 +336,15 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         return " \(count) unread completed \(count == 1 ? "task" : "tasks")."
     }
 
-    private func statusValues(for platform: TokenPlatform) -> (today: String, weekly: String) {
+    private func statusValues(
+        for platform: TokenPlatform,
+        showsWeekly: Bool) -> (today: String, weekly: String)
+    {
         let today = self.model.activitySnapshot?
             .scoped(to: platform).today.tokens.total.statusBarCompactCount ?? "—"
         let weekly: String = {
-            guard let window = self.model.quotaState(for: platform).value?.weekly,
+            guard showsWeekly,
+                  let window = self.model.quotaState(for: platform).value?.weekly,
                   window.usageKnown
             else {
                 return "—"
@@ -404,8 +370,18 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         return window.convertPoint(toScreen: windowPoint)
     }
 
-    private func scopeForCurrentStatusClick() -> DashboardScope? {
-        guard self.visibleScopes.count > 1,
+    func defaultCelebrationOriginPoint() -> CGPoint? {
+        guard let button = self.statusItem.button,
+              let window = button.window
+        else {
+            return nil
+        }
+        let windowPoint = button.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+        return window.convertPoint(toScreen: windowPoint)
+    }
+
+    private func platformForCurrentStatusClick() -> TokenPlatform? {
+        guard self.settings.enabledPlatforms.count > 1,
               let button = self.statusItem.button,
               let window = button.window,
               let layout = self.statusLabelLayout
@@ -415,7 +391,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
 
         let windowPoint = window.convertPoint(fromScreen: NSEvent.mouseLocation)
         let point = button.convert(windowPoint, from: nil)
-        return layout.scope(at: point, in: button.bounds, eventType: NSApp.currentEvent?.type)
+        return layout.platform(at: point, in: button.bounds, eventType: NSApp.currentEvent?.type)
     }
 
     private func observeModel() {
@@ -443,16 +419,20 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         }
     }
 
-    private func observeScope() {
+    private func observeSelectedPlatform() {
         withObservationTracking {
-            _ = self.model.scope
+            _ = self.model.selectedPlatform
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
-                self.observeScope()
+                self.observeSelectedPlatform()
                 guard self.isRootMenuOpen else { return }
-                self.updateMemoryVisibility(scope: self.model.scope)
-                guard self.renderedMenuScope != self.model.scope else {
+                guard let selectedPlatform = self.model.selectedPlatform else {
+                    self.rebuildRootMenu()
+                    return
+                }
+                self.updateMemoryVisibility(platform: selectedPlatform)
+                guard self.renderedMenuPlatform != selectedPlatform else {
                     return
                 }
                 self.updateOverviewHeight()
@@ -467,12 +447,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
             _ = self.settings.recentSessionCount
             _ = self.settings.refreshInterval
             _ = self.settings.statisticsTimeZone
-            _ = self.settings.showsClaude
-            _ = self.settings.showsGrok
-            _ = self.settings.showsAntigravity
-            _ = self.settings.showsWorkBuddy
-            _ = self.settings.showsWith
-            _ = self.settings.showsOpenCode
+            _ = self.settings.enabledPlatformSet
             _ = self.settings.usesWeekdayWeeklyPacing
             _ = self.settings.showsFullRequestContentOnHover
             _ = self.settings.monitorsCodexMemory
@@ -494,9 +469,11 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
                         await self?.model.restartActivityRefresh()
                     }
                 }
-                if self.monitorsCodexMemory != self.settings.monitorsCodexMemory {
-                    self.monitorsCodexMemory = self.settings.monitorsCodexMemory
-                    if self.monitorsCodexMemory {
+                if self.activelyMonitorsCodexMemory != self.settings.activelyMonitorsCodexMemory {
+                    self.activelyMonitorsCodexMemory = self.settings.activelyMonitorsCodexMemory
+                    Self.logger.info(
+                        "Codex memory monitoring active=\(self.activelyMonitorsCodexMemory, privacy: .public)")
+                    if self.activelyMonitorsCodexMemory {
                         self.memoryTelemetry.start()
                     } else {
                         self.memoryTelemetry.stop()
@@ -512,32 +489,18 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
                         await self?.model.refreshActivity()
                     }
                 }
-                let claudeQuotaSettingChanged = self.model.updateQuotaRefreshEnabled(
-                    self.settings.showsClaude,
-                    for: .claude)
-                if claudeQuotaSettingChanged, self.settings.showsClaude {
-                    Task { @MainActor [weak self] in
-                        await self?.model.refreshQuota(for: .claude)
+                let enabledPlatforms = self.settings.enabledPlatforms
+                if self.renderedEnabledPlatforms != enabledPlatforms {
+                    self.renderedEnabledPlatforms = enabledPlatforms
+                    Self.logger.info(
+                        "Enabled platforms updated: \(enabledPlatforms.map(\.rawValue).joined(separator: ","), privacy: .public)")
+                    self.unreadTasks.setEnabledPlatforms(Set(enabledPlatforms))
+                    let newlyEnabledQuotas = self.model.updateEnabledPlatforms(enabledPlatforms)
+                    for platform in newlyEnabledQuotas {
+                        Task { @MainActor [weak self] in
+                            await self?.model.refreshQuota(for: platform)
+                        }
                     }
-                }
-                let grokQuotaSettingChanged = self.model.updateQuotaRefreshEnabled(
-                    self.settings.showsGrok,
-                    for: .grok)
-                if grokQuotaSettingChanged, self.settings.showsGrok {
-                    Task { @MainActor [weak self] in
-                        await self?.model.refreshQuota(for: .grok)
-                    }
-                }
-                let antigravityQuotaSettingChanged = self.model.updateQuotaRefreshEnabled(
-                    self.settings.showsAntigravity,
-                    for: .antigravity)
-                if antigravityQuotaSettingChanged, self.settings.showsAntigravity {
-                    Task { @MainActor [weak self] in
-                        await self?.model.refreshQuota(for: .antigravity)
-                    }
-                }
-                if !self.visibleScopes.contains(self.model.scope) {
-                    self.model.scope = .codex
                 }
                 self.updateStatusButton()
                 if self.isRootMenuOpen {
@@ -549,33 +512,34 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
 
     private func modelDidChange() {
         self.updateStatusButton()
-        guard self.isRootMenuOpen else { return }
+        guard self.isRootMenuOpen, self.model.selectedPlatform != nil else { return }
         self.updateOverviewHeight()
         self.updateVisibleSessionItems()
     }
 
     private func updateOverviewHeight() {
-        self.overviewHost?.updateHeight(self.overviewHeight(for: self.model.scope))
+        guard let platform = self.model.selectedPlatform else { return }
+        self.overviewHost?.updateHeight(self.overviewHeight(for: platform))
     }
 
-    private func overviewHeight(for scope: DashboardScope) -> CGFloat {
+    private func overviewHeight(for platform: TokenPlatform) -> CGFloat {
         DashboardOverviewView.contentHeight(
-            quota: self.model.quotaState(for: scope.platform).value,
-            providesQuota: self.model.providesQuota(for: scope.platform))
+            quota: self.model.quotaState(for: platform).value,
+            providesQuota: self.model.providesQuota(for: platform))
     }
 
-    private func selectScope(_ scope: DashboardScope) {
-        guard scope != self.model.scope else { return }
+    private func selectPlatform(_ platform: TokenPlatform) {
+        guard platform != self.model.selectedPlatform else { return }
         let window = self.overviewHost?.window
         window?.disableScreenUpdatesUntilFlush()
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0
             context.allowsImplicitAnimation = false
-            self.overviewHost?.updateHeight(self.overviewHeight(for: scope))
-            self.updateMemoryVisibility(scope: scope)
-            self.updateSessionProjectionAndVisibility(scope: scope)
-            self.updateActivitySessionProjectionAndVisibility(scope: scope)
-            self.model.scope = scope
+            self.overviewHost?.updateHeight(self.overviewHeight(for: platform))
+            self.updateMemoryVisibility(platform: platform)
+            self.updateSessionProjectionAndVisibility(platform: platform)
+            self.updateActivitySessionProjectionAndVisibility(platform: platform)
+            self.model.selectedPlatform = platform
             window?.layoutIfNeeded()
         }
     }
@@ -590,7 +554,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         self.sessionItems.removeAll()
         self.renderedSessionProjection = nil
         self.renderedSessions.removeAll()
-        self.renderedMenuScope = nil
+        self.renderedMenuPlatform = nil
         self.sessionExpansionItem = nil
         self.sessionExpansionView = nil
         self.sessionEmptyItem = nil
@@ -606,25 +570,25 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         self.overviewHost = nil
         self.submenuSessions.removeAll()
 
+        guard let selectedPlatform = self.model.selectedPlatform,
+              !self.model.enabledPlatforms.isEmpty
+        else {
+            let emptyItem = NSMenuItem(title: "No platforms enabled", action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            self.rootMenu.addItem(emptyItem)
+            self.rootMenu.addItem(.separator())
+            self.addSettingsAndQuitItems()
+            return
+        }
+
         let accentColor = self.settings.theme.color
         let headerHeight = DashboardOverviewView.headerHeight(
-            showsClaude: self.settings.showsClaude,
-            showsGrok: self.settings.showsGrok,
-            showsAntigravity: self.settings.showsAntigravity,
-            showsWorkBuddy: self.settings.showsWorkBuddy,
-            showsWith: self.settings.showsWith,
-            showsOpenCode: self.settings.showsOpenCode)
+            platformCount: self.model.enabledPlatforms.count)
         let header = DashboardHeaderView(
             model: self.model,
-            showsClaude: self.settings.showsClaude,
-            showsGrok: self.settings.showsGrok,
-            showsAntigravity: self.settings.showsAntigravity,
-            showsWorkBuddy: self.settings.showsWorkBuddy,
-            showsWith: self.settings.showsWith,
-            showsOpenCode: self.settings.showsOpenCode,
             accentColor: accentColor,
-            onSelectScope: { [weak self] scope in
-                self?.selectScope(scope)
+            onSelectPlatform: { [weak self] platform in
+                self?.selectPlatform(platform)
             })
             .frame(
                 width: Self.menuWidth,
@@ -639,7 +603,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         headerItem.isEnabled = true
         self.rootMenu.addItem(headerItem)
 
-        let overviewHeight = self.overviewHeight(for: self.model.scope)
+        let overviewHeight = self.overviewHeight(for: selectedPlatform)
         let overview = DashboardOverviewContentView(
             model: self.model,
             usesWeekdayWeeklyPacing: self.settings.usesWeekdayWeeklyPacing,
@@ -675,7 +639,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         activityItem.submenu = self.makeActivityDetailMenu(accentColor: accentColor)
         self.rootMenu.addItem(activityItem)
 
-        if self.settings.monitorsCodexMemory {
+        if self.settings.activelyMonitorsCodexMemory {
             let memoryHeight = MemorySummarySection.preferredHeight
             let memory = MenuMemorySummaryView(
                 model: self.model,
@@ -695,7 +659,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
             memoryItem.isEnabled = true
             memoryItem.view = memoryHost
             memoryItem.submenu = self.makeMemoryDetailMenu(accentColor: accentColor)
-            memoryItem.isHidden = !self.model.scope.supportsCodexMemory
+            memoryItem.isHidden = !TokenProviderRegistry.supportsMemoryTelemetry(selectedPlatform)
             self.memoryItem = memoryItem
             self.rootMenu.addItem(memoryItem)
         }
@@ -725,6 +689,10 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         refresh.toolTip = "Refresh without closing the menu (⌘R)"
         self.rootMenu.addItem(refresh)
 
+        self.addSettingsAndQuitItems()
+    }
+
+    private func addSettingsAndQuitItems() {
         let settings = NSMenuItem(
             title: "Settings…",
             action: #selector(self.showSettings),
@@ -942,8 +910,9 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         return menu
     }
 
-    private func updateMemoryVisibility(scope: DashboardScope) {
-        let isHidden = !self.settings.monitorsCodexMemory || !scope.supportsCodexMemory
+    private func updateMemoryVisibility(platform: TokenPlatform?) {
+        let isHidden = !self.settings.activelyMonitorsCodexMemory
+            || !(platform.map(TokenProviderRegistry.supportsMemoryTelemetry) ?? false)
         if self.memoryItem?.isHidden != isHidden {
             self.memoryItem?.isHidden = isHidden
         }
@@ -1047,12 +1016,14 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         self.loadSessionHistoryIfNeeded()
     }
 
-    private func updateSessionProjectionAndVisibility(scope: DashboardScope? = nil) {
-        let scope = scope ?? self.model.scope
-        self.renderedMenuScope = scope
-        let visibleSessions = self.model.activitySnapshot?
-            .scoped(to: scope.platform)
-            .sessionMenu(limit: nil).visibleSessions ?? []
+    private func updateSessionProjectionAndVisibility(platform: TokenPlatform? = nil) {
+        let platform = platform ?? self.model.selectedPlatform
+        self.renderedMenuPlatform = platform
+        let visibleSessions = platform.flatMap {
+            self.model.activitySnapshot?
+                .scoped(to: $0)
+                .sessionMenu(limit: nil).visibleSessions
+        } ?? []
         self.ensureSessionItemCapacity(visibleSessions.count)
         let projection = RenderedSessionProjection(
             ids: visibleSessions.map(\.platformScopedID),
@@ -1078,7 +1049,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         self.renderedSessions = visibleSessions
 
         let hasSessions = !projection.ids.isEmpty
-        let emptyTitle = "No \(scope.displayName) sessions today"
+        let emptyTitle = platform.map { "No \($0.displayName) sessions today" } ?? "No sessions today"
         if self.sessionEmptyItem?.title != emptyTitle {
             self.sessionEmptyItem?.title = emptyTitle
         }
@@ -1133,8 +1104,8 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         self.selectedSessionDate = dates.last
     }
 
-    private func activitySessionsForSelectedDate(scope: DashboardScope) -> [SessionSummary] {
-        guard let selectedSessionDate else { return [] }
+    private func activitySessionsForSelectedDate(platform: TokenPlatform?) -> [SessionSummary] {
+        guard let selectedSessionDate, let platform else { return [] }
         let sessions: [SessionSummary]
         if selectedSessionDate == self.latestSessionDate {
             sessions = self.model.activitySnapshot?.sessions ?? []
@@ -1144,7 +1115,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
             sessions = []
         }
         return sessions
-            .filter { $0.platformID == scope.platform }
+            .filter { $0.platformID == platform }
             .sorted {
                 if $0.endedAtMs != $1.endedAtMs {
                     return $0.endedAtMs > $1.endedAtMs
@@ -1161,29 +1132,30 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         return "Sessions · \(selectedSessionDate)"
     }
 
-    private func activitySessionEmptyTitle(scope: DashboardScope) -> String {
+    private func activitySessionEmptyTitle(platform: TokenPlatform?) -> String {
+        let name = platform?.displayName ?? "platform"
         guard let selectedSessionDate else {
-            return "No \(scope.displayName) session dates available"
+            return "No \(name) session dates available"
         }
         if self.loadingSessionHistoryKey == self.selectedSessionHistoryKey {
-            return "Loading \(scope.displayName) sessions for \(selectedSessionDate)…"
+            return "Loading \(name) sessions for \(selectedSessionDate)…"
         }
         if self.selectedSessionHistoryError != nil {
-            return "Couldn’t load \(scope.displayName) sessions for \(selectedSessionDate)"
+            return "Couldn’t load \(name) sessions for \(selectedSessionDate)"
         }
         if selectedSessionDate == self.latestSessionDate {
-            return "No \(scope.displayName) sessions today"
+            return "No \(name) sessions today"
         }
-        return "No \(scope.displayName) sessions on \(selectedSessionDate)"
+        return "No \(name) sessions on \(selectedSessionDate)"
     }
 
     private func updateActivitySessionProjectionAndVisibility(
-        scope: DashboardScope? = nil)
+        platform: TokenPlatform? = nil)
     {
         guard self.activitySessionMenu != nil else { return }
-        let scope = scope ?? self.model.scope
+        let platform = platform ?? self.model.selectedPlatform
         self.normalizeSelectedSessionDate()
-        let visibleSessions = self.activitySessionsForSelectedDate(scope: scope)
+        let visibleSessions = self.activitySessionsForSelectedDate(platform: platform)
         self.ensureActivitySessionItemCapacity(visibleSessions.count)
         let projection = RenderedSessionProjection(
             ids: visibleSessions.map(\.platformScopedID),
@@ -1210,7 +1182,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
 
         self.activitySessionMenu?.title = self.activitySessionHeaderTitle
         let hasSessions = !projection.ids.isEmpty
-        let emptyTitle = self.activitySessionEmptyTitle(scope: scope)
+        let emptyTitle = self.activitySessionEmptyTitle(platform: platform)
         if self.activitySessionEmptyItem?.title != emptyTitle {
             self.activitySessionEmptyItem?.title = emptyTitle
         }
@@ -1338,8 +1310,8 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
     }
 
     #if DEBUG
-    func selectScopeForTesting(_ scope: DashboardScope) {
-        self.selectScope(scope)
+    func selectPlatformForTesting(_ platform: TokenPlatform) {
+        self.selectPlatform(platform)
     }
 
     func firstSessionSubmenuForTesting() -> NSMenu? {
@@ -1785,7 +1757,7 @@ private struct MenuMemorySummaryView: View {
 @MainActor
 struct StatusLabelLayout {
     struct Region {
-        let scope: DashboardScope
+        let platform: TokenPlatform
         let startX: CGFloat
         let centerX: CGFloat
     }
@@ -1793,73 +1765,56 @@ struct StatusLabelLayout {
     let image: NSImage
     let regions: [Region]
 
-    func scope(at imageX: CGFloat) -> DashboardScope {
-        self.regions.last(where: { imageX >= $0.startX })?.scope ?? .codex
+    func platform(at imageX: CGFloat) -> TokenPlatform? {
+        self.regions.last(where: { imageX >= $0.startX })?.platform
+            ?? self.regions.first?.platform
     }
 
-    func scope(at point: NSPoint, in buttonBounds: NSRect, eventType: NSEvent.EventType?) -> DashboardScope? {
+    func platform(at point: NSPoint, in buttonBounds: NSRect, eventType: NSEvent.EventType?) -> TokenPlatform? {
         // macOS 27 can leave currentEvent as mouseMoved when the status menu opens.
         guard eventType != .keyDown, eventType != .keyUp,
               buttonBounds.contains(point)
         else { return nil }
         let imageMinX = buttonBounds.midX - self.image.size.width / 2
-        return self.scope(at: point.x - imageMinX)
+        return self.platform(at: point.x - imageMinX)
     }
 
     func centerX(for platform: TokenPlatform) -> CGFloat? {
-        self.regions.first(where: { $0.scope.platform == platform })?.centerX
+        self.regions.first(where: { $0.platform == platform })?.centerX
     }
 }
 
 @MainActor
 enum StatusLabelRenderer {
-    static func layout(
-        codexToday: String,
-        codexWeekly: String,
-        codexUnreadCount: Int = 0,
-        claudeToday: String? = nil,
-        claudeWeekly: String? = nil,
-        claudeUnreadCount: Int = 0,
-        grokToday: String? = nil,
-        grokWeekly: String? = nil,
-        antigravityToday: String? = nil,
-        antigravityWeekly: String? = nil,
-        antigravityUnreadCount: Int = 0,
-        workbuddyToday: String? = nil,
-        workbuddyUnreadCount: Int = 0,
-        withToday: String? = nil,
-        withUnreadCount: Int = 0,
-        opencodeToday: String? = nil,
-        opencodeUnreadCount: Int = 0) -> StatusLabelLayout
-    {
-        var values: [(scope: DashboardScope, today: String, weekly: String, unreadCount: Int)] = [
-            (.codex, codexToday, codexWeekly, codexUnreadCount),
-        ]
-        if let claudeToday, let claudeWeekly {
-            values.append((.claude, claudeToday, claudeWeekly, claudeUnreadCount))
+    struct StatusSection: Equatable {
+        let platform: TokenPlatform
+        let today: String
+        let weekly: String
+        let unreadCount: Int
+
+        init(
+            platform: TokenPlatform,
+            today: String,
+            weekly: String,
+            unreadCount: Int = 0)
+        {
+            self.platform = platform
+            self.today = today
+            self.weekly = weekly
+            self.unreadCount = unreadCount
         }
-        if let grokToday, let grokWeekly {
-            values.append((.grok, grokToday, grokWeekly, 0))
+    }
+
+    static func layout(sections: [StatusSection]) -> StatusLabelLayout {
+        guard !sections.isEmpty else {
+            return StatusLabelLayout(image: self.emptyImage(), regions: [])
         }
-        if let antigravityToday, let antigravityWeekly {
-            values.append((.antigravity, antigravityToday, antigravityWeekly, antigravityUnreadCount))
-        }
-        // WorkBuddy, With, and OpenCode publish no quota window, so their W row stays empty.
-        if let workbuddyToday {
-            values.append((.workbuddy, workbuddyToday, "—", workbuddyUnreadCount))
-        }
-        if let withToday {
-            values.append((.with, withToday, "—", withUnreadCount))
-        }
-        if let opencodeToday {
-            values.append((.opencode, opencodeToday, "—", opencodeUnreadCount))
-        }
-        let images = values.map { value in
+        let images = sections.map { section in
             self.image(
-                platform: value.scope.platform,
-                today: value.today,
-                weekly: value.weekly,
-                unreadCount: value.unreadCount)
+                platform: section.platform,
+                today: section.today,
+                weekly: section.weekly,
+                unreadCount: section.unreadCount)
         }
         let gap: CGFloat = 7
         let size = NSSize(
@@ -1885,15 +1840,41 @@ enum StatusLabelRenderer {
         image.isTemplate = true
         var regions: [StatusLabelLayout.Region] = []
         var imageX: CGFloat = 0
-        for (index, value) in values.enumerated() {
+        for (index, section) in sections.enumerated() {
             let providerImage = images[index]
             regions.append(StatusLabelLayout.Region(
-                scope: value.scope,
+                platform: section.platform,
                 startX: index == 0 ? 0 : imageX - gap / 2,
                 centerX: imageX + providerImage.size.width / 2))
             imageX += providerImage.size.width + gap
         }
         return StatusLabelLayout(image: image, regions: regions)
+    }
+
+    static func emptyImage() -> NSImage {
+        let size = NSSize(width: 22, height: 20)
+        let symbol = NSImage(
+            systemSymbolName: "chart.bar.xaxis",
+            accessibilityDescription: "TokenBar")?
+            .withSymbolConfiguration(.init(pointSize: 13, weight: .semibold))
+        let image = NSImage(size: size, flipped: false) { _ in
+            if let symbol {
+                let symbolSize = symbol.size
+                let rect = NSRect(
+                    x: floor((size.width - symbolSize.width) / 2),
+                    y: floor((size.height - symbolSize.height) / 2),
+                    width: symbolSize.width,
+                    height: symbolSize.height)
+                symbol.draw(
+                    in: rect,
+                    from: .zero,
+                    operation: .sourceOver,
+                    fraction: 1)
+            }
+            return true
+        }
+        image.isTemplate = true
+        return image
     }
 
     static func image(

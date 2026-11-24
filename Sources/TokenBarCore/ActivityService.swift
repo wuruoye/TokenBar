@@ -297,17 +297,12 @@ public struct ActivityService: ActivityProviding, Sendable {
         var arguments = self.arguments
         arguments += snapshotArguments
         arguments += ["--statistics-timezone", statisticsTimeZone.rawValue]
-        if let value = Self.milliseconds(sinceWeeklyResetAtByPlatform[.codex]) {
-            arguments += ["--weekly-reset-ms", String(value)]
-        }
-        if let value = Self.milliseconds(sinceWeeklyResetAtByPlatform[.claude]) {
-            arguments += ["--claude-weekly-reset-ms", String(value)]
-        }
-        if let value = Self.milliseconds(sinceWeeklyResetAtByPlatform[.grok]) {
-            arguments += ["--grok-weekly-reset-ms", String(value)]
-        }
-        if let value = Self.milliseconds(sinceWeeklyResetAtByPlatform[.antigravity]) {
-            arguments += ["--antigravity-weekly-reset-ms", String(value)]
+        for descriptor in TokenProviderRegistry.all {
+            if let flag = descriptor.weeklyResetHelperFlag,
+               let value = Self.milliseconds(sinceWeeklyResetAtByPlatform[descriptor.platform])
+            {
+                arguments += [flag, String(value)]
+            }
         }
         if let memoryDatabaseURL {
             arguments += ["--memory-database", memoryDatabaseURL.path]

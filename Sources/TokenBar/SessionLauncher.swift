@@ -276,7 +276,20 @@ struct SessionLauncher {
         return true
     }
 
-    private static func codexThreadID(from sessionID: String) -> String? {
+    nonisolated static func matchesTaskID(
+        platform: TokenPlatform,
+        sessionID: String,
+        taskID: String) -> Bool
+    {
+        switch platform {
+        case .codex:
+            self.codexThreadID(from: sessionID)?.caseInsensitiveCompare(taskID) == .orderedSame
+        default:
+            sessionID == taskID
+        }
+    }
+
+    nonisolated private static func codexThreadID(from sessionID: String) -> String? {
         if UUID(uuidString: sessionID) != nil {
             return sessionID
         }

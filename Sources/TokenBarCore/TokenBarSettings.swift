@@ -79,7 +79,7 @@ public enum TokenBarStatisticsTimeZone: String, CaseIterable, Codable, Identifia
 
     public var displayName: String {
         switch self {
-        case .utc: "UTC (matches Codex)"
+        case .utc: "UTC"
         case .local: "Local time"
         }
     }
@@ -100,6 +100,7 @@ public final class TokenBarSettings {
     public static let defaultRecentSessionCount = TokenBarRecentSessionCount.ten
     public static let defaultRefreshInterval = TokenBarRefreshInterval.fiveMinutes
     public static let defaultStatisticsTimeZone = TokenBarStatisticsTimeZone.utc
+    public static let defaultShowsCodex = true
     public static let defaultShowsClaude = true
     public static let defaultShowsGrok = true
     public static let defaultShowsAntigravity = true
@@ -138,52 +139,59 @@ public final class TokenBarSettings {
         }
     }
 
-    public var showsClaude: Bool {
-        didSet {
-            self.defaults.set(
-                self.showsClaude,
-                forKey: self.keys.showsClaude)
+    public private(set) var enabledPlatformSet: Set<TokenPlatform>
+
+    public var enabledPlatforms: [TokenPlatform] {
+        TokenProviderRegistry.platforms.filter { self.enabledPlatformSet.contains($0) }
+    }
+
+    public func isPlatformEnabled(_ platform: TokenPlatform) -> Bool {
+        self.enabledPlatformSet.contains(platform)
+    }
+
+    public func setPlatformEnabled(_ isEnabled: Bool, for platform: TokenPlatform) {
+        guard let descriptor = TokenProviderRegistry.descriptor(for: platform) else { return }
+        if isEnabled {
+            _ = self.enabledPlatformSet.insert(platform)
+        } else {
+            _ = self.enabledPlatformSet.remove(platform)
         }
+        self.defaults.set(isEnabled, forKey: self.keys.platformKey(for: descriptor))
+    }
+
+    public var showsCodex: Bool {
+        get { self.isPlatformEnabled(.codex) }
+        set { self.setPlatformEnabled(newValue, for: .codex) }
+    }
+
+    public var showsClaude: Bool {
+        get { self.isPlatformEnabled(.claude) }
+        set { self.setPlatformEnabled(newValue, for: .claude) }
     }
 
     public var showsGrok: Bool {
-        didSet {
-            self.defaults.set(
-                self.showsGrok,
-                forKey: self.keys.showsGrok)
-        }
+        get { self.isPlatformEnabled(.grok) }
+        set { self.setPlatformEnabled(newValue, for: .grok) }
     }
 
     public var showsAntigravity: Bool {
-        didSet {
-            self.defaults.set(
-                self.showsAntigravity,
-                forKey: self.keys.showsAntigravity)
-        }
+        get { self.isPlatformEnabled(.antigravity) }
+        set { self.setPlatformEnabled(newValue, for: .antigravity) }
     }
 
     public var showsWorkBuddy: Bool {
-        didSet {
-            self.defaults.set(
-                self.showsWorkBuddy,
-                forKey: self.keys.showsWorkBuddy)
-        }
+        get { self.isPlatformEnabled(.workbuddy) }
+        set { self.setPlatformEnabled(newValue, for: .workbuddy) }
     }
 
     public var showsWith: Bool {
-        didSet {
-            self.defaults.set(
-                self.showsWith,
-                forKey: self.keys.showsWith)
-        }
+        get { self.isPlatformEnabled(.with) }
+        set { self.setPlatformEnabled(newValue, for: .with) }
     }
 
     public var showsOpenCode: Bool {
-        didSet {
-            self.defaults.set(
-                self.showsOpenCode,
-                forKey: self.keys.showsOpenCode)
-        }
+        get { self.isPlatformEnabled(.opencode) }
+        set { self.setPlatformEnabled(newValue, for: .opencode) }
     }
 
     public var usesWeekdayWeeklyPacing: Bool {
@@ -218,6 +226,10 @@ public final class TokenBarSettings {
         }
     }
 
+    public var activelyMonitorsCodexMemory: Bool {
+        self.isPlatformEnabled(.codex) && self.monitorsCodexMemory
+    }
+
     public var resetCelebration: TokenBarResetCelebration {
         didSet {
             self.defaults.set(
@@ -250,58 +262,50 @@ public final class TokenBarSettings {
         defaults: UserDefaults = .standard,
         keyPrefix: String = "TokenBar.settings")
     {
+        let keys = Keys(prefix: keyPrefix)
         self.defaults = defaults
-        self.keys = Keys(prefix: keyPrefix)
-        self.theme = defaults.string(forKey: self.keys.theme)
+        self.keys = keys
+        self.theme = defaults.string(forKey: keys.theme)
             .flatMap(TokenBarTheme.init(rawValue:)) ?? Self.defaultTheme
         self.recentSessionCount = TokenBarRecentSessionCount(
-            rawValue: defaults.integer(forKey: self.keys.recentSessionCount)) ?? Self.defaultRecentSessionCount
+            rawValue: defaults.integer(forKey: keys.recentSessionCount)) ?? Self.defaultRecentSessionCount
         self.refreshInterval = TokenBarRefreshInterval(
-            rawValue: defaults.integer(forKey: self.keys.refreshInterval)) ?? Self.defaultRefreshInterval
-        self.statisticsTimeZone = defaults.string(forKey: self.keys.statisticsTimeZone)
+            rawValue: defaults.integer(forKey: keys.refreshInterval)) ?? Self.defaultRefreshInterval
+        self.statisticsTimeZone = defaults.string(forKey: keys.statisticsTimeZone)
             .flatMap(TokenBarStatisticsTimeZone.init(rawValue:)) ?? Self.defaultStatisticsTimeZone
-        self.showsClaude = defaults.object(
-            forKey: self.keys.showsClaude) as? Bool
-            ?? Self.defaultShowsClaude
-        self.showsGrok = defaults.object(
-            forKey: self.keys.showsGrok) as? Bool
-            ?? Self.defaultShowsGrok
-        self.showsAntigravity = defaults.object(
-            forKey: self.keys.showsAntigravity) as? Bool
-            ?? Self.defaultShowsAntigravity
-        self.showsWorkBuddy = defaults.object(
-            forKey: self.keys.showsWorkBuddy) as? Bool
-            ?? Self.defaultShowsWorkBuddy
-        self.showsWith = defaults.object(
-            forKey: self.keys.showsWith) as? Bool
-            ?? Self.defaultShowsWith
-        self.showsOpenCode = defaults.object(
-            forKey: self.keys.showsOpenCode) as? Bool
-            ?? Self.defaultShowsOpenCode
+        var enabledPlatforms: Set<TokenPlatform> = []
+        for descriptor in TokenProviderRegistry.all {
+            let isEnabled = defaults.object(forKey: keys.platformKey(for: descriptor)) as? Bool
+                ?? descriptor.defaultEnabled
+            if isEnabled {
+                enabledPlatforms.insert(descriptor.platform)
+            }
+        }
+        self.enabledPlatformSet = enabledPlatforms
         self.usesWeekdayWeeklyPacing = defaults.object(
-            forKey: self.keys.usesWeekdayWeeklyPacing) as? Bool
+            forKey: keys.usesWeekdayWeeklyPacing) as? Bool
             ?? Self.defaultUsesWeekdayWeeklyPacing
         self.showsFullRequestContentOnHover = defaults.object(
-            forKey: self.keys.showsFullRequestContentOnHover) as? Bool
+            forKey: keys.showsFullRequestContentOnHover) as? Bool
             ?? Self.defaultShowsFullRequestContentOnHover
         self.showsDesktopCard = defaults.object(
-            forKey: self.keys.showsDesktopCard) as? Bool
+            forKey: keys.showsDesktopCard) as? Bool
             ?? Self.defaultShowsDesktopCard
         self.monitorsCodexMemory = defaults.object(
-            forKey: self.keys.monitorsCodexMemory) as? Bool
+            forKey: keys.monitorsCodexMemory) as? Bool
             ?? Self.defaultMonitorsCodexMemory
-        self.resetCelebration = defaults.string(forKey: self.keys.resetCelebration)
+        self.resetCelebration = defaults.string(forKey: keys.resetCelebration)
             .flatMap(TokenBarResetCelebration.init(rawValue:)) ?? Self.defaultResetCelebration
-        self.syncEnabled = defaults.object(forKey: self.keys.syncEnabled) as? Bool
+        self.syncEnabled = defaults.object(forKey: keys.syncEnabled) as? Bool
             ?? Self.defaultSyncEnabled
-        self.syncServerURL = defaults.string(forKey: self.keys.syncServerURL)
+        self.syncServerURL = defaults.string(forKey: keys.syncServerURL)
             ?? Self.defaultSyncServerURL
-        self.syncDeviceName = defaults.string(forKey: self.keys.syncDeviceName)
+        self.syncDeviceName = defaults.string(forKey: keys.syncDeviceName)
             ?? Self.defaultSyncDeviceName
-        let storedDeviceID = defaults.string(forKey: self.keys.syncDeviceID)
+        let storedDeviceID = defaults.string(forKey: keys.syncDeviceID)
         self.syncDeviceID = storedDeviceID.flatMap { UUID(uuidString: $0) }?
             .uuidString.lowercased() ?? UUID().uuidString.lowercased()
-        defaults.set(self.syncDeviceID, forKey: self.keys.syncDeviceID)
+        defaults.set(self.syncDeviceID, forKey: keys.syncDeviceID)
     }
 
     public func resetToDefaults() {
@@ -309,12 +313,9 @@ public final class TokenBarSettings {
         self.recentSessionCount = Self.defaultRecentSessionCount
         self.refreshInterval = Self.defaultRefreshInterval
         self.statisticsTimeZone = Self.defaultStatisticsTimeZone
-        self.showsClaude = Self.defaultShowsClaude
-        self.showsGrok = Self.defaultShowsGrok
-        self.showsAntigravity = Self.defaultShowsAntigravity
-        self.showsWorkBuddy = Self.defaultShowsWorkBuddy
-        self.showsWith = Self.defaultShowsWith
-        self.showsOpenCode = Self.defaultShowsOpenCode
+        for descriptor in TokenProviderRegistry.all {
+            self.setPlatformEnabled(descriptor.defaultEnabled, for: descriptor.platform)
+        }
         self.usesWeekdayWeeklyPacing = Self.defaultUsesWeekdayWeeklyPacing
         self.showsFullRequestContentOnHover = Self.defaultShowsFullRequestContentOnHover
         self.showsDesktopCard = Self.defaultShowsDesktopCard
@@ -326,16 +327,11 @@ public final class TokenBarSettings {
     }
 
     private struct Keys {
+        let prefix: String
         let theme: String
         let recentSessionCount: String
         let refreshInterval: String
         let statisticsTimeZone: String
-        let showsClaude: String
-        let showsGrok: String
-        let showsAntigravity: String
-        let showsWorkBuddy: String
-        let showsWith: String
-        let showsOpenCode: String
         let usesWeekdayWeeklyPacing: String
         let showsFullRequestContentOnHover: String
         let showsDesktopCard: String
@@ -347,16 +343,11 @@ public final class TokenBarSettings {
         let syncDeviceID: String
 
         init(prefix: String) {
+            self.prefix = prefix
             self.theme = "\(prefix).theme"
             self.recentSessionCount = "\(prefix).recentSessionCount"
             self.refreshInterval = "\(prefix).refreshInterval"
             self.statisticsTimeZone = "\(prefix).statisticsTimeZone"
-            self.showsClaude = "\(prefix).showsClaude"
-            self.showsGrok = "\(prefix).showsGrok"
-            self.showsAntigravity = "\(prefix).showsAntigravity"
-            self.showsWorkBuddy = "\(prefix).showsWorkBuddy"
-            self.showsWith = "\(prefix).showsWith"
-            self.showsOpenCode = "\(prefix).showsOpenCode"
             self.usesWeekdayWeeklyPacing = "\(prefix).usesWeekdayWeeklyPacing"
             self.showsFullRequestContentOnHover = "\(prefix).showsFullRequestContentOnHover"
             self.showsDesktopCard = "\(prefix).showsDesktopCard"
@@ -366,6 +357,10 @@ public final class TokenBarSettings {
             self.syncServerURL = "\(prefix).syncServerURL"
             self.syncDeviceName = "\(prefix).syncDeviceName"
             self.syncDeviceID = "\(prefix).syncDeviceID"
+        }
+
+        func platformKey(for descriptor: TokenProviderDescriptor) -> String {
+            "\(self.prefix).\(descriptor.settingsKeySuffix)"
         }
     }
 }

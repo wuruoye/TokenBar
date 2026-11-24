@@ -192,9 +192,9 @@ struct ActivityDetailView: View {
     }
 
     private func dayDetail(_ day: DailySummary) -> some View {
-        let weeklyQuotaUsage = self.model.weeklyQuotaUsage(
-            for: self.model.scope.platform,
-            on: day.date)
+        let weeklyQuotaUsage = self.model.selectedPlatform.flatMap {
+            self.model.weeklyQuotaUsage(for: $0, on: day.date)
+        }
         return VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 2) {

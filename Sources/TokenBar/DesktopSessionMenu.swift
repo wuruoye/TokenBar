@@ -25,8 +25,7 @@ struct DesktopSessionInfo {
         let candidates = sessions.filter { $0.platformID == platform && !$0.isSynchronizedRemote }
         self.session = candidates.first { $0.id == sessionID }
             ?? candidates.first {
-                platform == .codex && UUID(uuidString: taskID) != nil
-                    && $0.id.hasSuffix("-\(taskID)")
+                SessionLauncher.matchesTaskID(platform: platform, sessionID: $0.id, taskID: taskID)
             }
         self.sessionID = self.session?.id ?? sessionID
         self.usageDate = usageDate

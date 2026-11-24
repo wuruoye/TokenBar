@@ -19,29 +19,11 @@ public struct TokenPlatform: RawRepresentable, Codable, Equatable, Hashable, Ide
     public var id: String { self.rawValue }
 
     public var displayName: String {
-        switch self {
-        case .codex: "Codex"
-        case .claude: "Claude"
-        case .grok: "Grok"
-        case .antigravity: "Antigravity"
-        case .workbuddy: "WorkBuddy"
-        case .with: "With"
-        case .opencode: "OpenCode"
-        default: self.rawValue.capitalized
-        }
+        TokenProviderRegistry.descriptor(for: self)?.displayName ?? self.rawValue.capitalized
     }
 
     public var shortLabel: String {
-        switch self {
-        case .codex: "C"
-        case .claude: "A"
-        case .grok: "G"
-        case .antigravity: "AG"
-        case .workbuddy: "WB"
-        case .with: "W"
-        case .opencode: "OC"
-        default: String(self.displayName.prefix(1))
-        }
+        TokenProviderRegistry.descriptor(for: self)?.shortLabel ?? String(self.displayName.prefix(1))
     }
 
     public static let codex = TokenPlatform(rawValue: "codex")
@@ -51,67 +33,6 @@ public struct TokenPlatform: RawRepresentable, Codable, Equatable, Hashable, Ide
     public static let workbuddy = TokenPlatform(rawValue: "workbuddy")
     public static let with = TokenPlatform(rawValue: "with")
     public static let opencode = TokenPlatform(rawValue: "opencode")
-}
-
-public enum DashboardScope: String, Codable, CaseIterable, Hashable, Identifiable, Sendable {
-    case codex
-    case claude
-    case grok
-    case antigravity
-    case workbuddy
-    case with
-    case opencode
-
-    public var id: String { self.rawValue }
-
-    public var displayName: String {
-        switch self {
-        case .codex: TokenPlatform.codex.displayName
-        case .claude: TokenPlatform.claude.displayName
-        case .grok: TokenPlatform.grok.displayName
-        case .antigravity: TokenPlatform.antigravity.displayName
-        case .workbuddy: TokenPlatform.workbuddy.displayName
-        case .with: TokenPlatform.with.displayName
-        case .opencode: TokenPlatform.opencode.displayName
-        }
-    }
-
-    public var platform: TokenPlatform {
-        switch self {
-        case .codex: .codex
-        case .claude: .claude
-        case .grok: .grok
-        case .antigravity: .antigravity
-        case .workbuddy: .workbuddy
-        case .with: .with
-        case .opencode: .opencode
-        }
-    }
-
-    public var supportsCodexMemory: Bool {
-        self == .codex
-    }
-
-    public static func visibleScopes(
-        showsClaude: Bool,
-        showsGrok: Bool,
-        showsAntigravity: Bool,
-        showsWorkBuddy: Bool,
-        showsWith: Bool,
-        showsOpenCode: Bool = true) -> [Self]
-    {
-        Self.allCases.filter { scope in
-            switch scope {
-            case .codex: true
-            case .claude: showsClaude
-            case .grok: showsGrok
-            case .antigravity: showsAntigravity
-            case .workbuddy: showsWorkBuddy
-            case .with: showsWith
-            case .opencode: showsOpenCode
-            }
-        }
-    }
 }
 
 public struct TokenBreakdown: Codable, Equatable, Sendable {
@@ -932,8 +853,15 @@ public struct ActivitySnapshot: Codable, Equatable, Sendable {
 
     public func scoped(to platform: TokenPlatform?) -> ActivitySnapshot {
         guard let platform else { return self }
+        let memoryUsage = TokenProviderRegistry.supportsMemoryTelemetry(platform)
+            ? self.memoryUsage
+            : nil
         guard let source = self.sourceSnapshots.first(where: { $0.platform == platform }) else {
-            if platform == .codex, self.sourceSnapshots.isEmpty {
+            if platform == .codex,
+               self.sourceSnapshots.isEmpty,
+               self.sessions.allSatisfy({ $0.platform == nil || $0.platform == .codex }),
+               self.days.allSatisfy({ $0.models.allSatisfy { $0.platform == nil || $0.platform == .codex } })
+            {
                 return self
             }
             return ActivitySnapshot(
@@ -952,7 +880,7 @@ public struct ActivitySnapshot: Codable, Equatable, Sendable {
                 },
                 sources: [],
                 rangeTotals: .zero,
-                memoryUsage: platform == .codex ? self.memoryUsage : nil)
+                memoryUsage: memoryUsage)
         }
         return ActivitySnapshot(
             schemaVersion: self.schemaVersion,
@@ -964,7 +892,7 @@ public struct ActivitySnapshot: Codable, Equatable, Sendable {
             weeklySinceReset: source.weeklySinceReset,
             sources: [source],
             rangeTotals: source.rangeTotals,
-            memoryUsage: platform == .codex ? self.memoryUsage : nil)
+            memoryUsage: memoryUsage)
     }
 
     public func redactedForCache() -> ActivitySnapshot {

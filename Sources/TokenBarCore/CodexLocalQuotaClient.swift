@@ -9,14 +9,7 @@ struct CodexLocalQuotaClient: Sendable {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         now: @escaping @Sendable () -> Date = Date.init)
     {
-        let configured = environment["CODEX_HOME"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let home = environment["HOME"].flatMap { value -> String? in
-            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
-        } ?? FileManager.default.homeDirectoryForCurrentUser.path
-        self.homeURL = configured.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
-            ?? URL(fileURLWithPath: home).appendingPathComponent(".codex", isDirectory: true)
+        self.homeURL = CodexAuthStore.codexHomeURL(environment: environment)
         self.now = now
     }
 

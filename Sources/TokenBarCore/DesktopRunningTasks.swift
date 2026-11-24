@@ -650,15 +650,15 @@ final class AntigravityActivityReader {
         var turn: Turn
     }
 
-    private struct BackgroundTask {
-        var startedAt: Date
+    private struct BackgroundStep {
+        var startedAt: Date?
         var activity: String?
     }
 
     private struct BackgroundProgress {
+        var initialOffset: UInt64
         var offset: UInt64
-        var pending: [String: BackgroundTask] = [:]
-        var lastCallActivity: String?
+        var steps: [Int: BackgroundStep] = [:]
     }
 
     private enum Entry {
@@ -670,8 +670,6 @@ final class AntigravityActivityReader {
     private static let backgroundMarkers = [
         "\"PLANNER_RESPONSE\"",
         "Tool is running as a background task",
-        "\"SYSTEM_MESSAGE\"",
-        "Task id \"",
     ].map { Data($0.utf8) }
     private static let maximumScannedBytes: UInt64 = 32 << 20
 
@@ -706,20 +704,34 @@ final class AntigravityActivityReader {
     func runningBackgroundTasks(
         in url: URL,
         size: UInt64,
+        activeStepIndices: Set<Int>,
         after cutoff: Date) -> (startedAt: Date, activity: String?)?
     {
+        guard !activeStepIndices.isEmpty else { return nil }
+        let defaultStart = size > Self.maximumScannedBytes ? size - Self.maximumScannedBytes : 0
         var known = self.backgroundProgress[url.path].flatMap { $0.offset <= size ? $0 : nil }
-            ?? BackgroundProgress(offset: size > Self.maximumScannedBytes ? size - Self.maximumScannedBytes : 0)
+            ?? BackgroundProgress(initialOffset: defaultStart, offset: defaultStart)
         if known.offset < size {
             known = self.advanceBackground(known, in: url, to: size)
         }
+        if known.initialOffset > 0,
+           activeStepIndices.contains(where: { known.steps[$0]?.startedAt == nil })
+        {
+            known = self.advanceBackground(BackgroundProgress(initialOffset: 0, offset: 0), in: url, to: size)
+        }
         self.backgroundProgress[url.path] = known
-        let running = known.pending.values
-            .filter { $0.startedAt > cutoff }
-            .sorted { $0.startedAt < $1.startedAt }
-        guard let first = running.first else { return nil }
+        let running = activeStepIndices.sorted().compactMap { index -> BackgroundStep? in
+            guard let step = known.steps[index],
+                  let startedAt = step.startedAt,
+                  startedAt > cutoff
+            else {
+                return nil
+            }
+            return step
+        }
+        guard let startedAt = running.compactMap(\.startedAt).min() else { return nil }
         let activities = running.compactMap(\.activity)
-        return (first.startedAt, activities.isEmpty ? nil : activities.joined(separator: " · "))
+        return (startedAt, activities.isEmpty ? nil : activities.joined(separator: " · "))
     }
 
     func forget(except paths: Set<String>) {
@@ -757,66 +769,142 @@ final class AntigravityActivityReader {
         else {
             return known
         }
+        var sliceStart = appended.startIndex
+        if known.offset > 0, known.offset == known.initialOffset, known.steps.isEmpty {
+            if let firstNewline = appended[..<lastNewline].firstIndex(of: 0x0A) {
+                sliceStart = appended.index(after: firstNewline)
+            } else {
+                var next = known
+                next.offset = known.offset + UInt64(appended.distance(from: appended.startIndex, to: lastNewline)) + 1
+                return next
+            }
+        }
         var next = known
-        for line in appended[..<lastNewline].split(separator: 0x0A)
-            where Self.backgroundMarkers.contains(where: { line.range(of: $0) != nil })
-        {
-            Self.applyBackground(Data(line), to: &next)
+        if sliceStart < lastNewline {
+            for line in appended[sliceStart..<lastNewline].split(separator: 0x0A)
+                where Self.backgroundMarkers.contains(where: { line.range(of: $0) != nil })
+            {
+                Self.applyBackground(Data(line), to: &next)
+            }
         }
         next.offset = known.offset + UInt64(appended.distance(from: appended.startIndex, to: lastNewline)) + 1
         return next
     }
 
     private static func applyBackground(_ line: Data, to progress: inout BackgroundProgress) {
-        if let text = String(data: line, encoding: .utf8) {
-            for match in text.matches(of: #/Task id \\?"([^"\\]+)\\?" finished/#) {
-                progress.pending[String(match.output.1)] = nil
-            }
-            for match in text.matches(of: #/\bsender=([0-9a-fA-F-]{8,})\b/#) {
-                progress.pending[String(match.output.1)] = nil
-            }
-        }
         guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
             return
         }
         switch object["type"] as? String {
         case "PLANNER_RESPONSE" where object["source"] as? String == "MODEL":
+            guard let baseIndex = Self.stepIndex(of: object) else { return }
+            let responseAt = DesktopUnreadTurnReader.antigravityTimestamp(object)
             let calls = object["tool_calls"] as? [[String: Any]] ?? []
-            for call in calls {
-                let name = call["name"] as? String ?? ""
-                let args = (call["args"] as? [String: Any])
-                    ?? (call["arguments"] as? [String: Any])
-                    ?? [:]
-                if name == "manage_task",
-                   DesktopUnreadTurnReader.antigravityArgumentString(args, "Action") == "kill",
-                   let id = DesktopUnreadTurnReader.antigravityArgumentString(args, "TaskId")
-                {
-                    progress.pending[id] = nil
-                } else if name == "run_command" || name == "schedule",
-                          let activity = DesktopUnreadTurnReader.antigravityToolActivity(call)
-                {
-                    progress.lastCallActivity = activity
+            for (offset, call) in calls.enumerated() {
+                guard let activity = Self.backgroundCallActivity(call) else { continue }
+                let stepIdx = baseIndex + offset + 1
+                var step = progress.steps[stepIdx] ?? BackgroundStep()
+                step.activity = activity
+                if step.startedAt == nil {
+                    step.startedAt = responseAt
                 }
+                progress.steps[stepIdx] = step
             }
-        case "GENERIC" where object["status"] as? String == "RUNNING":
+        case "GENERIC":
             guard let content = object["content"] as? String,
-                  let match = content.firstMatch(
-                      of: #/Tool is running as a background task with task id:\s*([^\s\n]+)/#),
-                  let startedAt = DesktopUnreadTurnReader.antigravityTimestamp(object)
+                  content.contains("Tool is running as a background task")
             else {
                 return
             }
-            let id = String(match.output.1)
-            let fallback = content.firstMatch(of: #/Task Description:\s*([^\n]+)/#)
-                .flatMap { DesktopUnreadTurnReader.flattened(String($0.output.1)) }
-                .map { "Run \($0)" }
-            progress.pending[id] = BackgroundTask(
-                startedAt: startedAt,
-                activity: progress.lastCallActivity ?? fallback)
-            progress.lastCallActivity = nil
+            let stepIdx = Self.stepIndex(of: object) ?? content.firstMatch(
+                of: #/Tool is running as a background task with task id:\s*[^\s\n]*/task-(\d+)/#)
+                .flatMap { Int($0.output.1) }
+            guard let stepIdx else { return }
+            var step = progress.steps[stepIdx] ?? BackgroundStep()
+            if let startedAt = DesktopUnreadTurnReader.antigravityTimestamp(object) {
+                step.startedAt = startedAt
+            }
+            if step.activity == nil, let fallback = Self.genericBackgroundDescription(in: content) {
+                step.activity = fallback
+            }
+            progress.steps[stepIdx] = step
         default:
             break
         }
+    }
+
+    private static func stepIndex(of object: [String: Any]) -> Int? {
+        if let idx = object["step_index"] as? Int {
+            return idx
+        }
+        if let idx = (object["step_index"] as? NSNumber)?.intValue {
+            return idx
+        }
+        if let raw = object["step_index"] as? String, let idx = Int(raw) {
+            return idx
+        }
+        return nil
+    }
+
+    private static func backgroundCallActivity(_ call: [String: Any]) -> String? {
+        let name = call["name"] as? String ?? ""
+        let args = (call["args"] as? [String: Any])
+            ?? (call["arguments"] as? [String: Any])
+            ?? [:]
+        switch name {
+        case "run_command":
+            let isDaemon = (DesktopUnreadTurnReader.antigravityArgumentValue(args["IsDaemon"]) as? Bool) == true
+            let summary = ["toolSummary", "toolAction", "Description"].lazy
+                .compactMap { DesktopUnreadTurnReader.antigravityArgumentString(args, $0) }
+                .compactMap(DesktopUnreadTurnReader.flattened)
+                .first
+            let commandLine = DesktopUnreadTurnReader.antigravityArgumentString(args, "CommandLine")?
+                .split(separator: "\n")
+                .first
+                .flatMap { DesktopUnreadTurnReader.flattened(String($0)) }
+            if isDaemon {
+                if let label = summary ?? commandLine {
+                    return "Daemon · \(label)"
+                }
+                return "Daemon"
+            }
+            if let summary {
+                return summary
+            }
+            if let commandLine {
+                return "Run \(commandLine)"
+            }
+            return "Run command"
+        case "schedule":
+            let cron = DesktopUnreadTurnReader.antigravityArgumentString(args, "CronExpression")
+                .flatMap(DesktopUnreadTurnReader.flattened)
+            let prompt = DesktopUnreadTurnReader.antigravityArgumentString(args, "Prompt")
+                .flatMap(DesktopUnreadTurnReader.flattened)
+            if let cron {
+                return prompt.map { "Cron · \($0)" } ?? "Cron · \(cron)"
+            }
+            return prompt.map { "Timer · \($0)" } ?? "Timer"
+        default:
+            return nil
+        }
+    }
+
+    private static func genericBackgroundDescription(in content: String) -> String? {
+        guard let match = content.firstMatch(of: #/Task Description:\s*([^\n]+)/#),
+              let raw = DesktopUnreadTurnReader.flattened(String(match.output.1))
+        else {
+            return nil
+        }
+        if let cronMatch = raw.firstMatch(of: #/^Cron:\s*([^,]+)(?:,\s*Prompt:\s*(.+))?$/#) {
+            let expr = String(cronMatch.output.1).trimmingCharacters(in: .whitespaces)
+            let prompt = cronMatch.output.2.flatMap { DesktopUnreadTurnReader.flattened(String($0)) }
+            return prompt.map { "Cron · \($0)" } ?? "Cron · \(expr)"
+        }
+        if let timerMatch = raw.firstMatch(of: #/^Timer:\s*[^,]+(?:,\s*Prompt:\s*(.+))?$/#) {
+            let prompt = timerMatch.output.1.flatMap { DesktopUnreadTurnReader.flattened(String($0)) }
+            return prompt.map { "Timer · \($0)" } ?? "Timer"
+        }
+        return "Run \(raw)"
     }
 
     private static func entry(_ line: Data) -> Entry? {

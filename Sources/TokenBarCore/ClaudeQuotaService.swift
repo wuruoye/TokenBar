@@ -65,6 +65,39 @@ public struct ClaudeQuotaService: QuotaProviding, Sendable {
         return snapshot
     }
 
+    public func normalizeQuota(
+        _ snapshot: QuotaSnapshot,
+        mergingFrom previous: QuotaSnapshot?,
+        now: Date,
+        calendar: Calendar) -> QuotaSnapshot
+    {
+        snapshot.mergingMissingMetadata(
+            from: previous,
+            now: now,
+            inferResetOnDrop: true,
+            rollPeriodicReset: true,
+            fallbackWeeklyReset: {
+                Self.nextSundayAtEightPM(after: now, calendar: calendar)
+            })
+    }
+
+    private static func nextSundayAtEightPM(
+        after referenceDate: Date,
+        calendar: Calendar) -> Date?
+    {
+        var components = DateComponents()
+        components.weekday = 1
+        components.hour = 20
+        components.minute = 0
+        components.second = 0
+        return calendar.nextDate(
+            after: referenceDate,
+            matching: components,
+            matchingPolicy: .nextTime,
+            repeatedTimePolicy: .first,
+            direction: .forward)
+    }
+
     private func cachedQuota(at referenceDate: Date) async -> QuotaSnapshot? {
         let desktopHTTPCache = await self.loadCachedDesktopHTTPCacheUsage(referenceDate)
             .flatMap { try? self.decodeUsage($0, origin: .claudeDesktop) }

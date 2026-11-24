@@ -393,58 +393,84 @@ fn load_summary_records(root: &Path) -> HashMap<String, SummaryRecord> {
             }
         }
     }
-    if !columns.contains("conversation_id") {
-        return records;
+    if columns.contains("conversation_id") {
+        let select_col = |name: &str| {
+            if columns.contains(name) {
+                name.to_string()
+            } else {
+                format!("NULL AS {name}")
+            }
+        };
+        let query = format!(
+            "SELECT conversation_id, {}, {}, {}, {} FROM conversation_summaries",
+            select_col("title"),
+            select_col("parent_conversation_id"),
+            select_col("agent_name"),
+            select_col("workspace_uris"),
+        );
+        if let Ok(mut statement) = connection.prepare(&query) {
+            if let Ok(rows) = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            }) {
+                for row in rows.filter_map(Result::ok) {
+                    let (id, title, parent_id, agent_name, workspace_uris) = row;
+                    let Some(id) = id.as_deref().and_then(nonempty_trimmed) else {
+                        continue;
+                    };
+                    let workspace_key = workspace_uris
+                        .as_deref()
+                        .and_then(first_workspace_key_from_uris);
+                    records.insert(
+                        id,
+                        SummaryRecord {
+                            title: title.as_deref().and_then(nonempty_trimmed),
+                            parent_conversation_id: parent_id.as_deref().and_then(nonempty_trimmed),
+                            agent_name: agent_name.as_deref().and_then(nonempty_trimmed),
+                            workspace_key,
+                        },
+                    );
+                }
+            }
+        }
     }
 
-    let select_col = |name: &str| {
-        if columns.contains(name) {
-            name.to_string()
-        } else {
-            format!("NULL AS {name}")
+    let parent_columns = table_columns(&connection, "conversation_parents");
+    if parent_columns.contains("conversation_id") && parent_columns.contains("parent_id") {
+        if let Ok(mut statement) =
+            connection.prepare("SELECT conversation_id, parent_id FROM conversation_parents")
+        {
+            if let Ok(rows) = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            }) {
+                for (child_id, parent_id) in rows.filter_map(Result::ok) {
+                    let Some(child_id) = child_id.as_deref().and_then(nonempty_trimmed) else {
+                        continue;
+                    };
+                    let Some(parent_id) = parent_id.as_deref().and_then(nonempty_trimmed) else {
+                        continue;
+                    };
+                    let entry = records.entry(child_id).or_default();
+                    if entry.parent_conversation_id.is_none() {
+                        entry.parent_conversation_id = Some(parent_id);
+                    }
+                }
+            }
         }
-    };
-    let query = format!(
-        "SELECT conversation_id, {}, {}, {}, {} FROM conversation_summaries",
-        select_col("title"),
-        select_col("parent_conversation_id"),
-        select_col("agent_name"),
-        select_col("workspace_uris"),
-    );
-    let Ok(mut statement) = connection.prepare(&query) else {
-        return records;
-    };
-    let Ok(rows) = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, Option<String>>(0)?,
-            row.get::<_, Option<String>>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            row.get::<_, Option<String>>(3)?,
-            row.get::<_, Option<String>>(4)?,
-        ))
-    }) else {
-        return records;
-    };
-
-    for row in rows.filter_map(Result::ok) {
-        let (id, title, parent_id, agent_name, workspace_uris) = row;
-        let Some(id) = id.as_deref().and_then(nonempty_trimmed) else {
-            continue;
-        };
-        let workspace_key = workspace_uris
-            .as_deref()
-            .and_then(first_workspace_key_from_uris);
-        records.insert(
-            id,
-            SummaryRecord {
-                title: title.as_deref().and_then(nonempty_trimmed),
-                parent_conversation_id: parent_id.as_deref().and_then(nonempty_trimmed),
-                agent_name: agent_name.as_deref().and_then(nonempty_trimmed),
-                workspace_key,
-            },
-        );
     }
     records
+}
+
+pub(crate) fn step_started_at_ms(metadata: &[u8]) -> Option<i64> {
+    proto::timestamp_ms(metadata, &[META_STARTED_AT])
 }
 
 fn first_workspace_key_from_uris(raw: &str) -> Option<String> {
@@ -1109,5 +1135,61 @@ mod tests {
             generations.models.get(&1437).and_then(|m| m.context_window),
             Some(512_000)
         );
+    }
+
+    #[test]
+    fn resolves_side_question_and_nested_subagent_lineage_via_conversation_parents() {
+        let dir = std::env::temp_dir().join(format!(
+            "tokenbar-agy-lineage-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since( std::time::UNIX_EPOCH )
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("conversation_summaries.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                parent_conversation_id TEXT,
+                agent_name TEXT,
+                workspace_uris TEXT
+            );
+            CREATE TABLE conversation_parents (
+                conversation_id TEXT PRIMARY KEY,
+                parent_id TEXT NOT NULL
+            ) WITHOUT ROWID;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('root-1', 'Main Task', '', '', '[\"file:///tmp/repo\"]')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_parents VALUES ('side-1', 'root-1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('sub-1', '', 'side-1', 'research', '[]')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let summaries = load_summary_records(&dir);
+        let (side_root, _, side_root_rec) = resolve_lineage("side-1", &summaries);
+        assert_eq!(side_root, "root-1");
+        assert_eq!(side_root_rec.and_then(|r| r.title.as_deref()), Some("Main Task"));
+
+        let (sub_root, sub_own, _) = resolve_lineage("sub-1", &summaries);
+        assert_eq!(sub_root, "root-1");
+        assert_eq!(sub_own.and_then(|r| r.agent_name.as_deref()), Some("research"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

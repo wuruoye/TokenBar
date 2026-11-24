@@ -81,11 +81,7 @@ final class UnreadWidgetPublisher {
             _ = self.unreadTasks.running
             _ = self.model.activity
             _ = self.model.weeklyQuotaUsageHistories
-            _ = self.settings.showsClaude
-            _ = self.settings.showsAntigravity
-            _ = self.settings.showsWorkBuddy
-            _ = self.settings.showsWith
-            _ = self.settings.showsOpenCode
+            _ = self.settings.enabledPlatformSet
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.isStarted else { return }
@@ -145,14 +141,11 @@ final class UnreadWidgetPublisher {
             self.pendingActivityRefresh = nil
             self.lastActivityRefreshAt = ContinuousClock.now
             await self.model.refreshActivity()
-            if platforms.contains(.codex) {
-                await self.model.refreshQuota(for: .codex)
-            }
-            if platforms.contains(.claude), self.settings.showsClaude {
-                await self.model.refreshQuota(for: .claude)
-            }
-            if platforms.contains(.antigravity), self.settings.showsAntigravity {
-                await self.model.refreshQuota(for: .antigravity)
+            for platform in platforms
+                where self.settings.isPlatformEnabled(platform)
+                    && self.model.providesQuota(for: platform)
+            {
+                await self.model.refreshQuota(for: platform)
             }
         }
     }
@@ -235,21 +228,8 @@ final class UnreadWidgetPublisher {
         model: DashboardModel,
         settings: TokenBarSettings) -> UnreadWidgetSnapshot
     {
-        var platforms: [TokenPlatform] = [.codex]
-        if settings.showsClaude {
-            platforms.append(.claude)
-        }
-        if settings.showsAntigravity {
-            platforms.append(.antigravity)
-        }
-        if settings.showsWorkBuddy {
-            platforms.append(.workbuddy)
-        }
-        if settings.showsWith {
-            platforms.append(.with)
-        }
-        if settings.showsOpenCode {
-            platforms.append(.opencode)
+        let platforms = settings.enabledPlatforms.filter {
+            TokenProviderRegistry.supportsDesktopTasks($0)
         }
         let unread = platforms.flatMap { unreadTasks.tasks[$0] ?? [] }
         let unreadIDs = Set(unread.map { "\($0.platform.rawValue)/\($0.id)" })
