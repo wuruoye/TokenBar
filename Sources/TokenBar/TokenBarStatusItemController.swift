@@ -142,6 +142,9 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
             settings: self.settings,
             openTask: { [weak self] platform, id in
                 self?.openUnreadTask(platform: platform, id: id)
+            },
+            openNewSession: { [weak self] platform in
+                self?.openNewSession(platform: platform)
             })
         self.desktopCard = desktopCard
         desktopCard.start()
@@ -1646,6 +1649,14 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
             try self.sessionLauncher.openUnreadTask(platform: platform, id: id) { [weak self] openedID in
                 self?.unreadTasks.markOpened(platform: platform, id: openedID)
             }
+        } catch {
+            self.showOpenSessionError(error)
+        }
+    }
+
+    private func openNewSession(platform: TokenPlatform) {
+        do {
+            try self.sessionLauncher.openNewSession(platform: platform)
         } catch {
             self.showOpenSessionError(error)
         }

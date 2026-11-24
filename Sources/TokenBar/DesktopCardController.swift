@@ -84,6 +84,7 @@ final class DesktopCardController {
     private let publisher: UnreadWidgetPublisher
     private let settings: TokenBarSettings
     private let openTask: (TokenPlatform, String) -> Void
+    private let openNewSession: (TokenPlatform) -> Void
     private let state = DesktopCardState()
     private var panel: DesktopCardPanel?
     private var hostingView: NSHostingView<DesktopCardView>?
@@ -99,11 +100,13 @@ final class DesktopCardController {
     init(
         publisher: UnreadWidgetPublisher,
         settings: TokenBarSettings,
-        openTask: @escaping (TokenPlatform, String) -> Void)
+        openTask: @escaping (TokenPlatform, String) -> Void,
+        openNewSession: @escaping (TokenPlatform) -> Void)
     {
         self.publisher = publisher
         self.settings = settings
         self.openTask = openTask
+        self.openNewSession = openNewSession
         if let size = UserDefaults.standard.string(forKey: Defaults.size).flatMap(DesktopCardSize.init(rawValue:)) {
             self.state.size = size
         }
@@ -183,6 +186,7 @@ final class DesktopCardController {
             open: { [weak self] platform, taskID in
                 self?.openTask(TokenPlatform(rawValue: platform), taskID)
             },
+            openNewSession: self.openNewSession,
             drag: { [weak self] phase in
                 self?.move(phase)
             },

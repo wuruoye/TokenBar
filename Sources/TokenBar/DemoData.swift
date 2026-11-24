@@ -1186,6 +1186,7 @@ enum DemoPreviewRenderer {
                     sessions: [], usageDate: nil, resolveClaudeSession: { _ in nil })
             },
             open: { _, _ in },
+            openNewSession: { _ in },
             drag: { _ in },
             resize: { _ in },
             setSize: { _ in },

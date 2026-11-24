@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Foundation
+import OSLog
 import SQLite3
 import TokenBarCore
 
@@ -27,6 +28,7 @@ enum SessionLauncherError: LocalizedError {
 @MainActor
 struct SessionLauncher {
     static let antigravityFocusURL = URL(string: "antigravity://focus")!
+    private static let logger = Logger(subsystem: "com.wuruoye.TokenBar", category: "SessionLauncher")
 
     private let openURL: (URL) -> Bool
     private let resolveClaudeDesktopSessionID: (String) -> String?
@@ -60,6 +62,29 @@ struct SessionLauncher {
         self.launchGrokSession = launchGrokSession
         self.launchAntigravityApplication = launchAntigravityApplication
         self.navigateAntigravityConversation = navigateAntigravityConversation
+    }
+
+    static func newSessionURL(for platform: TokenPlatform) -> URL? {
+        switch platform {
+        case .codex: URL(string: "codex://threads/new")
+        case .claude: URL(string: "claude://code/new")
+        case .antigravity: URL(string: "antigravity://open")
+        default: nil
+        }
+    }
+
+    func openNewSession(platform: TokenPlatform) throws {
+        guard let url = Self.newSessionURL(for: platform) else {
+            throw SessionLauncherError.unsupportedPlatform(platform)
+        }
+        Self.logger.info("Opening a new \(platform.displayName, privacy: .public) session")
+        if platform == .antigravity, AntigravityWorkspaceLauncher().openURLAsync(url) {
+            return
+        }
+        guard self.openURL(url) else {
+            Self.logger.error("Could not open a new \(platform.displayName, privacy: .public) session")
+            throw SessionLauncherError.applicationUnavailable(platform)
+        }
     }
 
     func open(_ session: SessionSummary, onWillOpen: ((String) -> Void)? = nil) throws {
@@ -172,7 +197,7 @@ struct SessionLauncher {
         expectedTitle: String?,
         workspacePath: String?) throws
     {
-        let activated = AntigravityWorkspaceLauncher().openFocusURLAsync()
+        let activated = AntigravityWorkspaceLauncher().openURLAsync(Self.antigravityFocusURL)
             || self.openURL(Self.antigravityFocusURL)
             || self.launchAntigravityApplication()
         guard activated else {
@@ -289,13 +314,14 @@ struct SessionLauncher {
         }
     }
 
-    nonisolated private static func codexThreadID(from sessionID: String) -> String? {
-        if UUID(uuidString: sessionID) != nil {
-            return sessionID
-        }
-        guard sessionID.count >= 36 else { return nil }
+    nonisolated static func codexThreadID(from sessionID: String) -> String? {
         let suffix = String(sessionID.suffix(36))
-        return UUID(uuidString: suffix) == nil ? nil : suffix
+        guard UUID(uuidString: suffix) != nil else { return nil }
+        let prefix = sessionID.dropLast(suffix.count)
+        // Some rollout filenames append a second UUID after the thread UUID.
+        guard sessionID.hasPrefix("rollout-"), prefix.last == "_" else { return suffix }
+        let threadID = String(prefix.dropLast().suffix(36))
+        return UUID(uuidString: threadID) == nil ? nil : threadID
     }
 
     /// Claude Desktop's `code/continue` link accepts `local_` followed by up to
@@ -620,9 +646,9 @@ struct AntigravitySessionResolver {
 private struct AntigravityWorkspaceLauncher {
     private let bundleIdentifier = "com.google.antigravity"
 
-    /// Dispatches `antigravity://focus` asynchronously via LaunchServices so
-    /// `@MainActor` never blocks on the target app's AppleEvent round-trip.
-    func openFocusURLAsync() -> Bool {
+    /// Dispatches the link asynchronously so `@MainActor` never blocks on the
+    /// target app's AppleEvent round-trip.
+    func openURLAsync(_ url: URL) -> Bool {
         guard let application = NSWorkspace.shared
             .urlForApplication(withBundleIdentifier: self.bundleIdentifier)
         else {
@@ -631,7 +657,7 @@ private struct AntigravityWorkspaceLauncher {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
         NSWorkspace.shared.open(
-            [SessionLauncher.antigravityFocusURL],
+            [url],
             withApplicationAt: application,
             configuration: configuration,
             completionHandler: nil)

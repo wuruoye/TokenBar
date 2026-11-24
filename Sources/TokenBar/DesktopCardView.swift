@@ -29,6 +29,7 @@ struct DesktopCardView: View {
     let state: DesktopCardState
     let sessionInfo: (String, String) -> DesktopSessionInfo
     let open: (String, String) -> Void
+    let openNewSession: (TokenPlatform) -> Void
     let drag: (DragPhase) -> Void
     let resize: (DragPhase) -> Void
     let setSize: (DesktopCardSize) -> Void
@@ -116,14 +117,14 @@ struct DesktopCardView: View {
             self.mediumContent(snapshot)
         case .large:
             VStack(alignment: .leading, spacing: CardMetrics.headerSpacing) {
-                CardHeader(snapshot: snapshot, animates: self.state.isVisible)
+                CardHeader(snapshot: snapshot, animates: self.state.isVisible, openNewSession: self.openNewSession)
                 self.listContent(
                     snapshot,
                     height: inner.height - CardMetrics.headerHeight - CardMetrics.headerSpacing)
             }
         case .automatic, .extraLarge:
             VStack(alignment: .leading, spacing: CardMetrics.headerSpacing) {
-                CardHeader(snapshot: snapshot, animates: self.state.isVisible)
+                CardHeader(snapshot: snapshot, animates: self.state.isVisible, openNewSession: self.openNewSession)
                 self.columnContent(
                     snapshot,
                     height: inner.height - CardMetrics.headerHeight - CardMetrics.headerSpacing,
@@ -176,7 +177,7 @@ struct DesktopCardView: View {
         let limit = snapshot.running.isEmpty && snapshot.background.isEmpty ? 2 : 1
         let rows = Array(snapshot.tasks.prefix(limit))
         VStack(alignment: .leading, spacing: CardMetrics.headerSpacing) {
-            CardHeader(snapshot: snapshot, animates: self.state.isVisible)
+            CardHeader(snapshot: snapshot, animates: self.state.isVisible, openNewSession: self.openNewSession)
             if rows.isEmpty {
                 if snapshot.recent.isEmpty {
                     CaughtUpRow()
@@ -648,6 +649,7 @@ private struct RowHighlight: ViewModifier {
 private struct CardHeader: View {
     let snapshot: UnreadWidgetSnapshot
     let animates: Bool
+    let openNewSession: (TokenPlatform) -> Void
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: CardGrid.spacing) {
@@ -662,6 +664,7 @@ private struct CardHeader: View {
                 self.usage(figures: 2)
                 self.usage(figures: 1)
                 self.usage(figures: 1, spacing: 6)
+                self.usage(figures: 0, spacing: 6)
             }
         }
         .frame(height: CardMetrics.headerHeight)
@@ -672,19 +675,37 @@ private struct CardHeader: View {
     private func usage(figures: Int, spacing: CGFloat = 10) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: spacing) {
             ForEach(self.snapshot.platforms) { platform in
-                if let today = platform.today, !today.figures.isEmpty {
-                    HStack(alignment: .firstTextBaseline, spacing: 3) {
+                let provider = TokenPlatform(rawValue: platform.id)
+                let canOpenNewSession = SessionLauncher.newSessionURL(for: provider) != nil
+                let visibleFigures = (platform.today?.figures ?? []).prefix(figures)
+                if canOpenNewSession || !visibleFigures.isEmpty {
+                    let label = HStack(alignment: .firstTextBaseline, spacing: 3) {
                         CardPlatformIcon(platform: platform.id, size: 12)
                             .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1.7 }
                             .padding(.trailing, 2)
-                        ForEach(Array(today.figures.prefix(figures).enumerated()), id: \.offset) { index, figure in
+                        ForEach(Array(visibleFigures.enumerated()), id: \.offset) { index, figure in
                             if index > 0 {
                                 Text("·").foregroundStyle(.tertiary)
                             }
                             Text(figure)
                         }
                     }
-                    .help("\(platform.name) today: \(today.summary)")
+                    let usageHelp = platform.today.map { "\(platform.name) today: \($0.summary)" }
+                    if canOpenNewSession {
+                        let title = "New \(platform.name) session"
+                        Button {
+                            self.openNewSession(provider)
+                        } label: {
+                            label
+                                .frame(height: CardMetrics.headerHeight)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(title)
+                        .help(usageHelp.map { "\(title)\n\($0)" } ?? title)
+                    } else {
+                        label.help(usageHelp ?? "")
+                    }
                 }
             }
         }
