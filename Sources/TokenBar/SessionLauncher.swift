@@ -121,6 +121,7 @@ struct SessionLauncher {
             } else {
                 nil
             }
+            Self.logger.info("Opening Antigravity session \(sessionID, privacy: .public)")
             onWillOpen?(sessionID)
             try self.openAntigravity(
                 conversationID: sessionID,
@@ -178,6 +179,7 @@ struct SessionLauncher {
             guard Self.isSafePathIdentifier(trimmed) else {
                 throw SessionLauncherError.invalidSessionID
             }
+            Self.logger.info("Opening Antigravity task \(trimmed, privacy: .public)")
             onWillOpen?(trimmed)
             try self.openAntigravity(
                 conversationID: trimmed,
@@ -185,6 +187,7 @@ struct SessionLauncher {
                 workspacePath: nil)
             return
         }
+        Self.logger.info("Opening \(platform.displayName, privacy: .public) task \(id, privacy: .public)")
         let url = try Self.deepLink(platform: platform, id: id)
         onWillOpen?(id)
         guard self.openURL(url) else {
@@ -197,10 +200,15 @@ struct SessionLauncher {
         expectedTitle: String?,
         workspacePath: String?) throws
     {
-        let activated = AntigravityWorkspaceLauncher().openURLAsync(Self.antigravityFocusURL)
+        // Activate via `openApplication` rather than `antigravity://focus`:
+        // Antigravity's `handleDeepLink` unconditionally calls `wins[0].focus()`
+        // (the oldest window in creation order), overriding whichever window
+        // `AntigravityConversationNavigator` raises when multiple windows exist.
+        let activated = self.launchAntigravityApplication()
+            || AntigravityWorkspaceLauncher().openURLAsync(Self.antigravityFocusURL)
             || self.openURL(Self.antigravityFocusURL)
-            || self.launchAntigravityApplication()
         guard activated else {
+            Self.logger.error("Could not activate Antigravity for \(conversationID, privacy: .public)")
             throw SessionLauncherError.applicationUnavailable(.antigravity)
         }
         self.navigateAntigravityConversation(conversationID, expectedTitle, workspacePath)
@@ -670,9 +678,12 @@ private struct AntigravityWorkspaceLauncher {
         else {
             return false
         }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
         NSWorkspace.shared.openApplication(
             at: application,
-            configuration: NSWorkspace.OpenConfiguration())
+            configuration: configuration,
+            completionHandler: nil)
         return true
     }
 }
@@ -680,29 +691,30 @@ private struct AntigravityWorkspaceLauncher {
 /// Switches Antigravity's Hub window to `/c/<conversationID>` by pressing the
 /// matching sidebar `AXLink` via macOS Accessibility and focusing `Message input`.
 ///
-/// Antigravity's `antigravity://open` URL scheme resets the Hub router to the
-/// blank new-conversation screen when invoked without a prompt, whereas
-/// `antigravity://focus` brings the existing window forward untouched. Each
-/// window mounts built-in browser `WebContentsView` tabs alongside the local
-/// Hub `WebContentsView`, so TokenBar locates the local `127.0.0.1`/`localhost`
-/// Hub `AXWebArea` by pruning non-Hub `AXWebArea` subtrees under `AXWindows`
-/// (with `AXUIElementCopyElementAtPosition` as a fallback when `AXWindows` is
-/// not yet populated), caches `(webArea, sidebar)` per PID, presses `/c/<id>`
-/// on a `.userInteractive` queue, and focuses `Message input`.
+/// Antigravity's `antigravity://` deep-link handler always focuses `wins[0]`
+/// (the oldest local Hub window) and `antigravity://open` resets the router to
+/// the blank new-conversation screen. TokenBar activates the app directly,
+/// discovers all local `127.0.0.1`/`localhost` Hub `AXWebArea` roots across
+/// windows (pruning embedded browser `WebContentsView` tabs), raises an existing
+/// window already showing `/c/<id>` or navigates the best matching project/main
+/// window, and focuses `Message input`.
 final class AntigravityConversationNavigator: @unchecked Sendable {
     static let shared = AntigravityConversationNavigator()
 
     private static let bundleIdentifier = "com.google.antigravity"
+    private static let logger = Logger(subsystem: "com.wuruoye.TokenBar", category: "AntigravityNavigator")
 
-    private struct CachedHubElements {
+    private struct CachedHubSidebar {
         var webArea: AXUIElement
-        var sidebar: AXUIElement?
+        var sidebar: AXUIElement
     }
 
     private struct HubAncestors {
         var webArea: AXUIElement?
         var sidebar: AXUIElement?
         var window: AXUIElement?
+        var isMain = false
+        var isMinimized = false
     }
 
     private struct HubScanResult {
@@ -715,8 +727,8 @@ final class AntigravityConversationNavigator: @unchecked Sendable {
     }
 
     private enum AttemptOutcome {
-        case pressed(pid: pid_t, root: AXUIElement)
-        case retry(sawLoadedSidebar: Bool)
+        case pressed(pid: pid_t, root: AXUIElement, window: AXUIElement?)
+        case retry(sawLoadedSidebar: Bool, sawLocalHub: Bool)
     }
 
     private let workerQueue = DispatchQueue(
@@ -725,7 +737,7 @@ final class AntigravityConversationNavigator: @unchecked Sendable {
     private let stateLock = NSLock()
     private var generation: UInt64 = 0
     private var hasPromptedForAccessibility = false
-    private var cachedHubByPID: [pid_t: CachedHubElements] = [:]
+    private var cachedSidebarsByPID: [pid_t: [CachedHubSidebar]] = [:]
 
     @MainActor
     func navigate(
@@ -736,54 +748,74 @@ final class AntigravityConversationNavigator: @unchecked Sendable {
         let currentGeneration = self.nextGeneration()
         self.workerQueue.async { [weak self] in
             guard let self else { return }
-            guard self.ensureAccessibilityTrusted(generation: currentGeneration) else { return }
+            guard self.ensureAccessibilityTrusted(generation: currentGeneration) else {
+                Self.logger.warning(
+                    "Accessibility permission unavailable while navigating to \(conversationID, privacy: .public)")
+                return
+            }
 
-            var resolvedMetadata = false
-            var resolvedTitle = expectedTitle
-            var resolvedWorkspaceName = Self.workspaceFolderName(from: workspacePath)
+            let resolvedTarget = AntigravitySessionResolver().target(for: conversationID)
+            let resolvedTitle = expectedTitle ?? resolvedTarget?.title
+            let resolvedProjectID = resolvedTarget?.projectID
+            let resolvedWorkspaceName = Self.workspaceFolderName(from: workspacePath)
+                ?? Self.workspaceFolderName(from: resolvedTarget?.workspacePath)
 
             var didToggleSidebar = false
             var didExpandSection = false
+            var didRequestLocalHubWindow = false
             var stableSidebarMisses = 0
 
-            for attempt in 0 ..< 80 {
+            for attempt in 0 ..< 100 {
                 guard self.isCurrent(generation: currentGeneration) else { return }
 
                 let justExpandedUI = didToggleSidebar || didExpandSection
-                if attempt > 0, (resolvedTitle == nil || resolvedWorkspaceName == nil), !resolvedMetadata {
-                    resolvedMetadata = true
-                    if let target = AntigravitySessionResolver().target(for: conversationID) {
-                        if resolvedTitle == nil {
-                            resolvedTitle = target.title
-                        }
-                        if resolvedWorkspaceName == nil {
-                            resolvedWorkspaceName = Self.workspaceFolderName(from: target.workspacePath)
-                        }
-                    }
-                }
-
                 let outcome = self.tryPressConversationLink(
                     conversationID: conversationID,
                     expectedTitle: resolvedTitle,
+                    expectedProjectID: resolvedProjectID,
                     expectedWorkspaceName: resolvedWorkspaceName,
                     didToggleSidebar: &didToggleSidebar,
                     didExpandSection: &didExpandSection)
 
                 switch outcome {
-                case let .pressed(pid, root):
+                case let .pressed(pid, root, window):
+                    Self.logger.info(
+                        "Navigated to Antigravity session \(conversationID, privacy: .public) on attempt \(attempt)")
                     self.ensureMessageInputFocused(
                         pid: pid,
                         root: root,
+                        window: window,
                         conversationID: conversationID,
                         generation: currentGeneration)
                     return
-                case let .retry(sawLoadedSidebar):
+                case let .retry(sawLoadedSidebar, sawLocalHub):
+                    if !sawLocalHub, !didRequestLocalHubWindow, attempt >= 8 {
+                        // Skip during cold start (< 8s since launch): Antigravity's
+                        // `onPortChanged` + initial startup path creates two overlapping
+                        // windows if `pendingDeepLink` is set before LS finishes booting.
+                        let isWarmWithoutLocalHub = NSRunningApplication
+                            .runningApplications(withBundleIdentifier: Self.bundleIdentifier)
+                            .contains { app in
+                                guard let launchDate = app.launchDate else { return false }
+                                return Date().timeIntervalSince(launchDate) >= 8
+                            }
+                        if isWarmWithoutLocalHub {
+                            didRequestLocalHubWindow = true
+                            Self.logger.info(
+                                "No local Hub window found for \(conversationID, privacy: .public); requesting antigravity://focus")
+                            DispatchQueue.main.async {
+                                _ = AntigravityWorkspaceLauncher().openURLAsync(SessionLauncher.antigravityFocusURL)
+                            }
+                        }
+                    }
                     let expandedThisTurn = !justExpandedUI && (didToggleSidebar || didExpandSection)
                     if expandedThisTurn {
                         stableSidebarMisses = 0
                     } else if sawLoadedSidebar {
                         stableSidebarMisses += 1
                         if stableSidebarMisses >= 15 {
+                            Self.logger.warning(
+                                "Antigravity session \(conversationID, privacy: .public) not found in loaded sidebar after \(attempt + 1) attempts")
                             return
                         }
                     }
@@ -791,6 +823,7 @@ final class AntigravityConversationNavigator: @unchecked Sendable {
 
                 Thread.sleep(forTimeInterval: attempt < 20 ? 0.015 : 0.06)
             }
+            Self.logger.warning("Timed out navigating to Antigravity session \(conversationID, privacy: .public)")
         }
     }
 
@@ -807,16 +840,30 @@ final class AntigravityConversationNavigator: @unchecked Sendable {
         return self.generation == generation
     }
 
-    private func cachedElements(for pid: pid_t) -> CachedHubElements? {
+    private func cachedSidebar(for pid: pid_t, webArea: AXUIElement) -> AXUIElement? {
         self.stateLock.lock()
         defer { self.stateLock.unlock() }
-        return self.cachedHubByPID[pid]
+        return self.cachedSidebarsByPID[pid]?
+            .first(where: { CFEqual($0.webArea, webArea) })?
+            .sidebar
     }
 
-    private func setCachedElements(_ elements: CachedHubElements?, for pid: pid_t) {
+    private func updateCachedSidebar(
+        _ sidebar: AXUIElement?,
+        for pid: pid_t,
+        webArea: AXUIElement,
+        liveWebAreas: [AXUIElement])
+    {
         self.stateLock.lock()
-        self.cachedHubByPID[pid] = elements
-        self.stateLock.unlock()
+        defer { self.stateLock.unlock() }
+        var entries = (self.cachedSidebarsByPID[pid] ?? []).filter { entry in
+            liveWebAreas.contains(where: { CFEqual($0, entry.webArea) })
+                && !CFEqual(entry.webArea, webArea)
+        }
+        if let sidebar {
+            entries.append(CachedHubSidebar(webArea: webArea, sidebar: sidebar))
+        }
+        self.cachedSidebarsByPID[pid] = entries.isEmpty ? nil : entries
     }
 
     private func ensureAccessibilityTrusted(generation: UInt64) -> Bool {
@@ -851,87 +898,102 @@ final class AntigravityConversationNavigator: @unchecked Sendable {
     private func tryPressConversationLink(
         conversationID: String,
         expectedTitle: String?,
+        expectedProjectID: String?,
         expectedWorkspaceName: String?,
         didToggleSidebar: inout Bool,
         didExpandSection: inout Bool) -> AttemptOutcome
     {
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleIdentifier)
-        guard !apps.isEmpty else { return .retry(sawLoadedSidebar: false) }
+        guard !apps.isEmpty else { return .retry(sawLoadedSidebar: false, sawLocalHub: false) }
 
         var sawLoadedSidebar = false
+        var sawLocalHub = false
         var toggleCandidate: (button: AXUIElement, window: AXUIElement?, app: NSRunningApplication)?
-        var expandCandidate: AXUIElement?
+        var expandCandidate: (button: AXUIElement, window: AXUIElement?, app: NSRunningApplication)?
         var titleMatchedWindow: (window: AXUIElement, app: NSRunningApplication)?
 
         for app in apps {
             let pid = app.processIdentifier
-
-            // Fast path: reuse validated Hub AXWebArea / Sidebar for this PID.
-            if let cached = self.cachedElements(for: pid),
-               Self.stringAttribute(kAXRoleAttribute as CFString, of: cached.webArea) == "AXWebArea"
-            {
-                if Self.isShowingSession(cached.webArea, conversationID: conversationID) {
-                    return .pressed(pid: pid, root: cached.webArea)
-                }
-                if let cachedSidebar = cached.sidebar, Self.isSidebarLandmark(cachedSidebar) {
-                    let quickScan = Self.scanSidebar(
-                        cachedSidebar,
-                        conversationID: conversationID,
-                        expectedWorkspaceName: expectedWorkspaceName)
-                    if let link = quickScan.targetLink,
-                       AXUIElementPerformAction(link, kAXPressAction as CFString) == .success
-                    {
-                        return .pressed(pid: pid, root: cached.webArea)
-                    }
-                }
-            } else {
-                self.setCachedElements(nil, for: pid)
-            }
-
             let appElement = AXUIElementCreateApplication(pid)
+            _ = AXUIElementSetMessagingTimeout(appElement, 1.0)
             _ = AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
             _ = AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
 
             let windows = Self.windows(of: appElement)
-            var scannedWebAreas: [AXUIElement] = []
-            let hubRoots = Self.discoverHubRoots(appElement: appElement, windows: windows, pid: pid)
-            for root in hubRoots {
+            let rawRoots = Self.discoverHubRoots(appElement: appElement, windows: windows, pid: pid)
+            var uniqueRoots: [HubAncestors] = []
+            for root in rawRoots {
                 guard let webArea = root.webArea else { continue }
-                if scannedWebAreas.contains(where: { CFEqual($0, webArea) }) {
+                if uniqueRoots.contains(where: { $0.webArea.map { CFEqual($0, webArea) } == true }) {
                     continue
                 }
-                scannedWebAreas.append(webArea)
+                uniqueRoots.append(root)
+            }
+            let liveWebAreas = uniqueRoots.compactMap(\.webArea)
+            if !liveWebAreas.isEmpty {
+                sawLocalHub = true
+            }
 
-                if Self.isShowingSession(webArea, conversationID: conversationID) {
-                    if let window = root.window {
-                        _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-                    }
-                    self.setCachedElements(CachedHubElements(webArea: webArea, sidebar: root.sidebar), for: pid)
-                    return .pressed(pid: pid, root: webArea)
+            // Pass 1: If any open Hub window is already showing the target
+            // conversation, raise that window directly instead of opening a
+            // duplicate copy in another window.
+            let showingOrder = uniqueRoots.enumerated().sorted { lhs, rhs in
+                if lhs.element.isMinimized != rhs.element.isMinimized {
+                    return !lhs.element.isMinimized
                 }
+                if lhs.element.isMain != rhs.element.isMain {
+                    return lhs.element.isMain
+                }
+                return lhs.offset < rhs.offset
+            }
+            for (_, root) in showingOrder {
+                guard let webArea = root.webArea,
+                      Self.isShowingSession(webArea, conversationID: conversationID)
+                else {
+                    continue
+                }
+                Self.raiseAndActivate(window: root.window, app: app)
+                return .pressed(pid: pid, root: webArea, window: root.window)
+            }
 
-                let scan = Self.scanHubWebArea(
+            // Pass 2: Prefer an unminimized Hub window already scoped to the
+            // session's project, then the main/frontmost Hub window.
+            let candidateRoots = Self.orderedCandidateRoots(
+                uniqueRoots,
+                expectedProjectID: expectedProjectID)
+            for root in candidateRoots {
+                guard let webArea = root.webArea else { continue }
+                let cachedSidebar = self.cachedSidebar(for: pid, webArea: webArea)
+                    .flatMap { Self.isSidebarLandmark($0) ? $0 : nil }
+                var scan = Self.scanHubWebArea(
                     webArea,
-                    knownSidebar: root.sidebar,
+                    knownSidebar: cachedSidebar ?? root.sidebar,
                     conversationID: conversationID,
                     expectedWorkspaceName: expectedWorkspaceName)
-                self.setCachedElements(
-                    CachedHubElements(webArea: webArea, sidebar: scan.sidebar ?? root.sidebar),
-                    for: pid)
+                if scan.targetLink == nil, scan.conversationLinkCount == 0, cachedSidebar != nil {
+                    scan = Self.scanHubWebArea(
+                        webArea,
+                        knownSidebar: nil,
+                        conversationID: conversationID,
+                        expectedWorkspaceName: expectedWorkspaceName)
+                }
+                self.updateCachedSidebar(
+                    scan.sidebar ?? root.sidebar,
+                    for: pid,
+                    webArea: webArea,
+                    liveWebAreas: liveWebAreas)
 
                 if let link = scan.targetLink {
-                    if let window = root.window {
-                        _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-                    }
+                    Self.raiseAndActivate(window: root.window, app: app)
                     if AXUIElementPerformAction(link, kAXPressAction as CFString) == .success {
-                        return .pressed(pid: pid, root: webArea)
+                        return .pressed(pid: pid, root: webArea, window: root.window)
                     }
                 }
                 if scan.conversationLinkCount > 0 {
                     sawLoadedSidebar = true
                 }
                 if expandCandidate == nil, let sectionButton = scan.collapsedSectionButton {
-                    expandCandidate = sectionButton
+                    expandCandidate = (sectionButton, root.window, app)
                 }
                 if toggleCandidate == nil,
                    scan.conversationLinkCount == 0,
@@ -948,7 +1010,7 @@ final class AntigravityConversationNavigator: @unchecked Sendable {
                 if let link = scan.targetLink {
                     Self.raiseAndActivate(window: window, app: app)
                     if AXUIElementPerformAction(link, kAXPressAction as CFString) == .success {
-                        return .pressed(pid: pid, root: window)
+                        return .pressed(pid: pid, root: window, window: window)
                     }
                 }
                 if scan.conversationLinkCount > 0 {
@@ -971,23 +1033,55 @@ final class AntigravityConversationNavigator: @unchecked Sendable {
 
         if let matched = titleMatchedWindow {
             Self.raiseAndActivate(window: matched.window, app: matched.app)
-            return .pressed(pid: matched.app.processIdentifier, root: matched.window)
+            return .pressed(pid: matched.app.processIdentifier, root: matched.window, window: matched.window)
         }
 
-        if !didExpandSection, let sectionButton = expandCandidate {
-            if AXUIElementPerformAction(sectionButton, kAXPressAction as CFString) == .success {
+        if !didExpandSection, let candidate = expandCandidate {
+            Self.raiseAndActivate(window: candidate.window, app: candidate.app)
+            if AXUIElementPerformAction(candidate.button, kAXPressAction as CFString) == .success {
                 didExpandSection = true
             }
         } else if !didToggleSidebar, let candidate = toggleCandidate {
-            if let window = candidate.window {
-                Self.raiseAndActivate(window: window, app: candidate.app)
-            }
+            Self.raiseAndActivate(window: candidate.window, app: candidate.app)
             if AXUIElementPerformAction(candidate.button, kAXPressAction as CFString) == .success {
                 didToggleSidebar = true
             }
         }
 
-        return .retry(sawLoadedSidebar: sawLoadedSidebar)
+        return .retry(sawLoadedSidebar: sawLoadedSidebar, sawLocalHub: sawLocalHub)
+    }
+
+    private static func orderedCandidateRoots(
+        _ roots: [HubAncestors],
+        expectedProjectID: String?) -> [HubAncestors]
+    {
+        let normalizedProjectID = expectedProjectID?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let ranked = roots.enumerated().map { index, root in
+            let matchesProject: Bool = if let normalizedProjectID,
+                                          !normalizedProjectID.isEmpty,
+                                          let webArea = root.webArea,
+                                          let hubProject = Self.hubProjectID(of: webArea)?.lowercased()
+            {
+                hubProject == normalizedProjectID
+            } else {
+                false
+            }
+            return (index: index, root: root, matchesProject: matchesProject)
+        }
+        return ranked.sorted { lhs, rhs in
+            if lhs.root.isMinimized != rhs.root.isMinimized {
+                return !lhs.root.isMinimized
+            }
+            if lhs.matchesProject != rhs.matchesProject {
+                return lhs.matchesProject
+            }
+            if lhs.root.isMain != rhs.root.isMain {
+                return lhs.root.isMain
+            }
+            return lhs.index < rhs.index
+        }.map(\.root)
     }
 
     /// Antigravity's editor only auto-focuses `Message input` on route mount
@@ -997,10 +1091,12 @@ final class AntigravityConversationNavigator: @unchecked Sendable {
     private func ensureMessageInputFocused(
         pid: pid_t,
         root: AXUIElement,
+        window: AXUIElement?,
         conversationID: String,
         generation: UInt64)
     {
         let appElement = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetMessagingTimeout(appElement, 1.0)
         let isWebArea = Self.stringAttribute(kAXRoleAttribute as CFString, of: root) == "AXWebArea"
 
         for _ in 0 ..< 30 {
@@ -1008,6 +1104,9 @@ final class AntigravityConversationNavigator: @unchecked Sendable {
             let frontmost = Self.boolAttribute(kAXFrontmostAttribute as CFString, of: appElement) == true
             let routeReady = !isWebArea || Self.isShowingSession(root, conversationID: conversationID)
             if frontmost, routeReady {
+                if let window, Self.boolAttribute(kAXMainAttribute as CFString, of: window) != true {
+                    Self.raiseWindow(window)
+                }
                 if !Self.isMessageInputFocused(appElement: appElement),
                    let input = Self.findMessageInput(in: root)
                 {
@@ -1016,6 +1115,9 @@ final class AntigravityConversationNavigator: @unchecked Sendable {
                 if Self.isMessageInputFocused(appElement: appElement) {
                     Thread.sleep(forTimeInterval: 0.025)
                     guard self.isCurrent(generation: generation) else { return }
+                    if let window, Self.boolAttribute(kAXMainAttribute as CFString, of: window) != true {
+                        Self.raiseWindow(window)
+                    }
                     if Self.isMessageInputFocused(appElement: appElement) {
                         return
                     }
@@ -1047,7 +1149,7 @@ final class AntigravityConversationNavigator: @unchecked Sendable {
         var stack: [AXUIElement] = [root]
         var visited = 0
 
-        while let element = stack.popLast(), visited < 800 {
+        while let element = stack.popLast(), visited < 1200 {
             visited += 1
             let role = Self.stringAttribute(kAXRoleAttribute as CFString, of: element) ?? ""
             if role == "AXTextArea" || role == "AXComboBox" || role == "AXTextField" {
@@ -1086,11 +1188,16 @@ final class AntigravityConversationNavigator: @unchecked Sendable {
 
         // Primary: structural AXWindow -> local Hub AXWebArea (pruning embedded
         // browser WebContentsView tabs in 1 node without coordinate assumptions).
-        let unminimized = windows.filter { Self.boolAttribute(kAXMinimizedAttribute as CFString, of: $0) != true }
-        let orderedWindows = unminimized.isEmpty ? windows : unminimized
-        for window in orderedWindows {
+        for window in windows {
             if let hubArea = Self.hubWebArea(in: window) {
-                results.append(HubAncestors(webArea: hubArea, sidebar: nil, window: window))
+                let isMinimized = Self.boolAttribute(kAXMinimizedAttribute as CFString, of: window) == true
+                let isMain = Self.boolAttribute(kAXMainAttribute as CFString, of: window) == true
+                results.append(HubAncestors(
+                    webArea: hubArea,
+                    sidebar: nil,
+                    window: window,
+                    isMain: isMain,
+                    isMinimized: isMinimized))
             }
         }
         if !results.isEmpty {
@@ -1190,6 +1297,8 @@ final class AntigravityConversationNavigator: @unchecked Sendable {
                 }
             } else if role == kAXWindowRole as String {
                 result.window = current
+                result.isMain = Self.boolAttribute(kAXMainAttribute as CFString, of: current) == true
+                result.isMinimized = Self.boolAttribute(kAXMinimizedAttribute as CFString, of: current) == true
             }
 
             var parent: CFTypeRef?
@@ -1477,6 +1586,19 @@ final class AntigravityConversationNavigator: @unchecked Sendable {
         return host == "127.0.0.1" || host == "localhost" || host == "::1"
     }
 
+    private static func hubProjectID(of element: AXUIElement) -> String? {
+        guard let url = Self.elementURL(of: element),
+              Self.isHubURL(url),
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+              let raw = items.first(where: { $0.name == "project" })?.value?
+                  .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty
+        else {
+            return nil
+        }
+        return raw
+    }
+
     private static func elementURL(of element: AXUIElement) -> URL? {
         for attr in [kAXURLAttribute as CFString, kAXDocumentAttribute as CFString] {
             var value: CFTypeRef?
@@ -1527,9 +1649,18 @@ final class AntigravityConversationNavigator: @unchecked Sendable {
         return name.isEmpty || name == "/" ? nil : name
     }
 
-    private static func raiseAndActivate(window: AXUIElement, app: NSRunningApplication) {
+    private static func raiseWindow(_ window: AXUIElement) {
+        if Self.boolAttribute(kAXMinimizedAttribute as CFString, of: window) == true {
+            _ = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        }
         _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
         _ = AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+    }
+
+    private static func raiseAndActivate(window: AXUIElement?, app: NSRunningApplication) {
+        if let window {
+            Self.raiseWindow(window)
+        }
         _ = app.activate(options: [.activateAllWindows])
     }
 
@@ -1607,5 +1738,7 @@ final class AntigravityConversationNavigator: @unchecked Sendable {
             || windowTitle == truncated
             || windowTitle.hasPrefix(expected + " —")
             || windowTitle.hasPrefix(truncated + " —")
+            || windowTitle.hasPrefix(expected + " -")
+            || windowTitle.hasPrefix(truncated + " -")
     }
 }
