@@ -26,6 +26,7 @@ public final class DashboardModel {
     public static let defaultQuotaRefreshInterval = DashboardModel.defaultBackgroundRefreshInterval
     public static let defaultActivityRefreshInterval = DashboardModel.defaultBackgroundRefreshInterval
     public static let automaticQuotaRefreshMinimumAge: TimeInterval = 60
+    public static let taskCompletionQuotaRefreshMinimumAge: TimeInterval = 15
 
     public private(set) var quotas: [TokenPlatform: DashboardSourceState<QuotaSnapshot>]
     public private(set) var weeklyQuotaUsageHistories: [TokenPlatform: WeeklyQuotaUsageHistory] = [:]
@@ -257,15 +258,25 @@ public final class DashboardModel {
         return true
     }
 
-    public func refreshAll(forceQuota: Bool = true) async {
+    public func refreshAll(
+        forceQuota: Bool = true,
+        includeOnOpenQuotas: Bool = false) async
+    {
         if let refreshAllTask = self.refreshAllTask {
             await refreshAllTask.value
+            if forceQuota || includeOnOpenQuotas {
+                await self.refreshQuotas(
+                    force: forceQuota,
+                    includeOnOpenQuotas: includeOnOpenQuotas)
+            }
             return
         }
 
         let refreshAllTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.refreshQuotas(force: forceQuota)
+            await self.refreshQuotas(
+                force: forceQuota,
+                includeOnOpenQuotas: includeOnOpenQuotas)
             await self.refreshActivity()
         }
         self.refreshAllTask = refreshAllTask
@@ -273,11 +284,16 @@ public final class DashboardModel {
         self.refreshAllTask = nil
     }
 
-    public func refreshQuotas(force: Bool = true) async {
+    public func refreshQuotas(
+        force: Bool = true,
+        includeOnOpenQuotas: Bool = false) async
+    {
         let pending = self.quotaServices.filter { platform, _ in
             self.quotaRefreshEnabledPlatforms.contains(platform)
                 && !self.quotaState(for: platform).isRefreshing
-                && (force || self.shouldAutomaticallyRefreshQuota(for: platform))
+                && (force || self.shouldAutomaticallyRefreshQuota(
+                    for: platform,
+                    includeOnOpenQuotas: includeOnOpenQuotas))
         }
         let attemptedAt = self.now()
         let previous = self.quotas
@@ -451,7 +467,32 @@ public final class DashboardModel {
         return true
     }
 
-    private func shouldAutomaticallyRefreshQuota(for platform: TokenPlatform) -> Bool {
+    public func refreshQuotaIfNeeded(
+        for platform: TokenPlatform,
+        minimumAge: TimeInterval = DashboardModel.automaticQuotaRefreshMinimumAge) async
+    {
+        guard self.quotaRefreshEnabledPlatforms.contains(platform) else { return }
+        let now = self.now()
+        if let lastAttempt = self.lastQuotaRefreshAttemptAt[platform],
+           now.timeIntervalSince(lastAttempt) < minimumAge
+        {
+            return
+        }
+        if let updatedAt = self.quotaState(for: platform).value?.updatedAt,
+           now.timeIntervalSince(updatedAt) < minimumAge
+        {
+            return
+        }
+        await self.refreshQuota(for: platform)
+    }
+
+    private func shouldAutomaticallyRefreshQuota(
+        for platform: TokenPlatform,
+        includeOnOpenQuotas: Bool = false) -> Bool
+    {
+        if platform == .antigravity && !includeOnOpenQuotas {
+            return false
+        }
         let now = self.now()
         if let lastAttempt = self.lastQuotaRefreshAttemptAt[platform],
            now.timeIntervalSince(lastAttempt) < Self.automaticQuotaRefreshMinimumAge

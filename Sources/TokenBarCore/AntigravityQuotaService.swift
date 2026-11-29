@@ -33,12 +33,20 @@ public struct AntigravityQuotaService: QuotaProviding, Sendable {
     public let platform = TokenPlatform.antigravity
 
     struct DaemonEndpoint: Equatable, Sendable {
-        let port: Int
+        let httpsPort: Int?
+        let httpPort: Int?
         let token: String
+
+        init(httpsPort: Int? = nil, httpPort: Int? = nil, token: String) {
+            self.httpsPort = httpsPort
+            self.httpPort = httpPort
+            self.token = token
+        }
     }
 
     private struct DaemonRecord: Decodable {
         let pid: Int32?
+        let httpsPort: Int?
         let httpPort: Int?
         let csrfToken: String?
     }
@@ -47,6 +55,8 @@ public struct AntigravityQuotaService: QuotaProviding, Sendable {
         "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
 
     private let loadDaemonEndpoints: @Sendable () -> [DaemonEndpoint]
+    private let hasDaemonDirectory: @Sendable () -> Bool
+    private let hasRunningServer: @Sendable () -> Bool
     private let loadMainLog: @Sendable () throws -> Data
     private let loadServerLog: @Sendable () throws -> Data
     private let send: @Sendable (URLRequest) async throws -> (Data, URLResponse)
@@ -56,8 +66,17 @@ public struct AntigravityQuotaService: QuotaProviding, Sendable {
         let daemonDirectory = Self.antigravityHomeURL(environment: environment)
             .appendingPathComponent("daemon", isDirectory: true)
         let logDirectory = Self.logDirectory(environment: environment)
+        let loopbackClient = LoopbackLanguageServerHTTPClient()
         self.loadDaemonEndpoints = {
             Self.daemonEndpoints(in: daemonDirectory)
+        }
+        self.hasDaemonDirectory = {
+            var isDir: ObjCBool = false
+            return FileManager.default.fileExists(atPath: daemonDirectory.path, isDirectory: &isDir)
+                && isDir.boolValue
+        }
+        self.hasRunningServer = {
+            Self.hasRunningLanguageServer()
         }
         self.loadMainLog = {
             try Self.loadLog(at: logDirectory.appendingPathComponent("main.log"))
@@ -65,18 +84,22 @@ public struct AntigravityQuotaService: QuotaProviding, Sendable {
         self.loadServerLog = {
             try Self.loadLog(at: logDirectory.appendingPathComponent("language_server.log"))
         }
-        self.send = { request in try await URLSession.shared.data(for: request) }
+        self.send = { request in try await loopbackClient.data(for: request) }
         self.now = Date.init
     }
 
     init(
         loadDaemonEndpoints: @escaping @Sendable () -> [DaemonEndpoint] = { [] },
+        hasDaemonDirectory: @escaping @Sendable () -> Bool = { false },
+        hasRunningServer: @escaping @Sendable () -> Bool = { true },
         loadMainLog: @escaping @Sendable () throws -> Data,
         loadServerLog: @escaping @Sendable () throws -> Data,
         send: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse),
         now: @escaping @Sendable () -> Date = Date.init)
     {
         self.loadDaemonEndpoints = loadDaemonEndpoints
+        self.hasDaemonDirectory = hasDaemonDirectory
+        self.hasRunningServer = hasRunningServer
         self.loadMainLog = loadMainLog
         self.loadServerLog = loadServerLog
         self.send = send
@@ -87,7 +110,7 @@ public struct AntigravityQuotaService: QuotaProviding, Sendable {
         var daemonError: AntigravityQuotaServiceError?
         for endpoint in self.loadDaemonEndpoints() {
             do {
-                return try await self.fetchQuota(port: endpoint.port, token: endpoint.token)
+                return try await self.fetchQuota(endpoint: endpoint)
             } catch let error as AntigravityQuotaServiceError {
                 if case .serverUnavailable = error {
                     continue
@@ -96,15 +119,24 @@ public struct AntigravityQuotaService: QuotaProviding, Sendable {
             }
         }
 
+        if self.hasDaemonDirectory() || !self.hasRunningServer() {
+            throw daemonError ?? AntigravityQuotaServiceError.serverUnavailable
+        }
+
         do {
             let mainLog = try self.loadMainLog()
             let serverLog = try self.loadServerLog()
+            let ports = Self.latestServerPorts(in: serverLog)
             guard let token = Self.latestCSRFToken(in: mainLog),
-                  let port = Self.latestHTTPPort(in: serverLog)
+                  ports.httpsPort != nil || ports.httpPort != nil
             else {
                 throw daemonError ?? AntigravityQuotaServiceError.serverUnavailable
             }
-            return try await self.fetchQuota(port: port, token: token)
+            return try await self.fetchQuota(
+                endpoint: DaemonEndpoint(
+                    httpsPort: ports.httpsPort,
+                    httpPort: ports.httpPort,
+                    token: token))
         } catch let error as AntigravityQuotaServiceError {
             if let daemonError, case .logUnavailable = error {
                 throw daemonError
@@ -113,8 +145,25 @@ public struct AntigravityQuotaService: QuotaProviding, Sendable {
         }
     }
 
-    private func fetchQuota(port: Int, token: String) async throws -> QuotaSnapshot {
-        guard let url = URL(string: "http://127.0.0.1:\(port)\(Self.quotaPath)") else {
+    private func fetchQuota(endpoint: DaemonEndpoint) async throws -> QuotaSnapshot {
+        if let httpsPort = endpoint.httpsPort {
+            do {
+                return try await self.fetchQuota(scheme: "https", port: httpsPort, token: endpoint.token)
+            } catch let error as AntigravityQuotaServiceError {
+                if case .serverUnavailable = error, let httpPort = endpoint.httpPort {
+                    return try await self.fetchQuota(scheme: "http", port: httpPort, token: endpoint.token)
+                }
+                throw error
+            }
+        }
+        guard let httpPort = endpoint.httpPort else {
+            throw AntigravityQuotaServiceError.serverUnavailable
+        }
+        return try await self.fetchQuota(scheme: "http", port: httpPort, token: endpoint.token)
+    }
+
+    private func fetchQuota(scheme: String, port: Int, token: String) async throws -> QuotaSnapshot {
+        guard let url = URL(string: "\(scheme)://127.0.0.1:\(port)\(Self.quotaPath)") else {
             throw AntigravityQuotaServiceError.serverUnavailable
         }
 
@@ -122,6 +171,9 @@ public struct AntigravityQuotaService: QuotaProviding, Sendable {
         request.httpMethod = "POST"
         request.timeoutInterval = 10
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
+        request.setValue("close", forHTTPHeaderField: "Connection")
         request.setValue(token, forHTTPHeaderField: "x-codeium-csrf-token")
         request.httpBody = Data("{}".utf8)
 
@@ -230,12 +282,22 @@ public struct AntigravityQuotaService: QuotaProviding, Sendable {
         Self.lastMatch(in: log, pattern: "--csrf_token ([0-9a-fA-F-]{36})")
     }
 
-    static func latestHTTPPort(in log: Data) -> Int? {
-        Self.lastMatch(
+    static func latestServerPorts(in log: Data) -> (httpsPort: Int?, httpPort: Int?) {
+        let httpsPort = Self.lastMatch(
             in: log,
-            pattern: "listening on random port at ([0-9]{1,5}) for HTTP\\b")
+            pattern: "listening on \\w+ port at ([0-9]{1,5}) for HTTPS\\b")
             .flatMap(Int.init)
             .flatMap { (1 ... 65_535).contains($0) ? $0 : nil }
+        let httpPort = Self.lastMatch(
+            in: log,
+            pattern: "listening on \\w+ port at ([0-9]{1,5}) for HTTP\\b")
+            .flatMap(Int.init)
+            .flatMap { (1 ... 65_535).contains($0) ? $0 : nil }
+        return (httpsPort, httpPort)
+    }
+
+    static func latestHTTPPort(in log: Data) -> Int? {
+        Self.latestServerPorts(in: log).httpPort
     }
 
     private static func lastMatch(in log: Data, pattern: String) -> String? {
@@ -285,7 +347,10 @@ public struct AntigravityQuotaService: QuotaProviding, Sendable {
             .appendingPathComponent(".gemini/antigravity", isDirectory: true)
     }
 
-    static func daemonEndpoints(in directory: URL) -> [DaemonEndpoint] {
+    static func daemonEndpoints(
+        in directory: URL,
+        isLanguageServerProcess: (Int32) -> Bool = Self.isLanguageServerProcess) -> [DaemonEndpoint]
+    {
         let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]
         let files = (try? FileManager.default.contentsOfDirectory(
             at: directory,
@@ -310,34 +375,61 @@ public struct AntigravityQuotaService: QuotaProviding, Sendable {
             return left.modifiedAt > right.modifiedAt
         }
         let decoder = JSONDecoder()
-        var seen = Set<Int>()
+        var seen = Set<String>()
         var endpoints: [DaemonEndpoint] = []
         for candidate in candidates {
             guard let data = try? Data(contentsOf: candidate.url),
                   let record = try? decoder.decode(DaemonRecord.self, from: data),
-                  let port = record.httpPort,
-                  (1 ... 65_535).contains(port),
+                  let pid = record.pid,
+                  isLanguageServerProcess(pid),
                   let token = record.csrfToken?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !token.isEmpty
             else {
                 continue
             }
-            if let pid = record.pid, !Self.isProcessAlive(pid) {
-                continue
-            }
-            if seen.insert(port).inserted {
-                endpoints.append(DaemonEndpoint(port: port, token: token))
+            let httpsPort = record.httpsPort.flatMap { (1 ... 65_535).contains($0) ? $0 : nil }
+            let httpPort = record.httpPort.flatMap { (1 ... 65_535).contains($0) ? $0 : nil }
+            guard httpsPort != nil || httpPort != nil else { continue }
+            let key = "\(httpsPort ?? 0):\(httpPort ?? 0)"
+            if seen.insert(key).inserted {
+                endpoints.append(DaemonEndpoint(httpsPort: httpsPort, httpPort: httpPort, token: token))
             }
         }
         return endpoints
     }
 
-    private static func isProcessAlive(_ pid: Int32) -> Bool {
+    private static func isLanguageServerExecutableName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower == "language_server" || lower.hasPrefix("language_server_")
+    }
+
+    private static func isLanguageServerProcess(_ pid: Int32) -> Bool {
         guard pid > 0 else { return false }
-        if kill(pid, 0) == 0 {
-            return true
+        guard kill(pid, 0) == 0 || errno == EPERM else { return false }
+        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return false }
+        let fullPath = String(
+            decoding: path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) },
+            as: UTF8.self)
+        let basename = URL(fileURLWithPath: fullPath).lastPathComponent
+        return Self.isLanguageServerExecutableName(basename)
+    }
+
+    private static func hasRunningLanguageServer() -> Bool {
+        var mib = [CTL_KERN, KERN_PROC, KERN_PROC_UID, Int32(getuid())]
+        var size = 0
+        guard sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0 else { return false }
+        var processes = [kinfo_proc](
+            repeating: kinfo_proc(),
+            count: size / MemoryLayout<kinfo_proc>.stride + 16)
+        size = processes.count * MemoryLayout<kinfo_proc>.stride
+        guard sysctl(&mib, u_int(mib.count), &processes, &size, nil, 0) == 0 else { return false }
+        for process in processes.prefix(size / MemoryLayout<kinfo_proc>.stride) {
+            if Self.isLanguageServerProcess(process.kp_proc.p_pid) {
+                return true
+            }
         }
-        return errno == EPERM
+        return false
     }
 
     private static func logDirectory(environment: [String: String]) -> URL {
@@ -381,5 +473,48 @@ extension AntigravityQuotaService {
         let window: String?
         let remainingFraction: Double
         let resetTime: String?
+    }
+}
+
+private final class LoopbackLanguageServerHTTPClient: @unchecked Sendable {
+    private let session: URLSession
+
+    init() {
+        self.session = URLSession(
+            configuration: EphemeralHTTPTransport.configuration(bypassesProxy: true),
+            delegate: LoopbackLanguageServerTLSDelegate(),
+            delegateQueue: nil)
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        try await self.session.data(for: request)
+    }
+}
+
+private final class LoopbackLanguageServerTLSDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _: URLSession,
+        task _: URLSessionTask,
+        willPerformHTTPRedirection _: HTTPURLResponse,
+        newRequest _: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void)
+    {
+        completionHandler(nil)
+    }
+
+    func urlSession(
+        _: URLSession,
+        task _: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void)
+    {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              challenge.protectionSpace.host == "127.0.0.1",
+              let serverTrust = challenge.protectionSpace.serverTrust
+        else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        completionHandler(.useCredential, URLCredential(trust: serverTrust))
     }
 }

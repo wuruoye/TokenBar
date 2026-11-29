@@ -233,7 +233,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
             self.installShortcutMonitor()
             self.unreadTasks.refresh()
             Task { @MainActor [weak self] in
-                await self?.model.refreshAll(forceQuota: false)
+                await self?.model.refreshAll(forceQuota: false, includeOnOpenQuotas: true)
             }
             return
         }
@@ -544,6 +544,13 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
             self.updateActivitySessionProjectionAndVisibility(platform: platform)
             self.model.selectedPlatform = platform
             window?.layoutIfNeeded()
+        }
+        if platform == .antigravity {
+            Task { @MainActor [weak self] in
+                await self?.model.refreshQuotaIfNeeded(
+                    for: .antigravity,
+                    minimumAge: DashboardModel.automaticQuotaRefreshMinimumAge)
+            }
         }
     }
 

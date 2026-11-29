@@ -102,12 +102,16 @@ final class UnreadWidgetPublisher {
             self.snapshot = self.recordingReads(from: previous, in: next)
             if self.hasPublishedInitialSnapshot {
                 let nextRunningIDs = Set(next.running.map(\.id))
-                let previousTaskIDs = Set(previous.tasks.map(\.id))
+                let previousTasksByID = Dictionary(
+                    uniqueKeysWithValues: previous.tasks.map { ($0.id, $0) })
                 let finishedPlatforms = previous.running
-                    .filter { !nextRunningIDs.contains($0.id) }
+                    .filter { !nextRunningIDs.contains($0.id) && !$0.isInterrupted }
                     .compactMap { TokenPlatform(rawValue: $0.platform) }
                 let newUnreadPlatforms = next.tasks
-                    .filter { !previousTaskIDs.contains($0.id) }
+                    .filter { task in
+                        guard let prev = previousTasksByID[task.id] else { return true }
+                        return prev.updatedAt != task.updatedAt
+                    }
                     .compactMap { TokenPlatform(rawValue: $0.platform) }
                 let refreshPlatforms = Set(finishedPlatforms).union(newUnreadPlatforms)
                 if !refreshPlatforms.isEmpty {
@@ -145,7 +149,9 @@ final class UnreadWidgetPublisher {
                 where self.settings.isPlatformEnabled(platform)
                     && self.model.providesQuota(for: platform)
             {
-                await self.model.refreshQuota(for: platform)
+                await self.model.refreshQuotaIfNeeded(
+                    for: platform,
+                    minimumAge: DashboardModel.taskCompletionQuotaRefreshMinimumAge)
             }
         }
     }
