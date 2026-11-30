@@ -265,7 +265,8 @@ final class UnreadWidgetPublisher {
                 isRunning: assistant.isRunning,
                 isInBackground: assistant.isInBackground,
                 startedAt: assistant.startedAt,
-                activity: assistant.activity)
+                activity: assistant.activity,
+                unreadNotice: assistant.unreadNotice)
         } else {
             nil
         }

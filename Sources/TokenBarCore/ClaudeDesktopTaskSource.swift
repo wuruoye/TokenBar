@@ -652,6 +652,17 @@ final class ClaudeDesktopTaskSource: DesktopPlatformTaskSource, @unchecked Senda
             let session = sessions[id]
             let runningTask = running.first { $0.id == id }
             let isLive = runningTask != nil && runningTask?.isInterrupted != true
+            let lastFocusedDate = session.map {
+                Date(timeIntervalSince1970: TimeInterval($0.lastFocusedAt) / 1000.0)
+            } ?? .distantPast
+            let currentlyShown = self.isAppActive && self.reader.claudeShownSession() == .session(id)
+            let hasUnseenNotice = if let noticeAt = assistantState.pendingNoticeAt,
+                                     assistantState.pendingNoticeTitle != nil
+            {
+                noticeAt > lastFocusedDate && !currentlyShown
+            } else {
+                false
+            }
             return DesktopPinnedAssistant(
                 platform: .claude,
                 id: id,
@@ -660,7 +671,9 @@ final class ClaudeDesktopTaskSource: DesktopPlatformTaskSource, @unchecked Senda
                 isRunning: isLive,
                 isInBackground: isLive && runningTask?.isInBackground == true,
                 startedAt: isLive ? runningTask?.startedAt : nil,
-                activity: isLive ? runningTask?.activity : nil)
+                activity: isLive ? runningTask?.activity : nil,
+                unreadNotice: hasUnseenNotice ? assistantState.pendingNoticeTitle : nil,
+                unreadNoticeAt: hasUnseenNotice ? assistantState.pendingNoticeAt : nil)
         }
         let assistantTasks = assistantID != nil
             ? DesktopUnreadTaskReader.buildAssistantManagedTasks(

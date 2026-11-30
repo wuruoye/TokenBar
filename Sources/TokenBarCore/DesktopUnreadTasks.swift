@@ -55,6 +55,8 @@ public struct DesktopPinnedAssistant: Equatable, Sendable {
     public let isInBackground: Bool
     public let startedAt: Date?
     public let activity: String?
+    public let unreadNotice: String?
+    public let unreadNoticeAt: Date?
 
     public init(
         platform: TokenPlatform = .antigravity,
@@ -64,7 +66,9 @@ public struct DesktopPinnedAssistant: Equatable, Sendable {
         isRunning: Bool = false,
         isInBackground: Bool = false,
         startedAt: Date? = nil,
-        activity: String? = nil)
+        activity: String? = nil,
+        unreadNotice: String? = nil,
+        unreadNoticeAt: Date? = nil)
     {
         self.platform = platform
         self.id = id
@@ -74,6 +78,8 @@ public struct DesktopPinnedAssistant: Equatable, Sendable {
         self.isInBackground = isInBackground
         self.startedAt = startedAt
         self.activity = activity
+        self.unreadNotice = unreadNotice
+        self.unreadNoticeAt = unreadNoticeAt
     }
 }
 
@@ -183,6 +189,7 @@ public final class DesktopUnreadTaskMonitor {
     @ObservationIgnored private var antigravityFocus: [DesktopFocusChange] = []
     /// Tasks opened from TokenBar, which count as read as soon as their app shows them.
     @ObservationIgnored private var openedAt: [TokenPlatform: [String: Date]] = [:]
+    @ObservationIgnored private var openedAssistantAt: [TokenPlatform: Date] = [:]
     @ObservationIgnored private var pinnedAssistantsByPlatform: [TokenPlatform: DesktopPinnedAssistant] = [:]
     @ObservationIgnored private var assistantTasksByPlatform: [TokenPlatform: [DesktopAssistantManagedTask]] = [:]
     /// Sessions opened from TokenBar per platform, oldest first. Claude and
@@ -218,11 +225,20 @@ public final class DesktopUnreadTaskMonitor {
     }
 
     public var counts: [TokenPlatform: Int] {
-        self.tasks.mapValues(\.count)
+        var result = self.tasks.mapValues(\.count)
+        if let assistant = self.pinnedAssistant,
+           assistant.unreadNotice != nil,
+           self.enabledPlatforms.contains(assistant.platform)
+        {
+            result[assistant.platform, default: 0] += 1
+        }
+        return result
     }
 
     public func count(for platform: TokenPlatform) -> Int {
-        self.tasks[platform]?.count ?? 0
+        let base = self.tasks[platform]?.count ?? 0
+        let assistantExtra = (self.pinnedAssistant?.platform == platform && self.pinnedAssistant?.unreadNotice != nil) ? 1 : 0
+        return base + assistantExtra
     }
 
     public nonisolated static let claudeBundleIdentifier = "com.anthropic.claudefordesktop"
@@ -311,6 +327,11 @@ public final class DesktopUnreadTaskMonitor {
             ?? self.held[platform]?[id]?.task.updatedAt
         let effectiveOpenedAt = max(now, currentUpdatedAt ?? .distantPast)
         self.openedAt[platform, default: [:]][id] = effectiveOpenedAt
+        if self.pinnedAssistantsByPlatform[platform]?.id == id {
+            let noticeAt = self.pinnedAssistantsByPlatform[platform]?.unreadNoticeAt ?? .distantPast
+            self.openedAssistantAt[platform] = max(effectiveOpenedAt, noticeAt)
+            self.recomputePinnedAssistant()
+        }
         if platform == .claude || platform == .antigravity {
             self.opens[platform] = (self.opens[platform] ?? []).filter {
                 now.timeIntervalSince($0.at) < Self.visitHistoryLimit
@@ -394,6 +415,7 @@ public final class DesktopUnreadTaskMonitor {
         self.assistantManagedTasks = []
         self.pinnedAssistantsByPlatform = [:]
         self.assistantTasksByPlatform = [:]
+        self.openedAssistantAt = [:]
         self.reported = [:]
         self.held = [:]
         self.existing = [:]
@@ -470,7 +492,25 @@ public final class DesktopUnreadTaskMonitor {
         let activePlatform = [TokenPlatform.claude, .antigravity].first {
             self.enabledPlatforms.contains($0) && self.pinnedAssistantsByPlatform[$0] != nil
         }
-        let nextAssistant = activePlatform.flatMap { self.pinnedAssistantsByPlatform[$0] }
+        var nextAssistant = activePlatform.flatMap { self.pinnedAssistantsByPlatform[$0] }
+        if let assistant = nextAssistant,
+           let noticeAt = assistant.unreadNoticeAt,
+           let platform = activePlatform,
+           let openedAt = self.openedAssistantAt[platform],
+           openedAt >= noticeAt
+        {
+            nextAssistant = DesktopPinnedAssistant(
+                platform: assistant.platform,
+                id: assistant.id,
+                title: assistant.title,
+                workspacePath: assistant.workspacePath,
+                isRunning: assistant.isRunning,
+                isInBackground: assistant.isInBackground,
+                startedAt: assistant.startedAt,
+                activity: assistant.activity,
+                unreadNotice: nil,
+                unreadNoticeAt: nil)
+        }
         let nextTasks = activePlatform.flatMap { self.assistantTasksByPlatform[$0] } ?? []
         if self.pinnedAssistant != nextAssistant {
             self.pinnedAssistant = nextAssistant

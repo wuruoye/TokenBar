@@ -304,6 +304,8 @@ extension DesktopUnreadTaskReader {
             sessionID: String?,
             hostSessionID: String?,
             title: String?,
+            pendingNoticeTitle: String?,
+            pendingNoticeAt: Date?,
             tasks: [AntigravityRawAssistantTask],
             sessionHints: [String: String],
             watchedOrQueuedIDs: Set<String>,
@@ -320,7 +322,7 @@ extension DesktopUnreadTaskReader {
         }
         guard let url = candidateURL else {
             cache = nil
-            return (nil, nil, nil, nil, [], [:], [], [], [:])
+            return (nil, nil, nil, nil, nil, nil, [], [:], [], [], [:])
         }
         let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
         let modifiedAt = attributes?[.modificationDate] as? Date
@@ -342,6 +344,8 @@ extension DesktopUnreadTaskReader {
                 sessionID: parsed.sessionID,
                 hostSessionID: parsed.hostSessionID,
                 title: parsed.title,
+                pendingNoticeTitle: parsed.pendingNoticeTitle,
+                pendingNoticeAt: parsed.pendingNoticeAt,
                 rawTasks: parsed.rawTasks,
                 sessionHints: parsed.sessionHints,
                 watchedOrQueuedIDs: parsed.watchedOrQueuedIDs,
@@ -357,6 +361,8 @@ extension DesktopUnreadTaskReader {
             state.sessionID,
             state.hostSessionID,
             state.title,
+            state.pendingNoticeTitle,
+            state.pendingNoticeAt,
             liveTasks,
             state.sessionHints,
             state.watchedOrQueuedIDs,
@@ -412,6 +418,8 @@ extension DesktopUnreadTaskReader {
         sessionID: String?,
         hostSessionID: String?,
         title: String?,
+        pendingNoticeTitle: String?,
+        pendingNoticeAt: Date?,
         rawTasks: [AntigravityRawAssistantTask],
         sessionHints: [String: String],
         watchedOrQueuedIDs: Set<String>,
@@ -422,12 +430,14 @@ extension DesktopUnreadTaskReader {
               data.count <= 1_024 * 1_024,
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         else {
-            return (nil, nil, nil, nil, [], [:], [], [], [:])
+            return (nil, nil, nil, nil, nil, nil, [], [:], [], [], [:])
         }
         var assistantProvider: TokenPlatform?
         var sessionID: String?
         var hostSessionID: String?
         var assistantTitle: String?
+        var pendingNoticeTitle: String?
+        var pendingNoticeAt: Date?
         if let assistant = root["assistant"] as? [String: Any],
            (assistant["enabled"] as? Bool) == true
         {
@@ -453,6 +463,14 @@ extension DesktopUnreadTaskReader {
                     hostSessionID = rawHostID
                 }
                 assistantTitle = (assistant["title"] as? String).flatMap(DesktopUnreadTurnReader.flattened)
+                if let notice = assistant["pendingNotice"] as? [String: Any],
+                   let nTitle = (notice["title"] as? String).flatMap(DesktopUnreadTurnReader.flattened),
+                   let updatedAtMs = (notice["updatedAtMs"] as? NSNumber)?.doubleValue,
+                   updatedAtMs > 0
+                {
+                    pendingNoticeTitle = nTitle
+                    pendingNoticeAt = Date(timeIntervalSince1970: updatedAtMs / 1000.0)
+                }
             }
         }
 
@@ -551,6 +569,8 @@ extension DesktopUnreadTaskReader {
             sessionID,
             hostSessionID,
             assistantTitle,
+            pendingNoticeTitle,
+            pendingNoticeAt,
             rawTasks,
             sessionHints,
             watchedOrQueuedIDs,
@@ -1589,6 +1609,8 @@ struct AntigravityAssistantStateCache: Equatable, Sendable {
     let sessionID: String?
     let hostSessionID: String?
     let title: String?
+    let pendingNoticeTitle: String?
+    let pendingNoticeAt: Date?
     let rawTasks: [AntigravityRawAssistantTask]
     let sessionHints: [String: String]
     let watchedOrQueuedIDs: Set<String>
@@ -1935,6 +1957,15 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
             let session = sessions[id]
             let runningTask = running.first { $0.id == id }
             let isLive = runningTask != nil && runningTask?.isInterrupted != true
+            let lastViewed = session?.lastUserViewAt ?? .distantPast
+            let currentlyShown = self.isAppActive && self.tracker.state.shownSessionID == id
+            let hasUnseenNotice = if let noticeAt = assistantState.pendingNoticeAt,
+                                     assistantState.pendingNoticeTitle != nil
+            {
+                noticeAt > lastViewed && !currentlyShown
+            } else {
+                false
+            }
             return DesktopPinnedAssistant(
                 platform: .antigravity,
                 id: id,
@@ -1943,7 +1974,9 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
                 isRunning: isLive,
                 isInBackground: isLive && runningTask?.isInBackground == true,
                 startedAt: isLive ? runningTask?.startedAt : nil,
-                activity: isLive ? runningTask?.activity : nil)
+                activity: isLive ? runningTask?.activity : nil,
+                unreadNotice: hasUnseenNotice ? assistantState.pendingNoticeTitle : nil,
+                unreadNoticeAt: hasUnseenNotice ? assistantState.pendingNoticeAt : nil)
         }
         let assistantTasks = assistantID != nil
             ? DesktopUnreadTaskReader.buildAssistantManagedTasks(

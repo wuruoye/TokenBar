@@ -748,6 +748,11 @@ private struct PinnedAssistantRow: View {
                 }
                 .frame(width: CardGrid.iconColumn)
                 HStack(spacing: 5) {
+                    if !self.assistant.isRunning, self.assistant.unreadNotice != nil {
+                        Circle()
+                            .fill(CardAccent.tint(for: self.assistant.platform))
+                            .frame(width: 6.5, height: 6.5)
+                    }
                     Text(self.assistant.title)
                         .font(CardFont.sans(12, .semibold))
                         .foregroundStyle(.primary)
@@ -757,6 +762,11 @@ private struct PinnedAssistantRow: View {
                         Text("· \(activity)")
                             .font(CardFont.sans(11))
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else if let notice = self.assistant.unreadNotice {
+                        Text("· \(notice)")
+                            .font(CardFont.sans(11, .medium))
+                            .foregroundStyle(.primary.opacity(0.88))
                             .lineLimit(1)
                     } else if self.managedCount > 0 {
                         Text("· \(self.managedCount) managed")
@@ -780,9 +790,13 @@ private struct PinnedAssistantRow: View {
             .padding(.horizontal, CardGrid.highlightOutset)
             .background {
                 let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+                let hasNotice = !self.assistant.isRunning && self.assistant.unreadNotice != nil
+                let tint = CardAccent.tint(for: self.assistant.platform)
                 ZStack {
-                    shape.fill(Color.primary.opacity(self.isHovered ? 0.08 : 0.04))
-                    shape.strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+                    shape.fill(hasNotice
+                        ? tint.opacity(self.isHovered ? 0.14 : 0.08)
+                        : Color.primary.opacity(self.isHovered ? 0.08 : 0.04))
+                    shape.strokeBorder(hasNotice ? tint.opacity(0.28) : Color.primary.opacity(0.06), lineWidth: 0.5)
                 }
             }
             .padding(.horizontal, -CardGrid.highlightOutset)
@@ -818,6 +832,11 @@ private struct PinnedAssistantChip: View {
                             .frame(width: 15, height: 15)
                     }
                     CardPlatformIcon(platform: self.assistant.platform, size: 11)
+                }
+                if !self.assistant.isRunning, self.assistant.unreadNotice != nil {
+                    Circle()
+                        .fill(CardAccent.tint(for: self.assistant.platform))
+                        .frame(width: 5.5, height: 5.5)
                 }
                 if self.showsTitle {
                     Text(self.assistant.title)

@@ -108,6 +108,7 @@ struct UnreadWidgetSnapshot: Equatable, Sendable {
         let isInBackground: Bool
         let startedAt: Date?
         let activity: String?
+        let unreadNotice: String?
 
         var id: String {
             "\(self.platform)/\(self.taskID)"
@@ -121,7 +122,8 @@ struct UnreadWidgetSnapshot: Equatable, Sendable {
             isRunning: Bool = false,
             isInBackground: Bool = false,
             startedAt: Date? = nil,
-            activity: String? = nil)
+            activity: String? = nil,
+            unreadNotice: String? = nil)
         {
             self.platform = platform
             self.taskID = taskID
@@ -131,6 +133,7 @@ struct UnreadWidgetSnapshot: Equatable, Sendable {
             self.isInBackground = isInBackground
             self.startedAt = startedAt
             self.activity = activity
+            self.unreadNotice = unreadNotice
         }
     }
 
