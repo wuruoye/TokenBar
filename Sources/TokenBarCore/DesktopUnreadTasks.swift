@@ -62,6 +62,8 @@ public final class DesktopUnreadTaskMonitor {
     public private(set) var tasks: [TokenPlatform: [DesktopUnreadTask]] = [:]
     /// Tasks still running a turn per platform, most recently started first.
     public private(set) var running: [TokenPlatform: [DesktopRunningTask]] = [:]
+    /// Session IDs excluded from completed/recent card lists per platform (such as pinned AGY assistant).
+    public private(set) var hiddenFromRecent: [TokenPlatform: Set<String>] = [:]
 
     /// A time an app was in front.
     private struct Visit {
@@ -176,6 +178,7 @@ public final class DesktopUnreadTaskMonitor {
         for platform in disabled {
             self.tasks.removeValue(forKey: platform)
             self.running.removeValue(forKey: platform)
+            self.hiddenFromRecent.removeValue(forKey: platform)
             self.reported.removeValue(forKey: platform)
             self.held.removeValue(forKey: platform)
             self.existing.removeValue(forKey: platform)
@@ -261,6 +264,11 @@ public final class DesktopUnreadTaskMonitor {
                 Task { @MainActor [weak self] in
                     self?.acceptRunning(tasks, for: platform)
                 }
+            },
+            publishHiddenFromRecent: { [weak self] platform, ids in
+                Task { @MainActor [weak self] in
+                    self?.acceptHiddenFromRecent(ids, for: platform)
+                }
             })
         self.watcher = watcher
         watcher.setAppActive(self.isClaudeActive, for: .claude)
@@ -273,6 +281,7 @@ public final class DesktopUnreadTaskMonitor {
         self.watcher = nil
         self.tasks = [:]
         self.running = [:]
+        self.hiddenFromRecent = [:]
         self.reported = [:]
         self.held = [:]
         self.existing = [:]
@@ -331,6 +340,20 @@ public final class DesktopUnreadTaskMonitor {
         // A new turn means the user saw the last one.
         if !(self.held[platform] ?? [:]).isEmpty {
             self.publishTasks(for: platform)
+        }
+    }
+
+    private func acceptHiddenFromRecent(_ ids: Set<String>, for platform: TokenPlatform) {
+        guard self.watcher != nil,
+              self.enabledPlatforms.contains(platform),
+              self.hiddenFromRecent[platform, default: []] != ids
+        else {
+            return
+        }
+        if ids.isEmpty {
+            self.hiddenFromRecent.removeValue(forKey: platform)
+        } else {
+            self.hiddenFromRecent[platform] = ids
         }
     }
 
@@ -503,6 +526,8 @@ struct DesktopUnreadTaskReader: Sendable {
     let claudeProjectsDirectory: URL
     let claudeMainLog: URL
     let antigravityHome: URL
+    let assistantStateURL: URL
+    let assistantGateURL: URL
     let backgroundTasksDirectory: URL
     let hosted: DesktopHostedTaskReader
 
@@ -512,6 +537,8 @@ struct DesktopUnreadTaskReader: Sendable {
         claudeProjectsDirectory: URL,
         claudeMainLog: URL,
         antigravityHome: URL = AntigravityQuotaService.antigravityHomeURL(environment: [:]),
+        assistantStateURL: URL? = nil,
+        assistantGateURL: URL? = nil,
         backgroundTasksDirectory: URL = ExternalBackgroundTaskReader.directory(environment: [:]),
         hosted: DesktopHostedTaskReader = DesktopHostedTaskReader(environment: [:]))
     {
@@ -520,6 +547,14 @@ struct DesktopUnreadTaskReader: Sendable {
         self.claudeProjectsDirectory = claudeProjectsDirectory
         self.claudeMainLog = claudeMainLog
         self.antigravityHome = antigravityHome
+        self.assistantStateURL = assistantStateURL
+            ?? antigravityHome
+                .appendingPathComponent("assistant", isDirectory: true)
+                .appendingPathComponent("state.json", isDirectory: false)
+        self.assistantGateURL = assistantGateURL
+            ?? backgroundTasksDirectory
+                .deletingLastPathComponent()
+                .appendingPathComponent("assistant-gate.json", isDirectory: false)
         self.backgroundTasksDirectory = backgroundTasksDirectory
         self.hosted = hosted
     }
@@ -534,6 +569,12 @@ struct DesktopUnreadTaskReader: Sendable {
             .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
             ?? fileManager.homeDirectoryForCurrentUser
             .appendingPathComponent(".claude", isDirectory: true)
+        let antigravityHome = AntigravityQuotaService.antigravityHomeURL(environment: environment)
+        let backgroundTasksDirectory = ExternalBackgroundTaskReader.directory(environment: environment)
+        let assistantStateURL = environment["AGENT_ASSISTANT_HOME"]
+            .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true).appendingPathComponent("state.json", isDirectory: false) }
+        let assistantGateURL = environment["TOKENBAR_ASSISTANT_GATE_PATH"]
+            .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: false) }
         self.init(
             codexHome: CodexAuthStore.codexHomeURL(environment: environment),
             claudeSupportDirectory: applicationSupport
@@ -542,8 +583,10 @@ struct DesktopUnreadTaskReader: Sendable {
                 .appendingPathComponent("projects", isDirectory: true),
             claudeMainLog: fileManager.homeDirectoryForCurrentUser
                 .appendingPathComponent("Library/Logs/Claude/main.log", isDirectory: false),
-            antigravityHome: AntigravityQuotaService.antigravityHomeURL(environment: environment),
-            backgroundTasksDirectory: ExternalBackgroundTaskReader.directory(environment: environment),
+            antigravityHome: antigravityHome,
+            assistantStateURL: assistantStateURL,
+            assistantGateURL: assistantGateURL,
+            backgroundTasksDirectory: backgroundTasksDirectory,
             hosted: DesktopHostedTaskReader(environment: environment))
     }
 
@@ -674,6 +717,7 @@ typealias DesktopPlatformPublish = @Sendable (
 ) -> Void
 
 typealias DesktopPlatformPublishRunning = @Sendable (TokenPlatform, [DesktopRunningTask]) -> Void
+typealias DesktopPlatformPublishHidden = @Sendable (TokenPlatform, Set<String>) -> Void
 
 enum DesktopEventMatch: Comparable {
     case none
@@ -725,7 +769,8 @@ final class DesktopUnreadTaskWatcher: @unchecked Sendable {
         claudeTrackerStateURL: URL?,
         antigravityTrackerStateURL: URL? = nil,
         publish: @escaping DesktopPlatformPublish,
-        publishRunning: @escaping DesktopPlatformPublishRunning)
+        publishRunning: @escaping DesktopPlatformPublishRunning,
+        publishHiddenFromRecent: @escaping DesktopPlatformPublishHidden = { _, _ in })
     {
         self.reader = reader
         self.enabledPlatforms = enabledPlatforms.intersection(DesktopUnreadTaskReader.platforms)
@@ -749,7 +794,8 @@ final class DesktopUnreadTaskWatcher: @unchecked Sendable {
                 turns: self.turns,
                 stateURL: antigravityTrackerStateURL,
                 publish: publish,
-                publishRunning: publishRunning),
+                publishRunning: publishRunning,
+                publishHiddenFromRecent: publishHiddenFromRecent),
             WorkBuddyDesktopTaskSource(
                 queue: self.queue,
                 reader: reader,

@@ -614,6 +614,8 @@ pub struct DesktopTaskMonitor {
     agy_background_ids: HashSet<String>,
     agy_subagent_cache: HashMap<PathBuf, (FileStamp, AgySubagentMeta)>,
     agy_swarm_cache: HashMap<PathBuf, (FileStamp, AgySwarmManifest)>,
+    agy_assistant_cache: Option<(PathBuf, Option<FileStamp>, Option<String>)>,
+    active_agy_assistant_id: Option<String>,
     codex_turns: HashMap<PathBuf, CodexTurnProgress>,
     codex_previews: HashMap<PathBuf, (FileStamp, CodexPreview)>,
     codex_unread_cache: Option<(PathBuf, FileStamp, HashSet<String>)>,
@@ -661,6 +663,8 @@ impl DesktopTaskMonitor {
             agy_background_ids: HashSet::new(),
             agy_subagent_cache: HashMap::new(),
             agy_swarm_cache: HashMap::new(),
+            agy_assistant_cache: None,
+            active_agy_assistant_id: None,
             codex_turns: HashMap::new(),
             codex_previews: HashMap::new(),
             codex_unread_cache: None,
@@ -980,6 +984,11 @@ impl DesktopTaskMonitor {
 
     /// Port of `UnreadWidgetPublisher.recordingReads`.
     fn recording_reads(&mut self, next: &DesktopTaskSnapshot, now_ms: i64) -> Vec<DesktopRecentTask> {
+        let hidden_key = self
+            .active_agy_assistant_id
+            .as_deref()
+            .map(|id| task_key("antigravity", id));
+        let is_hidden = |key: &str| hidden_key.as_deref() == Some(key);
         let current: HashSet<String> = next
             .unread
             .iter()
@@ -988,7 +997,7 @@ impl DesktopTaskMonitor {
             .collect();
         for task in self.previous.running.iter().chain(&self.previous.background) {
             let key = task_key(&task.platform, &task.id);
-            if current.contains(&key) {
+            if current.contains(&key) || is_hidden(&key) {
                 continue;
             }
             let item = DesktopRecentTask {
@@ -1001,7 +1010,8 @@ impl DesktopTaskMonitor {
             };
             self.finished_turns.insert(key, (item, now_ms));
         }
-        self.finished_turns.retain(|key, _| !current.contains(key));
+        self.finished_turns
+            .retain(|key, _| !current.contains(key) && !is_hidden(key));
         let settled: Vec<DesktopRecentTask> = self
             .finished_turns
             .values()
@@ -1015,7 +1025,10 @@ impl DesktopTaskMonitor {
             .previous
             .unread
             .iter()
-            .filter(|t| !current.contains(&task_key(&t.platform, &t.id)))
+            .filter(|t| {
+                let key = task_key(&t.platform, &t.id);
+                !current.contains(&key) && !is_hidden(&key)
+            })
             .map(|t| DesktopRecentTask {
                 id: t.id.clone(),
                 platform: t.platform.clone(),
@@ -1026,13 +1039,20 @@ impl DesktopTaskMonitor {
             })
             .collect();
         read.extend(settled);
-        if !read.is_empty() {
-            let read_keys: HashSet<String> = read.iter().map(|t| task_key(&t.platform, &t.id)).collect();
+        let had_hidden_in_history = self
+            .read_history
+            .iter()
+            .any(|t| is_hidden(&task_key(&t.platform, &t.id)));
+        if !read.is_empty() || had_hidden_in_history {
+            let mut excluded_keys: HashSet<String> = read.iter().map(|t| task_key(&t.platform, &t.id)).collect();
+            if let Some(hk) = &hidden_key {
+                excluded_keys.insert(hk.clone());
+            }
             let mut history = read;
             history.extend(
                 self.read_history
                     .iter()
-                    .filter(|t| !read_keys.contains(&task_key(&t.platform, &t.id)))
+                    .filter(|t| !excluded_keys.contains(&task_key(&t.platform, &t.id)))
                     .cloned(),
             );
             history.truncate(READ_HISTORY_LIMIT);
@@ -1040,7 +1060,10 @@ impl DesktopTaskMonitor {
         }
         self.read_history
             .iter()
-            .filter(|t| !current.contains(&task_key(&t.platform, &t.id)))
+            .filter(|t| {
+                let key = task_key(&t.platform, &t.id);
+                !current.contains(&key) && !is_hidden(&key)
+            })
             .take(RECENT_LIMIT)
             .cloned()
             .collect()
@@ -1234,7 +1257,13 @@ impl DesktopTaskMonitor {
         self.agy_background_ids = next_background_ids;
 
         let active = self.was_active_since("antigravity", self.previous.generated_at_ms);
-        let unread_ids = self.agy.update(&sessions, &foreground_ids, &waiting, active, now_ms);
+        let mut unread_ids = self.agy.update(&sessions, &foreground_ids, &waiting, active, now_ms);
+        let assistant_id = self.read_agy_assistant_id(root);
+        self.active_agy_assistant_id = assistant_id.clone();
+        if let Some(aid) = &assistant_id {
+            unread_ids.remove(aid);
+            self.agy.mark_viewed(aid, now_ms, now_ms, false);
+        }
         let mut unread = Vec::new();
         for id in unread_ids {
             let Some(session) = sessions.get(&id) else {
@@ -1266,7 +1295,11 @@ impl DesktopTaskMonitor {
         }
         self.agy_turns.retain(|p, _| followed.contains(p));
         self.agy_backgrounds.retain(|p, _| followed.contains(p));
-        let existing = sessions.values().filter(|s| !s.archived).map(|s| s.id.clone()).collect();
+        let existing = sessions
+            .values()
+            .filter(|s| !s.archived && assistant_id.as_deref() != Some(s.id.as_str()))
+            .map(|s| s.id.clone())
+            .collect();
         Some((unread, existing, running))
     }
 
@@ -1398,6 +1431,67 @@ impl DesktopTaskMonitor {
             }
         }
         running
+    }
+
+    fn agy_assistant_state_path(&self, root: &Path) -> Option<PathBuf> {
+        let local = root.join("assistant/state.json");
+        if local.is_file() {
+            return Some(local);
+        }
+        let state_path = self.state_path.as_ref()?;
+        if let Some(dir) = std::env::var_os("AGENT_ASSISTANT_HOME").filter(|s| !s.is_empty()) {
+            let path = PathBuf::from(dir).join("state.json");
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        if let Some(gate) = std::env::var_os("TOKENBAR_ASSISTANT_GATE_PATH").filter(|s| !s.is_empty()) {
+            let path = PathBuf::from(gate);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        if let Some(sibling) = state_path.parent().map(|p| p.join("assistant-gate.json")) {
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(appdata) = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA")) {
+            let path = PathBuf::from(appdata).join("TokenBar/assistant-gate.json");
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(home) = std::env::var_os("HOME") {
+            let path = PathBuf::from(home).join("Library/Application Support/TokenBar/assistant-gate.json");
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    fn read_agy_assistant_id(&mut self, root: &Path) -> Option<String> {
+        let Some(path) = self.agy_assistant_state_path(root) else {
+            self.agy_assistant_cache = None;
+            return None;
+        };
+        let stamp = file_stamp(&path);
+        if let Some((cached_path, cached_stamp, cached_id)) = &self.agy_assistant_cache {
+            if cached_path == &path && cached_stamp == &stamp {
+                return cached_id.clone();
+            }
+        }
+        let parsed = stamp
+            .as_ref()
+            .filter(|s| s.len <= 256 * 1024)
+            .and_then(|_| fs::read(&path).ok())
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|json| parse_agy_assistant_id(&json));
+        self.agy_assistant_cache = Some((path, stamp, parsed.clone()));
+        parsed
     }
 
     fn external_background_tasks_dir(&self, root: &Path) -> Option<PathBuf> {
@@ -2649,6 +2743,26 @@ fn agy_generic_background_fallback(content: &str) -> Option<String> {
 
 fn is_safe_agy_id(id: &str) -> bool {
     !id.is_empty() && !id.contains('/') && !id.contains('\\') && !id.contains("..")
+}
+
+fn parse_agy_assistant_id(json: &Value) -> Option<String> {
+    let assistant = json.get("assistant")?.as_object()?;
+    if assistant.get("enabled").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let provider = assistant
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    if !matches!(provider.as_deref(), None | Some("") | Some("antigravity")) {
+        return None;
+    }
+    let session_id = assistant
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| is_safe_agy_id(id))?;
+    Some(session_id.to_string())
 }
 
 fn is_auxiliary_agy_agent(name: &str) -> bool {
@@ -4126,5 +4240,103 @@ mod tests {
         // Once all steps finish, activity falls back to the latest focus or progress note.
         turn.apply(r#"{"type":"PLANNER_RESPONSE","source":"MODEL","tool_calls":[{"name":"update_steps","args":{"steps":"[{\"status\":\"done\",\"title\":\"核对俄勒冈子网与 SSH 密钥配置\"},{\"status\":\"done\",\"title\":\"分配 Premium IP 并创建俄勒冈实例\"},{\"status\":\"done\",\"title\":\"验证 SSH 与 IP 路由并同步 1Password\"}]"}}]}"#);
         assert_eq!(turn.activity().as_deref(), Some("分配俄勒冈 Premium IP"));
+    }
+
+    #[test]
+    fn antigravity_assistant_session_never_enters_unread_or_recent() {
+        let dir = std::env::temp_dir().join(format!(
+            "tokenbar-agy-assistant-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("annotations")).unwrap();
+        fs::create_dir_all(dir.join("assistant")).unwrap();
+        fs::create_dir_all(dir.join("brain/agy-assistant/.system_generated/logs")).unwrap();
+        fs::create_dir_all(dir.join("brain/worker-1/.system_generated/logs")).unwrap();
+
+        let summary_conn = Connection::open(dir.join("conversation_summaries.db")).unwrap();
+        summary_conn
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    preview TEXT NOT NULL,
+                    step_count INTEGER NOT NULL,
+                    last_modified_time TEXT NOT NULL,
+                    last_user_input_time TEXT NOT NULL,
+                    workspace_uris TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT '',
+                    agent_name TEXT NOT NULL DEFAULT '',
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    nesting_depth INTEGER NOT NULL DEFAULT 0,
+                    not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                    killed INTEGER NOT NULL DEFAULT 0
+                );",
+            )
+            .unwrap();
+        summary_conn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES
+                 ('agy-assistant', 'AGY助手', 'ok', 10, '2026-11-30 02:55:00+00:00', '2026-11-30 02:54:50+00:00', '[]', 'CASCADE_RUN_STATUS_RUNNING', '', '', 0, 1, 0),
+                 ('worker-1', 'Worker Task', 'done', 8, '2026-11-30 02:55:00+00:00', '2026-11-30 02:54:00+00:00', '[]', 'CASCADE_RUN_STATUS_RUNNING', '', '', 0, 1, 0)",
+                [],
+            )
+            .unwrap();
+        fs::write(
+            dir.join("annotations/agy-assistant.pbtxt"),
+            "title:\"AGY助手\" last_user_view_time:{seconds:1796007200 nanos:0} pinned:true\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("annotations/worker-1.pbtxt"),
+            "title:\"Worker Task\" last_user_view_time:{seconds:1796007200 nanos:0}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("assistant/state.json"),
+            r#"{"schemaVersion":1,"assistant":{"enabled":true,"provider":"antigravity","sessionId":"agy-assistant"}}"#,
+        )
+        .unwrap();
+
+        let codex_dir = dir.join("empty-codex");
+        let mut monitor = DesktopTaskMonitor::new(None);
+        monitor.set_app_state("antigravity", true, Some(1_796_000_000_000));
+
+        // While running, both show in `running`.
+        let t0 = 1_796_007_300_000;
+        let snap_running = monitor.poll(&codex_dir, &dir, t0);
+        assert_eq!(snap_running.running.len(), 2);
+        assert!(snap_running.unread.is_empty());
+
+        // Both finish in background: `worker-1` enters `unread` ("done"), while `agy-assistant` is suppressed
+        // from both `unread` and `recent` (even after `FINISH_GRACE_MS`).
+        summary_conn
+            .execute(
+                "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0, last_modified_time = '2026-11-30 02:55:17+00:00'",
+                [],
+            )
+            .unwrap();
+        let snap_finished = monitor.poll(&codex_dir, &dir, t0 + 20_000);
+        assert_eq!(snap_finished.unread.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["worker-1"]);
+        assert!(snap_finished.recent.is_empty());
+
+        let snap_after_grace = monitor.poll(&codex_dir, &dir, t0 + 25_000);
+        assert_eq!(snap_after_grace.unread.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["worker-1"]);
+        assert!(snap_after_grace.recent.is_empty());
+
+        // Deactivating assistant does not retroactively surface past assistant turns as unread.
+        fs::write(
+            dir.join("assistant/state.json"),
+            r#"{"schemaVersion":1,"assistant":{"enabled":false,"provider":"antigravity","sessionId":"agy-assistant"}}"#,
+        )
+        .unwrap();
+        let snap_deactivated = monitor.poll(&codex_dir, &dir, t0 + 30_000);
+        assert_eq!(snap_deactivated.unread.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["worker-1"]);
+
+        drop(summary_conn);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

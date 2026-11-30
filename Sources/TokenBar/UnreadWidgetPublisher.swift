@@ -79,6 +79,7 @@ final class UnreadWidgetPublisher {
         withObservationTracking {
             _ = self.unreadTasks.tasks
             _ = self.unreadTasks.running
+            _ = self.unreadTasks.hiddenFromRecent
             _ = self.model.activity
             _ = self.model.weeklyQuotaUsageHistories
             _ = self.settings.enabledPlatformSet
@@ -164,10 +165,15 @@ final class UnreadWidgetPublisher {
         from previous: UnreadWidgetSnapshot,
         in next: UnreadWidgetSnapshot) -> UnreadWidgetSnapshot
     {
+        let hiddenKeys = Set(self.unreadTasks.hiddenFromRecent.flatMap { platform, ids in
+            ids.map { "\(platform.rawValue)/\($0)" }
+        })
         let current = Set(next.tasks.map(\.id) + next.running.map(\.id) + next.background.map(\.id))
         let platforms = Set(next.platforms.map(\.id))
         let now = ContinuousClock.now
-        for task in previous.running + previous.background where !current.contains(task.id) {
+        for task in previous.running + previous.background
+            where !current.contains(task.id) && !hiddenKeys.contains(task.id)
+        {
             let item = UnreadWidgetSnapshot.Item(
                 platform: task.platform,
                 taskID: task.taskID,
@@ -180,7 +186,7 @@ final class UnreadWidgetPublisher {
             self.finishedTurns[task.id] = (item, now)
         }
         self.finishedTurns = self.finishedTurns.filter { id, finished in
-            !current.contains(id) && platforms.contains(finished.item.platform)
+            !current.contains(id) && !hiddenKeys.contains(id) && platforms.contains(finished.item.platform)
         }
         let settled = self.finishedTurns.values
             .filter { now - $0.at >= Self.finishGrace }
@@ -191,21 +197,23 @@ final class UnreadWidgetPublisher {
         if !self.finishedTurns.isEmpty {
             self.scheduleSettle()
         }
-        let read = (previous.tasks.filter { !current.contains($0.id) && platforms.contains($0.platform) }
-            + settled).map { item in
+        let read = (previous.tasks.filter {
+            !current.contains($0.id) && !hiddenKeys.contains($0.id) && platforms.contains($0.platform)
+        } + settled).map { item in
             var copy = item
             copy.askQuestion = nil
             copy.backgroundActivity = nil
             return copy
         }
-        if !read.isEmpty {
-            let readIDs = Set(read.map(\.id))
-            self.readHistory = Array((read + self.readHistory.filter { !readIDs.contains($0.id) })
+        let hadHiddenInHistory = !hiddenKeys.isEmpty && self.readHistory.contains { hiddenKeys.contains($0.id) }
+        if !read.isEmpty || hadHiddenInHistory {
+            let excludedIDs = Set(read.map(\.id)).union(hiddenKeys)
+            self.readHistory = Array((read + self.readHistory.filter { !excludedIDs.contains($0.id) })
                 .prefix(Self.readHistoryLimit))
             UserDefaults.standard.set(try? JSONEncoder().encode(self.readHistory), forKey: Self.readHistoryKey)
         }
         let recent = self.readHistory
-            .filter { !current.contains($0.id) && platforms.contains($0.platform) }
+            .filter { !current.contains($0.id) && !hiddenKeys.contains($0.id) && platforms.contains($0.platform) }
             .prefix(Self.recentLimit)
         return UnreadWidgetSnapshot(
             platforms: next.platforms,
