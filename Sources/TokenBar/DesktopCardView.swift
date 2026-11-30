@@ -324,7 +324,7 @@ struct DesktopCardView: View {
         }
     }
 
-    /// Assistant-managed tasks, running tasks, background ones, the unread
+    /// Running tasks, assistant-managed tasks, background ones, the unread
     /// titles without room for a full row, and the tasks read last in a column
     /// a medium widget wide, then the unread rows beside it while the card is
     /// wide enough. Sections later in the column give way first.
@@ -337,8 +337,8 @@ struct DesktopCardView: View {
         let pinnedUsed: CGFloat = snapshot.pinnedAssistant != nil ? CardMetrics.pinnedRowHeight : 0
         let fit = CardMetrics.sections(
             [
-                (snapshot.assistantTasks.count, CardMetrics.runningRowHeight),
                 (snapshot.running.count, CardMetrics.runningRowHeight),
+                (snapshot.assistantTasks.count, CardMetrics.runningRowHeight),
                 (snapshot.background.count, CardMetrics.runningRowHeight),
                 (more.count, CardMetrics.compactRowHeight),
                 (snapshot.recent.count, CardMetrics.compactRowHeight),
@@ -350,8 +350,8 @@ struct DesktopCardView: View {
                 if let assistant = snapshot.pinnedAssistant {
                     self.pinnedAssistantRow(assistant, managedCount: snapshot.assistantTasks.count)
                 }
-                if snapshot.assistantTasks.isEmpty,
-                   snapshot.running.isEmpty,
+                if snapshot.running.isEmpty,
+                   snapshot.assistantTasks.isEmpty,
                    snapshot.background.isEmpty,
                    more.isEmpty,
                    snapshot.recent.isEmpty
@@ -359,13 +359,13 @@ struct DesktopCardView: View {
                     CaughtUpRow(isCaughtUp: snapshot.tasks.isEmpty)
                 }
                 if fit[0] > 0 {
-                    self.assistantTasksSection(
-                        snapshot.assistantTasks,
-                        rows: fit[0],
-                        fallbackAssistant: snapshot.pinnedAssistant)
+                    self.runningSection(snapshot.running, rows: fit[0], isInBackground: false)
                 }
                 if fit[1] > 0 {
-                    self.runningSection(snapshot.running, rows: fit[1], isInBackground: false)
+                    self.assistantTasksSection(
+                        snapshot.assistantTasks,
+                        rows: fit[1],
+                        fallbackAssistant: snapshot.pinnedAssistant)
                 }
                 if fit[2] > 0 {
                     self.runningSection(snapshot.background, rows: fit[2], isInBackground: true)
@@ -581,8 +581,8 @@ private enum CardMetrics {
         let moreCount = snapshot.tasks.count - unreadRows
         let pinnedSpace: CGFloat = snapshot.pinnedAssistant != nil ? self.pinnedRowHeight : 0
         let leftSections: [(count: Int, rowHeight: CGFloat)] = [
-            (snapshot.assistantTasks.count, self.runningRowHeight),
             (snapshot.running.count, self.runningRowHeight),
+            (snapshot.assistantTasks.count, self.runningRowHeight),
             (snapshot.background.count, self.runningRowHeight),
             (moreCount, self.compactRowHeight),
             (snapshot.recent.count, self.compactRowHeight),

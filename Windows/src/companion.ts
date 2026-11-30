@@ -410,9 +410,9 @@ function render() {
 
     const bodyKey = [
       assistant ? `a:${assistant.platform}:${assistant.id}:${assistant.isRunning ? 1 : 0}:${assistant.startedAtMs ? 1 : 0}` : "",
-      ...assistantTasks.map((t) => `m:${t.id}`),
       ...snapshot.unread.map((t) => `u:${t.platform}:${t.id}:${unreadBodyText(t) ? 1 : 0}`),
       ...live.map((t) => `r:${t.platform}:${t.id}`),
+      ...assistantTasks.map((t) => `m:${t.id}`),
       ...recent.map((t) => `c:${t.platform}:${t.id}`),
     ].join("|");
 
@@ -420,9 +420,9 @@ function render() {
       lastBodyKey = bodyKey;
       panelBodyEl.innerHTML = `
         ${assistant ? assistantItem(assistant, managedCount) : ""}
-        ${managedCount > 0 ? `<div class="section-label">助手托管</div>${assistantTasks.map((t) => managedTaskItem(t, assistant)).join("")}` : ""}
         ${unreadCount > 0 ? `<div class="section-label">做完</div>${snapshot.unread.map(unreadItem).join("")}` : ""}
         ${runningCount > 0 ? `<div class="section-label">在做</div>${live.map(runningItem).join("")}` : ""}
+        ${managedCount > 0 ? `<div class="section-label">助手托管</div>${assistantTasks.map((t) => managedTaskItem(t, assistant)).join("")}` : ""}
         ${!hasAny ? `<div class="empty">没有在做或做完未看的任务</div>` : ""}
         ${recent.length > 0 ? `<div class="section-label">最近看过</div>${recent.map(recentItem).join("")}` : ""}`;
     } else {
