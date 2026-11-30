@@ -88,6 +88,16 @@ struct TokenBarSettingsView: View {
                 Text("A card on the desktop, below your windows, lists unread and running tasks for enabled desktop platforms and glows while anything is unread. Drag it to move it; right-click it to hide it.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                if self.settings.isPlatformEnabled(.antigravity) {
+                    Toggle(
+                        "Notify before Antigravity cache expires",
+                        isOn: self.$settings.notifiesAntigravityCacheExpiry)
+
+                    Text("Sends a local notification during 09:30–22:30 when an unfinished Antigravity session with 100k+ tokens has been idle for 45–58 minutes. Clicking the notification opens the session.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Section("Activity") {

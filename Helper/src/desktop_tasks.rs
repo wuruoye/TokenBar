@@ -16,8 +16,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::UNIX_EPOCH;
 
+use chrono::{Local, TimeZone, Timelike};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -124,6 +126,21 @@ pub struct DesktopRecentTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_label: Option<String>,
     pub read_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopCacheExpiryAlert {
+    pub id: String,
+    pub platform: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    pub prompt_tokens: i64,
+    pub idle_minutes: i64,
+    pub approx_remaining_minutes: i64,
+    pub last_turn_ms: i64,
+    pub reasons: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -595,6 +612,8 @@ struct PersistedState {
     /// completion time they were dismissed at. A newer turn shows the task again.
     dismissed: BTreeMap<String, i64>,
     read_history: Vec<DesktopRecentTask>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    agy_cache_notified: BTreeMap<String, i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -655,6 +674,10 @@ pub struct DesktopTaskMonitor {
     agy_swarm_cache: HashMap<PathBuf, (FileStamp, AgySwarmManifest)>,
     agy_assistant_cache: Option<(PathBuf, Option<FileStamp>, AgyAssistantParsedState)>,
     active_agy_assistant_id: Option<String>,
+    agy_cache_notified: BTreeMap<String, i64>,
+    agy_cache_in_flight: HashMap<String, (i64, i64)>,
+    agy_cache_signals: HashMap<PathBuf, (FileStamp, AgyCacheSignals)>,
+    last_agy_cache_scan_ms: Option<i64>,
     codex_turns: HashMap<PathBuf, CodexTurnProgress>,
     codex_previews: HashMap<PathBuf, (FileStamp, CodexPreview)>,
     codex_unread_cache: Option<(PathBuf, FileStamp, HashSet<String>)>,
@@ -704,6 +727,10 @@ impl DesktopTaskMonitor {
             agy_swarm_cache: HashMap::new(),
             agy_assistant_cache: None,
             active_agy_assistant_id: None,
+            agy_cache_notified: persisted.agy_cache_notified,
+            agy_cache_in_flight: HashMap::new(),
+            agy_cache_signals: HashMap::new(),
+            last_agy_cache_scan_ms: None,
             codex_turns: HashMap::new(),
             codex_previews: HashMap::new(),
             codex_unread_cache: None,
@@ -733,6 +760,11 @@ impl DesktopTaskMonitor {
                 history.retain(|v| at_ms - v.end_ms.unwrap_or(at_ms) < VISIT_HISTORY_MS);
                 history.push(Visit { start_ms: at_ms, end_ms: None });
             }
+        }
+        if self.foreground_platform.as_deref() == Some("antigravity")
+            && platform.as_deref() != Some("antigravity")
+        {
+            self.last_agy_cache_scan_ms = None;
         }
         self.foreground_platform = platform;
     }
@@ -885,6 +917,194 @@ impl DesktopTaskMonitor {
         self.previous = snapshot.clone();
         self.save_if_changed();
         snapshot
+    }
+
+    pub fn poll_agy_cache_expiry(
+        &mut self,
+        antigravity_root: &Path,
+        now_ms: i64,
+    ) -> Vec<DesktopCacheExpiryAlert> {
+        self.poll_agy_cache_expiry_with_window(antigravity_root, now_ms, false)
+    }
+
+    pub fn mark_agy_cache_expiry_notified(
+        &mut self,
+        session_id: &str,
+        last_turn_ms: i64,
+        delivered: bool,
+        now_ms: i64,
+    ) {
+        self.agy_cache_in_flight.remove(session_id);
+        if !delivered {
+            return;
+        }
+        let cutoff = now_ms - AGY_CACHE_RETENTION_MS;
+        self.agy_cache_notified.retain(|_, &mut ms| ms >= cutoff);
+        let prev = self.agy_cache_notified.get(session_id).copied().unwrap_or(0);
+        if last_turn_ms > prev {
+            self.agy_cache_notified.insert(session_id.to_string(), last_turn_ms);
+            self.save_if_changed();
+        }
+    }
+
+    pub fn poll_agy_cache_expiry_with_window(
+        &mut self,
+        antigravity_root: &Path,
+        now_ms: i64,
+        force_window: bool,
+    ) -> Vec<DesktopCacheExpiryAlert> {
+        if !force_window {
+            if let Some(last_ms) = self.last_agy_cache_scan_ms {
+                if now_ms >= last_ms && now_ms - last_ms < AGY_CACHE_SCAN_THROTTLE_MS {
+                    return Vec::new();
+                }
+            }
+            if !is_agy_cache_reminder_window_ms(now_ms) {
+                self.last_agy_cache_scan_ms = Some(now_ms);
+                return Vec::new();
+            }
+        }
+        self.last_agy_cache_scan_ms = Some(now_ms);
+        self.agy_cache_in_flight
+            .retain(|_, (_, sent_ms)| now_ms - *sent_ms < 120_000);
+
+        let assistant_state = self.read_agy_assistant_state(antigravity_root);
+        let assistant_id = assistant_state.assistant.as_ref().map(|(id, _)| id.as_str());
+        let running_bg_origins: HashSet<String> = assistant_state
+            .background_tasks
+            .iter()
+            .filter(|t| t.platform == "antigravity" && is_assistant_task_live(t, now_ms))
+            .filter_map(|t| t.origin_session_id.clone())
+            .collect();
+        let fg_running = self.running_ids.get("antigravity").cloned().unwrap_or_default();
+        let unread_ids: HashSet<String> = self
+            .previous
+            .unread
+            .iter()
+            .filter(|t| t.platform == "antigravity")
+            .map(|t| t.id.clone())
+            .collect();
+        let agy_in_front = self.foreground_platform.as_deref() == Some("antigravity");
+        let shown_id = self.agy.state.shown_session_id.clone();
+        let brain = antigravity_root.join("brain");
+        let sessions = self.agy.sessions.clone();
+        let mut repo_cache = HashMap::new();
+        let mut alerts = Vec::new();
+
+        for (id, session) in &sessions {
+            if session.archived || session.killed || assistant_id == Some(id.as_str()) {
+                continue;
+            }
+            if fg_running.contains(id) || self.agy_background_ids.contains(id) {
+                continue;
+            }
+            if running_bg_origins.contains(id) || assistant_state.archive_on_stop_ids.contains(id) {
+                continue;
+            }
+            if agy_in_front && shown_id.as_deref() == Some(id.as_str()) {
+                continue;
+            }
+            if session.last_modified_ms.is_some_and(|m| now_ms - m > 4 * 60 * 60 * 1_000) {
+                continue;
+            }
+
+            let transcript = agy_transcript(&brain, id);
+            let Some(stamp) = file_stamp(&transcript).filter(|s| s.len > 0) else {
+                continue;
+            };
+            let age_ms = now_ms - stamp.modified_ms;
+            if !(42 * 60_000..=75 * 60_000).contains(&age_ms) {
+                continue;
+            }
+            let signals = if let Some((cached_stamp, cached)) = self.agy_cache_signals.get(&transcript) {
+                if cached_stamp == &stamp {
+                    cached.clone()
+                } else if let Some(parsed) = parse_agy_cache_signals(&transcript, stamp.len, &brain) {
+                    self.agy_cache_signals
+                        .insert(transcript.clone(), (stamp.clone(), parsed.clone()));
+                    parsed
+                } else {
+                    continue;
+                }
+            } else if let Some(parsed) = parse_agy_cache_signals(&transcript, stamp.len, &brain) {
+                self.agy_cache_signals
+                    .insert(transcript.clone(), (stamp.clone(), parsed.clone()));
+                parsed
+            } else {
+                continue;
+            };
+
+            let last_turn_ms = signals
+                .last_turn_ms
+                .or(session.last_modified_ms)
+                .unwrap_or(stamp.modified_ms);
+            let idle_minutes = ((now_ms - last_turn_ms).max(0)) / 60_000;
+            if signals.last_prompt_tokens < AGY_CACHE_MIN_TOKENS
+                || !(AGY_CACHE_MIN_IDLE_MIN..=AGY_CACHE_MAX_IDLE_MIN).contains(&idle_minutes)
+            {
+                continue;
+            }
+            let recorded_ms = self
+                .agy_cache_notified
+                .get(id)
+                .copied()
+                .unwrap_or(0)
+                .max(assistant_state.legacy_cache_notified.get(id).copied().unwrap_or(0))
+                .max(self.agy_cache_in_flight.get(id).map_or(0, |(t, _)| *t));
+            if recorded_ms >= last_turn_ms {
+                continue;
+            }
+
+            let mut reasons = Vec::new();
+            if unread_ids.contains(id) {
+                reasons.push("unread".to_string());
+            }
+            if signals.waiting_question || self.agy.waiting.contains(id) {
+                reasons.push("waiting_question".to_string());
+            }
+            if assistant_state.watched_or_queued_ids.contains(id) {
+                reasons.push("watched_or_queued".to_string());
+            }
+            if signals.edited_since_commit && has_dirty_touched_files(&signals.touched_files, &mut repo_cache) {
+                reasons.push("uncommitted_changes".to_string());
+            }
+            if signals.human_turn_count >= 2 && !signals.last_turn_ran_git_push {
+                reasons.push("multi_turn_active".to_string());
+            }
+            if reasons.is_empty() {
+                continue;
+            }
+
+            let title = session
+                .title
+                .as_deref()
+                .or_else(|| assistant_state.session_hints.get(&format!("antigravity/{id}")).map(String::as_str))
+                .or(session.preview.as_deref())
+                .or(signals.last_human_input.as_deref())
+                .and_then(flattened)
+                .unwrap_or_else(|| id.chars().take(8).collect());
+            self.agy_cache_in_flight.insert(id.clone(), (last_turn_ms, now_ms));
+            alerts.push(DesktopCacheExpiryAlert {
+                id: id.clone(),
+                platform: "antigravity".into(),
+                title,
+                workspace_path: session.workspace_path.clone(),
+                prompt_tokens: signals.last_prompt_tokens,
+                idle_minutes,
+                approx_remaining_minutes: (60 - idle_minutes).max(1),
+                last_turn_ms,
+                reasons,
+            });
+        }
+        if self.agy_cache_signals.len() > 64 {
+            self.agy_cache_signals.clear();
+        }
+        alerts.sort_by(|a, b| {
+            b.idle_minutes
+                .cmp(&a.idle_minutes)
+                .then_with(|| b.prompt_tokens.cmp(&a.prompt_tokens))
+        });
+        alerts
     }
 
     /// Holds the tasks the app no longer reports, unless opened from TokenBar.
@@ -1119,6 +1339,7 @@ impl DesktopTaskMonitor {
             antigravity: Some(self.agy.state.clone()),
             dismissed: self.dismissed.clone(),
             read_history: self.read_history.clone(),
+            agy_cache_notified: self.agy_cache_notified.clone(),
         };
         let Ok(bytes) = serde_json::to_vec(&persisted) else {
             return;
@@ -2910,6 +3131,9 @@ struct AgyAssistantParsedState {
     assistant: Option<(String, Option<String>)>,
     background_tasks: Vec<AgyAssistantRawTask>,
     session_hints: HashMap<String, String>,
+    watched_or_queued_ids: HashSet<String>,
+    archive_on_stop_ids: HashSet<String>,
+    legacy_cache_notified: HashMap<String, i64>,
 }
 
 fn parse_agy_assistant_state(json: &Value) -> AgyAssistantParsedState {
@@ -2938,6 +3162,8 @@ fn parse_agy_assistant_state(json: &Value) -> AgyAssistantParsedState {
     }
 
     let mut session_hints = HashMap::new();
+    let mut watched_or_queued_ids = HashSet::new();
+    let mut archive_on_stop_ids = HashSet::new();
     if let Some(sessions) = json.get("sessions").and_then(Value::as_object) {
         for (key, value) in sessions {
             let Some(record) = value.as_object() else {
@@ -2952,9 +3178,55 @@ fn parse_agy_assistant_state(json: &Value) -> AgyAssistantParsedState {
                         .get("projectName")
                         .and_then(Value::as_str)
                         .and_then(flattened)
+                })
+                .or_else(|| {
+                    record
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .and_then(flattened)
                 });
             if let Some(hint) = hint {
                 session_hints.insert(key.clone(), hint);
+            }
+            let provider = record
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "antigravity".into());
+            let sid = record
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .or_else(|| key.strip_prefix("antigravity/"))
+                .map(str::trim)
+                .filter(|id| is_safe_agy_id(id));
+            if provider == "antigravity" {
+                if let Some(sid) = sid {
+                    if record.get("archiveOnStop").and_then(Value::as_bool) == Some(true) {
+                        archive_on_stop_ids.insert(sid.to_string());
+                    }
+                    let has_queued = record
+                        .get("queuedDispatches")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| !arr.is_empty());
+                    if record.get("watched").and_then(Value::as_bool) == Some(true) || has_queued {
+                        watched_or_queued_ids.insert(sid.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut legacy_cache_notified = HashMap::new();
+    if let Some(notified) = json
+        .get("cacheWatch")
+        .and_then(|c| c.get("notified"))
+        .and_then(Value::as_object)
+    {
+        for (sid, val) in notified {
+            if is_safe_agy_id(sid) {
+                if let Some(ms) = val.as_i64().filter(|&n| n > 0) {
+                    legacy_cache_notified.insert(sid.clone(), ms);
+                }
             }
         }
     }
@@ -3042,7 +3314,333 @@ fn parse_agy_assistant_state(json: &Value) -> AgyAssistantParsedState {
         assistant: assistant_entry,
         background_tasks,
         session_hints,
+        watched_or_queued_ids,
+        archive_on_stop_ids,
+        legacy_cache_notified,
     }
+}
+
+#[derive(Debug, Clone, Default)]
+struct AgyCacheSignals {
+    last_turn_ms: Option<i64>,
+    last_prompt_tokens: i64,
+    human_turn_count: usize,
+    last_human_input: Option<String>,
+    waiting_question: bool,
+    edited_since_commit: bool,
+    last_turn_ran_git_push: bool,
+    touched_files: Vec<PathBuf>,
+}
+
+const AGY_CACHE_MIN_TOKENS: i64 = 100_000;
+const AGY_CACHE_MIN_IDLE_MIN: i64 = 45;
+const AGY_CACHE_MAX_IDLE_MIN: i64 = 58;
+const AGY_CACHE_SCAN_THROTTLE_MS: i64 = 55_000;
+const AGY_CACHE_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
+const AGY_CACHE_TAIL_BYTES: u64 = 512 * 1_024;
+
+fn is_agy_cache_reminder_window_hm(hour: u32, minute: u32) -> bool {
+    let total = hour * 60 + minute;
+    (9 * 60 + 30..22 * 60 + 30).contains(&total)
+}
+
+fn is_agy_cache_reminder_window_ms(now_ms: i64) -> bool {
+    Local
+        .timestamp_millis_opt(now_ms)
+        .single()
+        .is_some_and(|dt| is_agy_cache_reminder_window_hm(dt.hour(), dt.minute()))
+}
+
+fn is_synthetic_assistant_input(text: &str) -> bool {
+    text.contains("<agy-assistant-guidance")
+        || text.contains("<agy-assistant-event")
+        || text.contains("<agy-assistant-model-sync")
+        || text.contains("<agy-assistant-bg-callback")
+        || text.contains("<agy-assistant-scheduled-report")
+        || text.contains("<agent-adapter-system-message")
+}
+
+fn clean_agy_cache_user_text(raw: &str) -> Option<String> {
+    if let Some(start) = raw.find("<USER_REQUEST>") {
+        let after = &raw[start + "<USER_REQUEST>".len()..];
+        let body = after.find("</USER_REQUEST>").map_or(after, |end| &after[..end]);
+        return flattened(body.trim());
+    }
+    if let Some(start) = raw.find("<agent-adapter-cross-session-message") {
+        let after = &raw[start..];
+        if let Some(gt) = after.find('>') {
+            let content = &after[gt + 1..];
+            let body = content
+                .find("</agent-adapter-cross-session-message>")
+                .map_or(content, |end| &content[..end]);
+            return flattened(body.trim());
+        }
+    }
+    antigravity_human_text(Some(raw))
+}
+
+fn normalize_compare_path(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        PathBuf::from(resolved.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
+fn is_subpath_normalized(path: &Path, root: &Path) -> bool {
+    path == root || path.starts_with(root)
+}
+
+fn cmd_has_git_subcommand(cmd: &str, subcmd: &str) -> bool {
+    for segment in cmd.split(['\n', ';', '&', '|']) {
+        let words: Vec<&str> = segment.split_whitespace().collect();
+        let Some(git_idx) = words
+            .iter()
+            .position(|w| *w == "git" || w.ends_with("/git") || w.ends_with("\\git.exe"))
+        else {
+            continue;
+        };
+        if words[git_idx + 1..].contains(&subcmd) {
+            return true;
+        }
+    }
+    false
+}
+
+fn unquote_json_arg(val: Option<&Value>) -> Option<String> {
+    let raw = val?.as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 {
+        if let Ok(decoded) = serde_json::from_str::<String>(raw) {
+            let trimmed = decoded.trim().to_string();
+            return (!trimmed.is_empty()).then_some(trimmed);
+        }
+    }
+    Some(raw.to_string())
+}
+
+fn parse_agy_cache_signals(path: &Path, len: u64, brain_root: &Path) -> Option<AgyCacheSignals> {
+    let mut file = File::open(path).ok()?;
+    let offset = len.saturating_sub(AGY_CACHE_TAIL_BYTES);
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset)).ok()?;
+    }
+    let mut buf = Vec::with_capacity((len - offset) as usize);
+    file.read_to_end(&mut buf).ok()?;
+    if buf.is_empty() {
+        return None;
+    }
+    let slice = if offset > 0 {
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(nl) => &buf[nl + 1..],
+            None => &buf[..],
+        }
+    } else {
+        &buf[..]
+    };
+    let text = String::from_utf8_lossy(slice);
+    let norm_brain = normalize_compare_path(brain_root);
+    let mut out = AgyCacheSignals::default();
+    let mut touched = HashSet::new();
+
+    for line in text.lines() {
+        if !line.contains("USER_INPUT") && !line.contains("PLANNER_RESPONSE") {
+            continue;
+        }
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match row.get("type").and_then(Value::as_str) {
+            Some("USER_INPUT") => {
+                out.waiting_question = false;
+                let content = row.get("content").and_then(Value::as_str).unwrap_or("");
+                if is_synthetic_assistant_input(content) {
+                    continue;
+                }
+                out.last_turn_ran_git_push = false;
+                if let Some(cleaned) = clean_agy_cache_user_text(content) {
+                    out.human_turn_count += 1;
+                    out.last_human_input = Some(cleaned);
+                }
+            }
+            Some("PLANNER_RESPONSE") => {
+                out.waiting_question = false;
+                if let Some(ts) = row
+                    .get("timestamp")
+                    .or_else(|| row.get("created_at"))
+                    .and_then(Value::as_str)
+                    .and_then(parse_timestamp_ms)
+                {
+                    out.last_turn_ms = Some(ts);
+                }
+                let prompt_tokens = row.get("input_tokens").and_then(Value::as_i64).unwrap_or(0)
+                    + row.get("cache_read_tokens").and_then(Value::as_i64).unwrap_or(0)
+                    + row
+                        .get("cache_creation_tokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                if prompt_tokens > 0 {
+                    out.last_prompt_tokens = prompt_tokens;
+                }
+                if let Some(calls) = row.get("tool_calls").and_then(Value::as_array) {
+                    for call in calls {
+                        apply_agy_cache_tool_call(call, &norm_brain, &mut out, &mut touched);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out.touched_files = touched.into_iter().collect();
+    Some(out)
+}
+
+fn apply_agy_cache_tool_call(
+    call: &Value,
+    norm_brain: &Path,
+    out: &mut AgyCacheSignals,
+    touched: &mut HashSet<PathBuf>,
+) {
+    let name = call.get("name").and_then(Value::as_str).unwrap_or("");
+    if name == "ask_question" {
+        out.waiting_question = true;
+        return;
+    }
+    let parsed_args = call
+        .get("args")
+        .filter(|v| v.is_object())
+        .cloned()
+        .or_else(|| {
+            call.get("argumentsJson")
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        });
+    let Some(args) = parsed_args else {
+        return;
+    };
+    if matches!(name, "edit_file" | "write_file" | "multi_edit") {
+        if name == "write_file" {
+            let req_fb = args
+                .get("ArtifactMetadata")
+                .is_some_and(|m| {
+                    m.get("RequestFeedback").and_then(Value::as_bool) == Some(true)
+                        || m.as_str().is_some_and(|s| s.contains("RequestFeedback"))
+                });
+            if req_fb {
+                out.waiting_question = true;
+            }
+        }
+        let raw_path = unquote_json_arg(args.get("Path"))
+            .or_else(|| unquote_json_arg(args.get("TargetFile")));
+        if let Some(raw_path) = raw_path {
+            let norm = normalize_compare_path(Path::new(&raw_path));
+            if !is_subpath_normalized(&norm, norm_brain) {
+                touched.insert(norm);
+                out.edited_since_commit = true;
+            }
+        }
+        return;
+    }
+    if name == "run_command" {
+        if let Some(cmd) = unquote_json_arg(args.get("CommandLine")) {
+            if cmd_has_git_subcommand(&cmd, "commit") {
+                out.edited_since_commit = false;
+            }
+            if cmd_has_git_subcommand(&cmd, "push") {
+                out.last_turn_ran_git_push = true;
+            }
+        }
+    }
+}
+
+fn run_git_capture(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let out = cmd.output().ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
+fn parse_porcelain_zero_paths(stdout: &[u8], repo_root: &Path) -> HashSet<PathBuf> {
+    let mut dirty = HashSet::new();
+    let mut skip_rename_src = false;
+    for entry in stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        if skip_rename_src {
+            skip_rename_src = false;
+            continue;
+        }
+        if entry.len() <= 3 {
+            continue;
+        }
+        let x = entry[0];
+        let y = entry[1];
+        let rel = String::from_utf8_lossy(&entry[3..]);
+        dirty.insert(normalize_compare_path(&repo_root.join(rel.as_ref())));
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            skip_rename_src = true;
+        }
+    }
+    dirty
+}
+
+fn has_dirty_touched_files(
+    touched: &[PathBuf],
+    repo_cache: &mut HashMap<PathBuf, Option<HashSet<PathBuf>>>,
+) -> bool {
+    for file in touched {
+        let mut dir = file.clone();
+        if !dir.is_dir() {
+            let Some(parent) = dir.parent() else {
+                continue;
+            };
+            dir = parent.to_path_buf();
+        }
+        if !dir.is_dir() {
+            continue;
+        }
+        let norm_dir = normalize_compare_path(&dir);
+        let dirty_opt = if let Some(cached) = repo_cache.get(&norm_dir) {
+            cached.clone()
+        } else {
+            let top = run_git_capture(&norm_dir, &["rev-parse", "--show-toplevel"])
+                .and_then(|b| String::from_utf8(b).ok())
+                .map(|s| normalize_compare_path(Path::new(s.trim())));
+            let loaded = top.and_then(|repo_root| {
+                if let Some(existing) = repo_cache.get(&repo_root) {
+                    return existing.clone();
+                }
+                let set = run_git_capture(
+                    &repo_root,
+                    &["--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall"],
+                )
+                .map(|out| parse_porcelain_zero_paths(&out, &repo_root));
+                repo_cache.insert(repo_root, set.clone());
+                set
+            });
+            repo_cache.insert(norm_dir, loaded.clone());
+            loaded
+        };
+        if dirty_opt.is_some_and(|set| set.contains(file)) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_assistant_task_live(task: &AgyAssistantRawTask, now_ms: i64) -> bool {
@@ -4725,6 +5323,131 @@ mod tests {
         assert_eq!(snap_deactivated.unread.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["worker-1"]);
 
         drop(summary_conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn antigravity_cache_expiry_alerts_respect_focus_reasons_and_dedup() {
+        assert!(is_agy_cache_reminder_window_hm(10, 0));
+        assert!(is_agy_cache_reminder_window_hm(22, 29));
+        assert!(!is_agy_cache_reminder_window_hm(22, 30));
+        assert!(!is_agy_cache_reminder_window_hm(9, 29));
+
+        let dir = std::env::temp_dir().join(format!(
+            "tokenbar-agy-cache-expiry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let codex_dir = dir.join("codex");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::create_dir_all(dir.join("annotations")).unwrap();
+        fs::create_dir_all(dir.join("brain/heavy-active/.system_generated/logs")).unwrap();
+        fs::create_dir_all(dir.join("brain/one-off/.system_generated/logs")).unwrap();
+
+        let now_s = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let now_ms = now_s * 1_000;
+        let turn_s = now_s - 48 * 60;
+        let turn_iso = chrono::DateTime::from_timestamp(turn_s, 0)
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let sqlite_ts = chrono::DateTime::from_timestamp(turn_s, 0)
+            .unwrap()
+            .format("%Y-%m-%d %H:%M:%S+00:00")
+            .to_string();
+
+        let conn = Connection::open(dir.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                step_count INTEGER NOT NULL DEFAULT 0,
+                last_modified_time TEXT NOT NULL,
+                last_user_input_time TEXT NOT NULL,
+                workspace_uris TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT '',
+                agent_name TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0,
+                not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                killed INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+        .unwrap();
+        for (id, title) in [("heavy-active", "大上下文改造"), ("one-off", "单轮只读问答")] {
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, 'ok', 4, ?3, ?3, '[]', 'CASCADE_RUN_STATUS_IDLE', '', '', 0, 0, 0)",
+                (id, title, &sqlite_ts),
+            )
+            .unwrap();
+        }
+        // Both viewed after turn completion (`one-off` has 1 turn & already read; `heavy-active` has 2 human turns without push).
+        fs::write(
+            dir.join("annotations/one-off.pbtxt"),
+            format!("last_user_view_time: {{ seconds: {} }}", turn_s + 10),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("annotations/heavy-active.pbtxt"),
+            format!("last_user_view_time: {{ seconds: {} }}", turn_s + 20),
+        )
+        .unwrap();
+        let heavy_t = dir.join("brain/heavy-active/.system_generated/logs/transcript.jsonl");
+        fs::write(
+            &heavy_t,
+            format!(
+                "{{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>第一步实现</USER_REQUEST>\"}}\n\
+                 {{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{turn_iso}\",\"input_tokens\":5000,\"cache_read_tokens\":145000,\"content\":\"已完成第一步\"}}\n\
+                 {{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>继续优化细节</USER_REQUEST>\"}}\n\
+                 {{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{turn_iso}\",\"input_tokens\":6000,\"cache_read_tokens\":164000,\"content\":\"待确认\"}}\n"
+            ),
+        )
+        .unwrap();
+        let one_off_t = dir.join("brain/one-off/.system_generated/logs/transcript.jsonl");
+        fs::write(
+            &one_off_t,
+            format!(
+                "{{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>解释概念</USER_REQUEST>\"}}\n\
+                 {{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{turn_iso}\",\"input_tokens\":130000,\"content\":\"解释完毕\"}}\n"
+            ),
+        )
+        .unwrap();
+        let mtime = std::fs::FileTimes::new()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(turn_s as u64));
+        File::options().write(true).open(&heavy_t).unwrap().set_times(mtime).unwrap();
+        File::options().write(true).open(&one_off_t).unwrap().set_times(mtime).unwrap();
+
+        let state_file = dir.join("tracker.json");
+        let mut monitor = DesktopTaskMonitor::new(Some(state_file.clone()));
+        monitor.set_app_state("antigravity", true, Some(now_ms - 3_600_000));
+        // While Antigravity is in front showing `heavy-active`, skip without consuming dedup slot.
+        monitor.record_foreground(Some("antigravity"), now_ms - 1_000);
+        let _ = monitor.poll(&codex_dir, &dir, now_ms);
+        assert!(monitor.poll_agy_cache_expiry_with_window(&dir, now_ms, true).is_empty());
+
+        // Switching away from Antigravity allows `heavy-active` to alert once; `one-off` stays skipped.
+        monitor.record_foreground(None, now_ms + 1_000);
+        let _ = monitor.poll(&codex_dir, &dir, now_ms + 1_000);
+        let alerts = monitor.poll_agy_cache_expiry_with_window(&dir, now_ms + 1_000, true);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].id, "heavy-active");
+        assert_eq!(alerts[0].prompt_tokens, 170_000);
+        assert_eq!(alerts[0].idle_minutes, 48);
+        assert!(alerts[0].reasons.contains(&"multi_turn_active".to_string()));
+
+        monitor.mark_agy_cache_expiry_notified(&alerts[0].id, alerts[0].last_turn_ms, true, now_ms + 1_000);
+        let mut reloaded = DesktopTaskMonitor::new(Some(state_file));
+        reloaded.set_app_state("antigravity", true, Some(now_ms - 3_600_000));
+        reloaded.record_foreground(None, now_ms + 65_000);
+        let _ = reloaded.poll(&codex_dir, &dir, now_ms + 65_000);
+        assert!(reloaded.poll_agy_cache_expiry_with_window(&dir, now_ms + 65_000, true).is_empty());
+
+        drop(conn);
         let _ = fs::remove_dir_all(&dir);
     }
 }

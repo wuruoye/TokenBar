@@ -46,6 +46,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
     private let unreadTasks: DesktopUnreadTaskMonitor
     private let unreadWidget: UnreadWidgetPublisher
     private var desktopCard: DesktopCardController?
+    private var cacheExpiryNotifications: CacheExpiryNotificationController?
     private let showSettingsAction: () -> Void
     private let statusItem: NSStatusItem
     private let rootMenu = TokenBarMenu()
@@ -88,6 +89,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
     private var syncSettingsSignature: SyncSettingsSignature
     private var activationObserver: (any NSObjectProtocol)?
     private var activelyMonitorsCodexMemory: Bool
+    private var activelyNotifiesCacheExpiry: Bool
 
     init(
         model: DashboardModel,
@@ -113,6 +115,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
             activitySync: activitySync)
         self.renderedEnabledPlatforms = settings.enabledPlatforms
         self.activelyMonitorsCodexMemory = settings.activelyMonitorsCodexMemory
+        self.activelyNotifiesCacheExpiry = settings.activelyNotifiesAntigravityCacheExpiry
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
 
@@ -122,6 +125,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         self.rootMenu.persistentActionDelegate = self
         self.statusItem.menu = self.rootMenu
         self.unreadTasks.setEnabledPlatforms(Set(settings.enabledPlatforms))
+        self.unreadTasks.setCacheExpiryNotificationsEnabled(settings.activelyNotifiesAntigravityCacheExpiry)
         self.model.updateBackgroundRefreshInterval(settings.backgroundRefreshDuration)
         self.model.updateStatisticsTimeZone(settings.statisticsTimeZone)
         _ = self.model.updateEnabledPlatforms(settings.enabledPlatforms)
@@ -135,6 +139,22 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
 
     func start() {
         self.observeAppActivation()
+        let cacheExpiryNotifications = CacheExpiryNotificationController(
+            openSession: { [weak self] platform, id in
+                self?.openUnreadTask(platform: platform, id: id)
+            },
+            onDeliveryResult: { [weak self] id, turnMillis, delivered in
+                self?.unreadTasks.markCacheExpiryNotified(
+                    id: id,
+                    lastTurnAtMillis: turnMillis,
+                    delivered: delivered)
+            })
+        self.cacheExpiryNotifications = cacheExpiryNotifications
+        self.unreadTasks.cacheExpiryAlertHandler = { [weak cacheExpiryNotifications] alerts in
+            cacheExpiryNotifications?.deliver(alerts)
+        }
+        cacheExpiryNotifications.start(
+            requestAuthorizationIfEnabled: self.settings.activelyNotifiesAntigravityCacheExpiry)
         self.unreadTasks.start()
         self.unreadWidget.start()
         let desktopCard = DesktopCardController(
@@ -191,6 +211,9 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         }
         self.desktopCard?.stop()
         self.desktopCard = nil
+        self.unreadTasks.cacheExpiryAlertHandler = nil
+        self.cacheExpiryNotifications?.stop()
+        self.cacheExpiryNotifications = nil
         self.unreadWidget.stop()
         self.unreadTasks.stop()
         self.startupTask?.cancel()
@@ -453,6 +476,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
             _ = self.settings.enabledPlatformSet
             _ = self.settings.usesWeekdayWeeklyPacing
             _ = self.settings.showsFullRequestContentOnHover
+            _ = self.settings.notifiesAntigravityCacheExpiry
             _ = self.settings.monitorsCodexMemory
             _ = self.settings.syncEnabled
             _ = self.settings.syncServerURL
@@ -483,6 +507,15 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
                     }
                     Task { @MainActor [weak self] in
                         await self?.model.restartActivityRefresh()
+                    }
+                }
+                if self.activelyNotifiesCacheExpiry != self.settings.activelyNotifiesAntigravityCacheExpiry {
+                    self.activelyNotifiesCacheExpiry = self.settings.activelyNotifiesAntigravityCacheExpiry
+                    Self.logger.info(
+                        "Antigravity cache expiry notifications active=\(self.activelyNotifiesCacheExpiry, privacy: .public)")
+                    self.unreadTasks.setCacheExpiryNotificationsEnabled(self.activelyNotifiesCacheExpiry)
+                    if self.activelyNotifiesCacheExpiry {
+                        self.cacheExpiryNotifications?.ensureAuthorizationIfNeeded()
                     }
                 }
                 self.model.updateBackgroundRefreshInterval(self.settings.backgroundRefreshDuration)

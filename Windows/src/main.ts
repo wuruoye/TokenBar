@@ -628,6 +628,7 @@ function settingsView(): HTMLElement {
   form.append(el("h2", "", "任务栏常驻用量"));
   field("taskbarEnabled", "在任务栏显示用量", "checkbox");
   field("showCompanion", "显示桌面任务悬浮窗", "checkbox");
+  field("notifyCacheExpiry", "Antigravity 大上下文缓存临期提醒", "checkbox");
   field("taskbarPlatform", "显示平台", "select", [["codex","Codex"],["claude","Claude"],["grok","Grok"],["antigravity","Antigravity"],["all","全部已显示的平台"]]);
   field("taskbarPosition", "优先位置", "select", [["right","靠近通知区域"],["left","任务栏左侧空位"]]);
   form.append(el("p", "muted small", "以透明背景和两行文字显示：上行是各平台的今日 Tokens，下行是周额度剩余。点击平台展开，再次点击收起。"));

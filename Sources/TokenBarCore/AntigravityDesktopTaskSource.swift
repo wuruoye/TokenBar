@@ -261,7 +261,10 @@ extension DesktopUnreadTaskReader {
             sessionID: String?,
             title: String?,
             tasks: [AntigravityRawAssistantTask],
-            sessionHints: [String: String]
+            sessionHints: [String: String],
+            watchedOrQueuedIDs: Set<String>,
+            archiveOnStopIDs: Set<String>,
+            legacyCacheNotified: [String: Int64]
         )
     {
         let candidateURL: URL? = if FileManager.default.fileExists(atPath: self.assistantStateURL.path) {
@@ -273,7 +276,7 @@ extension DesktopUnreadTaskReader {
         }
         guard let url = candidateURL else {
             cache = nil
-            return (nil, nil, [], [:])
+            return (nil, nil, [], [:], [], [], [:])
         }
         let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
         let modifiedAt = attributes?[.modificationDate] as? Date
@@ -294,27 +297,39 @@ extension DesktopUnreadTaskReader {
                 sessionID: parsed.sessionID,
                 title: parsed.title,
                 rawTasks: parsed.rawTasks,
-                sessionHints: parsed.sessionHints)
+                sessionHints: parsed.sessionHints,
+                watchedOrQueuedIDs: parsed.watchedOrQueuedIDs,
+                archiveOnStopIDs: parsed.archiveOnStopIDs,
+                legacyCacheNotified: parsed.legacyCacheNotified)
             cache = state
         }
-        guard state.sessionID != nil || !state.rawTasks.isEmpty else {
-            return (nil, nil, [], [:])
-        }
-        let liveTasks = Self.liveAntigravityAssistantTasks(state.rawTasks, now: now)
-        return (state.sessionID, state.title, liveTasks, state.sessionHints)
+        let liveTasks = state.sessionID != nil
+            ? Self.liveAntigravityAssistantTasks(state.rawTasks, now: now)
+            : []
+        return (
+            state.sessionID,
+            state.title,
+            liveTasks,
+            state.sessionHints,
+            state.watchedOrQueuedIDs,
+            state.archiveOnStopIDs,
+            state.legacyCacheNotified)
     }
 
     private static func parseAntigravityAssistantState(at url: URL) -> (
         sessionID: String?,
         title: String?,
         rawTasks: [AntigravityRawAssistantTask],
-        sessionHints: [String: String]
+        sessionHints: [String: String],
+        watchedOrQueuedIDs: Set<String>,
+        archiveOnStopIDs: Set<String>,
+        legacyCacheNotified: [String: Int64]
     ) {
         guard let data = try? Data(contentsOf: url),
               data.count <= 1_024 * 1_024,
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         else {
-            return (nil, nil, [], [:])
+            return (nil, nil, [], [:], [], [], [:])
         }
         var sessionID: String?
         var assistantTitle: String?
@@ -334,13 +349,43 @@ extension DesktopUnreadTaskReader {
         }
 
         var sessionHints: [String: String] = [:]
+        var watchedOrQueuedIDs = Set<String>()
+        var archiveOnStopIDs = Set<String>()
         if let managedSessions = root["sessions"] as? [String: Any] {
             for (key, value) in managedSessions {
                 guard let record = value as? [String: Any] else { continue }
                 let hint = (record["goal"] as? String).flatMap(DesktopUnreadTurnReader.replySummary)
                     ?? (record["projectName"] as? String).flatMap(DesktopUnreadTurnReader.flattened)
+                    ?? (record["title"] as? String).flatMap(DesktopUnreadTurnReader.flattened)
                 if let hint {
                     sessionHints[key] = hint
+                }
+                let sid = ((record["sessionId"] as? String)
+                    ?? (key.hasPrefix("antigravity/") ? String(key.dropFirst("antigravity/".count)) : nil))?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let provider = ((record["provider"] as? String) ?? "antigravity")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                guard provider == "antigravity", let sid, ExternalBackgroundTaskReader.isSafeThreadID(sid) else {
+                    continue
+                }
+                if (record["archiveOnStop"] as? Bool) == true {
+                    archiveOnStopIDs.insert(sid)
+                }
+                let hasQueued = (record["queuedDispatches"] as? [Any])?.isEmpty == false
+                if (record["watched"] as? Bool) == true || hasQueued {
+                    watchedOrQueuedIDs.insert(sid)
+                }
+            }
+        }
+
+        var legacyCacheNotified: [String: Int64] = [:]
+        if let cacheWatch = root["cacheWatch"] as? [String: Any],
+           let notified = cacheWatch["notified"] as? [String: Any]
+        {
+            for (sid, rawVal) in notified where ExternalBackgroundTaskReader.isSafeThreadID(sid) {
+                if let num = rawVal as? NSNumber, num.int64Value > 0 {
+                    legacyCacheNotified[sid] = num.int64Value
                 }
             }
         }
@@ -393,7 +438,14 @@ extension DesktopUnreadTaskReader {
                     jobSignature: jobSignature?.isEmpty == true ? nil : jobSignature))
             }
         }
-        return (sessionID, assistantTitle, rawTasks, sessionHints)
+        return (
+            sessionID,
+            assistantTitle,
+            rawTasks,
+            sessionHints,
+            watchedOrQueuedIDs,
+            archiveOnStopIDs,
+            legacyCacheNotified)
     }
 
     private static func liveAntigravityAssistantTasks(
@@ -1427,6 +1479,9 @@ struct AntigravityAssistantStateCache: Equatable, Sendable {
     let title: String?
     let rawTasks: [AntigravityRawAssistantTask]
     let sessionHints: [String: String]
+    let watchedOrQueuedIDs: Set<String>
+    let archiveOnStopIDs: Set<String>
+    let legacyCacheNotified: [String: Int64]
 }
 
 final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked Sendable {
@@ -1441,8 +1496,10 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
     private let publishHiddenFromRecent: DesktopPlatformPublishHidden
     private let publishPinnedAssistant: DesktopPlatformPublishPinnedAssistant
     private let publishAssistantTasks: DesktopPlatformPublishAssistantTasks
+    private let publishCacheExpiryAlerts: DesktopPlatformPublishCacheExpiry
 
     private let activities = AntigravityActivityReader()
+    private let cacheExpiry: AntigravityCacheExpiryScanner
     private var tracker = AntigravityUnreadTracker()
     private var savedTrackerState: AntigravityUnreadTracker.State?
     private var hasRestoredTracker = false
@@ -1455,6 +1512,7 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
     private var backgroundIDs: Set<String> = []
     private var waiting: [String: String] = [:]
     private var isAppActive = true
+    private var isCacheExpiryEnabled = true
     private var launch: DesktopUnreadTaskReader.ClaudeLaunch?
 
     private var summaryDBPath: String?
@@ -1483,21 +1541,29 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
         reader: DesktopUnreadTaskReader,
         turns: DesktopUnreadTurnReader,
         stateURL: URL?,
+        cacheExpiryStateURL: URL? = nil,
         publish: @escaping DesktopPlatformPublish,
         publishRunning: @escaping DesktopPlatformPublishRunning,
         publishHiddenFromRecent: @escaping DesktopPlatformPublishHidden = { _, _ in },
         publishPinnedAssistant: @escaping DesktopPlatformPublishPinnedAssistant = { _ in },
-        publishAssistantTasks: @escaping DesktopPlatformPublishAssistantTasks = { _ in })
+        publishAssistantTasks: @escaping DesktopPlatformPublishAssistantTasks = { _ in },
+        publishCacheExpiryAlerts: @escaping DesktopPlatformPublishCacheExpiry = { _ in })
     {
         self.queue = queue
         self.reader = reader
         self.turns = turns
         self.stateURL = stateURL
+        let resolvedCacheURL = cacheExpiryStateURL
+            ?? stateURL?.deletingLastPathComponent().appendingPathComponent("antigravity-cache-expiry-state.json")
+        self.cacheExpiry = AntigravityCacheExpiryScanner(
+            stateURL: resolvedCacheURL,
+            antigravityHome: reader.antigravityHome)
         self.publish = publish
         self.publishRunning = publishRunning
         self.publishHiddenFromRecent = publishHiddenFromRecent
         self.publishPinnedAssistant = publishPinnedAssistant
         self.publishAssistantTasks = publishAssistantTasks
+        self.publishCacheExpiryAlerts = publishCacheExpiryAlerts
     }
 
     func start() {
@@ -1646,6 +1712,27 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
         self.isAppActive = isActive
         if isActive, self.isEnabled {
             self.recountFull()
+        } else if !isActive, self.isEnabled, self.isCacheExpiryEnabled {
+            self.cacheExpiry.resetThrottle()
+            self.recountFull()
+        }
+    }
+
+    func setCacheExpiryEnabled(_ isEnabled: Bool) {
+        guard isEnabled != self.isCacheExpiryEnabled else { return }
+        self.isCacheExpiryEnabled = isEnabled
+        NSLog("[CacheExpiry] Antigravity cache expiry notifications enabled=%d", isEnabled ? 1 : 0)
+        if isEnabled, self.isEnabled {
+            self.cacheExpiry.resetThrottle()
+            self.recountFull()
+        }
+    }
+
+    func markCacheExpiryNotified(id: String, lastTurnAtMillis: Int64, delivered: Bool) {
+        if delivered {
+            self.cacheExpiry.markNotified(id: id, lastTurnAtMillis: lastTurnAtMillis)
+        } else {
+            self.cacheExpiry.clearInFlight(id: id)
         }
     }
 
@@ -1786,6 +1873,25 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
             self.tracker.state.focusChanges)
         self.publishRunning(.antigravity, running.filter { !hiddenIDs.contains($0.id) })
         self.saveTracker()
+        if self.isCacheExpiryEnabled {
+            let alerts = self.cacheExpiry.scanIfDue(
+                sessions: sessions,
+                activeRunningIDs: activeRunningIDs,
+                unreadIDs: unreadIDs,
+                waitingIDs: Set(waiting.keys),
+                shownSessionID: self.tracker.state.shownSessionID,
+                isAppActive: self.isAppActive,
+                assistantID: assistantID,
+                liveAssistantTasks: assistantState.tasks,
+                sessionHints: assistantState.sessionHints,
+                watchedOrQueuedIDs: assistantState.watchedOrQueuedIDs,
+                archiveOnStopIDs: assistantState.archiveOnStopIDs,
+                legacyNotified: assistantState.legacyCacheNotified,
+                now: now)
+            if !alerts.isEmpty {
+                self.publishCacheExpiryAlerts(alerts)
+            }
+        }
     }
 
     private func runningTasks(

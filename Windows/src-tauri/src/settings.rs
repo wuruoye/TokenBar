@@ -27,6 +27,7 @@ pub struct Settings {
     pub taskbar_position: String,
     pub uses_weekday_weekly_pacing: bool,
     pub show_companion: bool,
+    pub notify_cache_expiry: bool,
 }
 
 impl Default for Settings {
@@ -54,6 +55,7 @@ impl Default for Settings {
             taskbar_position: "right".into(),
             uses_weekday_weekly_pacing: false,
             show_companion: true,
+            notify_cache_expiry: true,
         }
     }
 }

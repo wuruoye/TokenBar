@@ -30,7 +30,7 @@ use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_opener::OpenerExt;
 use tokenbar_helper::{
-    desktop_tasks::{DesktopTaskMonitor, DesktopTaskSnapshot},
+    desktop_tasks::{DesktopCacheExpiryAlert, DesktopTaskMonitor, DesktopTaskSnapshot},
     workbench::{WorkbenchDocument, WorkbenchIndex},
     ActivitySnapshot, RequestDetail, RequestSummary,
 };
@@ -589,23 +589,36 @@ async fn poll_desktop_tasks_now(app: &tauri::AppHandle) -> DesktopTaskSnapshot {
     let settings = state.dashboard.lock().await.settings.clone();
     let codex_root = settings.root("codex");
     let antigravity_root = settings.root("antigravity");
+    let notify_cache_expiry = settings.show_antigravity && settings.notify_cache_expiry;
     let worker = state.clone();
     let polled = tauri::async_runtime::spawn_blocking(move || {
         let events = companion::drain_foreground_events();
         let fg = companion::foreground_platform();
         let (agy_running, agy_launched) = companion::app_process_state("Antigravity.exe");
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let mut monitor = worker
-            .task_monitor
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for (platform, at) in events {
-            monitor.record_foreground(platform, at);
+        let (snapshot, cache_alerts) = {
+            let mut monitor = worker
+                .task_monitor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (platform, at) in events {
+                monitor.record_foreground(platform, at);
+            }
+            // Sampling keeps the visit state right even if the hook missed a switch.
+            monitor.record_foreground(fg, now_ms);
+            monitor.set_app_state("antigravity", agy_running, agy_launched);
+            let snapshot = monitor.poll(&codex_root, &antigravity_root, now_ms);
+            let alerts = if notify_cache_expiry {
+                monitor.poll_agy_cache_expiry(&antigravity_root, now_ms)
+            } else {
+                Vec::new()
+            };
+            (snapshot, alerts)
+        };
+        if !cache_alerts.is_empty() {
+            deliver_windows_cache_expiry_alerts(&worker, &cache_alerts, now_ms);
         }
-        // Sampling keeps the visit state right even if the hook missed a switch.
-        monitor.record_foreground(fg, now_ms);
-        monitor.set_app_state("antigravity", agy_running, agy_launched);
-        monitor.poll(&codex_root, &antigravity_root, now_ms)
+        snapshot
     })
     .await;
     let Ok(snapshot) = polled else {
@@ -631,6 +644,65 @@ async fn poll_desktop_tasks_now(app: &tauri::AppHandle) -> DesktopTaskSnapshot {
 #[tauri::command]
 async fn get_desktop_tasks(app: tauri::AppHandle) -> DesktopTaskSnapshot {
     poll_desktop_tasks_now(&app).await
+}
+
+fn deliver_windows_cache_expiry_alerts(
+    state: &AppState,
+    alerts: &[DesktopCacheExpiryAlert],
+    now_ms: i64,
+) {
+    for alert in alerts {
+        let delivered = send_windows_cache_expiry_toast(alert);
+        diagnostics::record(
+            "cache-expiry-reminder",
+            serde_json::json!({
+                "sessionId": alert.id,
+                "tokens": alert.prompt_tokens,
+                "idleMinutes": alert.idle_minutes,
+                "reasons": alert.reasons,
+                "delivered": delivered,
+            }),
+        );
+        let mut monitor = state
+            .task_monitor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        monitor.mark_agy_cache_expiry_notified(&alert.id, alert.last_turn_ms, delivered, now_ms);
+    }
+}
+
+#[cfg(windows)]
+fn send_windows_cache_expiry_toast(alert: &DesktopCacheExpiryAlert) -> bool {
+    use std::os::windows::process::CommandExt;
+    let k_tokens = ((alert.prompt_tokens as f64) / 1_000.0).round() as i64;
+    let short_title: String = alert.title.chars().take(36).collect();
+    let title = "AGY 会话缓存即将过期";
+    let body = format!(
+        "{short_title}（{k_tokens}k tokens）\n已闲置 {} 分钟（约 {} 分钟后缓存失效），如需继续推进可趁热回复。",
+        alert.idle_minutes, alert.approx_remaining_minutes
+    );
+    let ps_script = concat!(
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; ",
+        "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null; ",
+        "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument; ",
+        "$t1 = [System.Security.SecurityElement]::Escape($env:TOKENBAR_TOAST_TITLE); ",
+        "$t2 = [System.Security.SecurityElement]::Escape($env:TOKENBAR_TOAST_BODY); ",
+        "$xml.LoadXml(\"<toast><visual><binding template='ToastGeneric'><text>$t1</text><text>$t2</text></binding></visual></toast>\"); ",
+        "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml); ",
+        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Antigravity').Show($toast)"
+    );
+    std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script])
+        .env("TOKENBAR_TOAST_TITLE", title)
+        .env("TOKENBAR_TOAST_BODY", body)
+        .creation_flags(0x08000000)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(not(windows))]
+fn send_windows_cache_expiry_toast(_alert: &DesktopCacheExpiryAlert) -> bool {
+    false
 }
 
 #[tauri::command]

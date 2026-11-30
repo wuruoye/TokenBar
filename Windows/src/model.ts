@@ -57,6 +57,7 @@ export interface Settings {
   taskbarEnabled: boolean; taskbarPlatform: string; taskbarPosition: string;
   usesWeekdayWeeklyPacing: boolean;
   showCompanion?: boolean;
+  notifyCacheExpiry?: boolean;
 }
 export interface Dashboard {
   settings: Settings; snapshot?: Snapshot; quotas: Partial<Record<Platform, Quota>>;

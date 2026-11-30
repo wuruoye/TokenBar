@@ -136,6 +136,7 @@ public final class DesktopUnreadTaskMonitor {
     public private(set) var pinnedAssistant: DesktopPinnedAssistant?
     /// Active long-running tasks currently managed by the AGY assistant.
     public private(set) var assistantManagedTasks: [DesktopAssistantManagedTask] = []
+    @ObservationIgnored public var cacheExpiryAlertHandler: (([DesktopCacheExpiryAlert]) -> Void)?
 
     /// A time an app was in front.
     private struct Visit {
@@ -167,6 +168,7 @@ public final class DesktopUnreadTaskMonitor {
     @ObservationIgnored private let antigravityTrackerStateURL: URL?
     @ObservationIgnored private var isClaudeActive = true
     @ObservationIgnored private var isAntigravityActive = true
+    @ObservationIgnored private var isCacheExpiryEnabled = true
     /// The unread tasks each app reports, before held tasks are added.
     @ObservationIgnored private var reported: [TokenPlatform: [DesktopUnreadTask]] = [:]
     /// Tasks an app marked read before the user saw them.
@@ -353,11 +355,30 @@ public final class DesktopUnreadTaskMonitor {
                 Task { @MainActor [weak self] in
                     self?.acceptAssistantTasks(tasks)
                 }
+            },
+            publishCacheExpiryAlerts: { [weak self] alerts in
+                Task { @MainActor [weak self] in
+                    self?.cacheExpiryAlertHandler?(alerts)
+                }
             })
         self.watcher = watcher
         watcher.setAppActive(self.isClaudeActive, for: .claude)
         watcher.setAppActive(self.isAntigravityActive, for: .antigravity)
+        watcher.setAntigravityCacheExpiryEnabled(self.isCacheExpiryEnabled)
         watcher.start()
+    }
+
+    public func setCacheExpiryNotificationsEnabled(_ isEnabled: Bool) {
+        guard isEnabled != self.isCacheExpiryEnabled else { return }
+        self.isCacheExpiryEnabled = isEnabled
+        self.watcher?.setAntigravityCacheExpiryEnabled(isEnabled)
+    }
+
+    public func markCacheExpiryNotified(id: String, lastTurnAtMillis: Int64, delivered: Bool) {
+        self.watcher?.markAntigravityCacheExpiryNotified(
+            id: id,
+            lastTurnAtMillis: lastTurnAtMillis,
+            delivered: delivered)
     }
 
     public func stop() {
@@ -856,6 +877,7 @@ final class DesktopUnreadTaskWatcher: @unchecked Sendable {
     private let queue = DispatchQueue(label: "TokenBar.DesktopUnreadTasks", qos: .utility)
     private let reader: DesktopUnreadTaskReader
     private let turns = DesktopUnreadTurnReader()
+    private let antigravitySource: AntigravityDesktopTaskSource
     private var sources: [TokenPlatform: any DesktopPlatformTaskSource] = [:]
     private var enabledPlatforms: Set<TokenPlatform>
 
@@ -878,10 +900,23 @@ final class DesktopUnreadTaskWatcher: @unchecked Sendable {
         publishRunning: @escaping DesktopPlatformPublishRunning,
         publishHiddenFromRecent: @escaping DesktopPlatformPublishHidden = { _, _ in },
         publishPinnedAssistant: @escaping DesktopPlatformPublishPinnedAssistant = { _ in },
-        publishAssistantTasks: @escaping DesktopPlatformPublishAssistantTasks = { _ in })
+        publishAssistantTasks: @escaping DesktopPlatformPublishAssistantTasks = { _ in },
+        publishCacheExpiryAlerts: @escaping DesktopPlatformPublishCacheExpiry = { _ in })
     {
         self.reader = reader
         self.enabledPlatforms = enabledPlatforms.intersection(DesktopUnreadTaskReader.platforms)
+        let antigravitySource = AntigravityDesktopTaskSource(
+            queue: self.queue,
+            reader: reader,
+            turns: self.turns,
+            stateURL: antigravityTrackerStateURL,
+            publish: publish,
+            publishRunning: publishRunning,
+            publishHiddenFromRecent: publishHiddenFromRecent,
+            publishPinnedAssistant: publishPinnedAssistant,
+            publishAssistantTasks: publishAssistantTasks,
+            publishCacheExpiryAlerts: publishCacheExpiryAlerts)
+        self.antigravitySource = antigravitySource
         let allSources: [any DesktopPlatformTaskSource] = [
             CodexDesktopTaskSource(
                 queue: self.queue,
@@ -896,16 +931,7 @@ final class DesktopUnreadTaskWatcher: @unchecked Sendable {
                 stateURL: claudeTrackerStateURL,
                 publish: publish,
                 publishRunning: publishRunning),
-            AntigravityDesktopTaskSource(
-                queue: self.queue,
-                reader: reader,
-                turns: self.turns,
-                stateURL: antigravityTrackerStateURL,
-                publish: publish,
-                publishRunning: publishRunning,
-                publishHiddenFromRecent: publishHiddenFromRecent,
-                publishPinnedAssistant: publishPinnedAssistant,
-                publishAssistantTasks: publishAssistantTasks),
+            antigravitySource,
             WorkBuddyDesktopTaskSource(
                 queue: self.queue,
                 reader: reader,
@@ -998,6 +1024,23 @@ final class DesktopUnreadTaskWatcher: @unchecked Sendable {
         self.queue.async {
             guard !self.isStopped else { return }
             self.sources[platform]?.setAppActive(isActive)
+        }
+    }
+
+    func setAntigravityCacheExpiryEnabled(_ isEnabled: Bool) {
+        self.queue.async {
+            guard !self.isStopped else { return }
+            self.antigravitySource.setCacheExpiryEnabled(isEnabled)
+        }
+    }
+
+    func markAntigravityCacheExpiryNotified(id: String, lastTurnAtMillis: Int64, delivered: Bool) {
+        self.queue.async {
+            guard !self.isStopped else { return }
+            self.antigravitySource.markCacheExpiryNotified(
+                id: id,
+                lastTurnAtMillis: lastTurnAtMillis,
+                delivered: delivered)
         }
     }
 

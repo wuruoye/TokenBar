@@ -110,6 +110,7 @@ public final class TokenBarSettings {
     public static let defaultUsesWeekdayWeeklyPacing = false
     public static let defaultShowsFullRequestContentOnHover = true
     public static let defaultShowsDesktopCard = false
+    public static let defaultNotifiesAntigravityCacheExpiry = true
     public static let defaultMonitorsCodexMemory = true
     public static let defaultResetCelebration = TokenBarResetCelebration.off
     public static let defaultSyncEnabled = false
@@ -210,6 +211,18 @@ public final class TokenBarSettings {
         }
     }
 
+    public var notifiesAntigravityCacheExpiry: Bool {
+        didSet {
+            self.defaults.set(
+                self.notifiesAntigravityCacheExpiry,
+                forKey: self.keys.notifiesAntigravityCacheExpiry)
+        }
+    }
+
+    public var activelyNotifiesAntigravityCacheExpiry: Bool {
+        self.isPlatformEnabled(.antigravity) && self.notifiesAntigravityCacheExpiry
+    }
+
     public var showsFullRequestContentOnHover: Bool {
         didSet {
             self.defaults.set(
@@ -291,6 +304,9 @@ public final class TokenBarSettings {
         self.showsDesktopCard = defaults.object(
             forKey: keys.showsDesktopCard) as? Bool
             ?? Self.defaultShowsDesktopCard
+        self.notifiesAntigravityCacheExpiry = defaults.object(
+            forKey: keys.notifiesAntigravityCacheExpiry) as? Bool
+            ?? Self.defaultNotifiesAntigravityCacheExpiry
         self.monitorsCodexMemory = defaults.object(
             forKey: keys.monitorsCodexMemory) as? Bool
             ?? Self.defaultMonitorsCodexMemory
@@ -319,6 +335,7 @@ public final class TokenBarSettings {
         self.usesWeekdayWeeklyPacing = Self.defaultUsesWeekdayWeeklyPacing
         self.showsFullRequestContentOnHover = Self.defaultShowsFullRequestContentOnHover
         self.showsDesktopCard = Self.defaultShowsDesktopCard
+        self.notifiesAntigravityCacheExpiry = Self.defaultNotifiesAntigravityCacheExpiry
         self.monitorsCodexMemory = Self.defaultMonitorsCodexMemory
         self.resetCelebration = Self.defaultResetCelebration
         self.syncEnabled = Self.defaultSyncEnabled
@@ -335,6 +352,7 @@ public final class TokenBarSettings {
         let usesWeekdayWeeklyPacing: String
         let showsFullRequestContentOnHover: String
         let showsDesktopCard: String
+        let notifiesAntigravityCacheExpiry: String
         let monitorsCodexMemory: String
         let resetCelebration: String
         let syncEnabled: String
@@ -351,6 +369,7 @@ public final class TokenBarSettings {
             self.usesWeekdayWeeklyPacing = "\(prefix).usesWeekdayWeeklyPacing"
             self.showsFullRequestContentOnHover = "\(prefix).showsFullRequestContentOnHover"
             self.showsDesktopCard = "\(prefix).showsDesktopCard"
+            self.notifiesAntigravityCacheExpiry = "\(prefix).notifiesAntigravityCacheExpiry"
             self.monitorsCodexMemory = "\(prefix).monitorsCodexMemory"
             self.resetCelebration = "\(prefix).resetCelebration"
             self.syncEnabled = "\(prefix).syncEnabled"
