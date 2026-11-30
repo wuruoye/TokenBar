@@ -499,10 +499,22 @@ public final class DashboardModel {
         {
             return false
         }
-        guard let updatedAt = self.quotaState(for: platform).value?.updatedAt else {
+        guard let snapshot = self.quotaState(for: platform).value else {
             return true
         }
-        return now.timeIntervalSince(updatedAt) >= Self.automaticQuotaRefreshMinimumAge
+        let age = now.timeIntervalSince(snapshot.updatedAt)
+        guard age >= Self.automaticQuotaRefreshMinimumAge else {
+            return false
+        }
+        if platform == .antigravity, age < 30 * 60 {
+            let windowResetPassed = [snapshot.session?.resetsAt, snapshot.weekly?.resetsAt]
+                .compactMap { $0 }
+                .contains { $0 <= now }
+            if !windowResetPassed, !AntigravityQuotaService.hasLocalActivity(since: snapshot.updatedAt) {
+                return false
+            }
+        }
+        return true
     }
 
     public var isRefreshing: Bool {

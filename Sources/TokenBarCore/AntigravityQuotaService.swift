@@ -2,15 +2,12 @@ import Darwin
 import Foundation
 
 public enum AntigravityQuotaServiceError: LocalizedError, Sendable {
-    case logUnavailable
     case serverUnavailable
     case requestFailed(String)
     case invalidResponse
 
     public var errorDescription: String? {
         switch self {
-        case .logUnavailable:
-            "Antigravity's local logs were not found. Launch Antigravity once first."
         case .serverUnavailable:
             "Antigravity's local language server is not running. Open Antigravity to refresh quota."
         case let .requestFailed(message):
@@ -23,12 +20,10 @@ public enum AntigravityQuotaServiceError: LocalizedError, Sendable {
 
 /// Reads the quota summary Antigravity's own language server serves on loopback.
 ///
-/// Antigravity 2.0 writes its daemon port and CSRF token to
-/// `~/.gemini/antigravity/daemon/*.json`, and older builds log them under
-/// `~/Library/Logs/Antigravity`. TokenBar reads what Antigravity already
-/// recorded and asks the local server the same question the IDE asks. This
-/// never touches `~/.gemini/jetski-standalone-oauth-token` and never contacts
-/// Google.
+/// Antigravity 2.x writes its daemon port and CSRF token to
+/// `~/.gemini/antigravity/daemon/hub_*.json`. TokenBar reads what Antigravity
+/// already recorded and asks the local server on loopback. This never touches
+/// `~/.gemini/jetski-standalone-oauth-token` and never contacts Google.
 public struct AntigravityQuotaService: QuotaProviding, Sendable {
     public let platform = TokenPlatform.antigravity
 
@@ -55,34 +50,15 @@ public struct AntigravityQuotaService: QuotaProviding, Sendable {
         "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
 
     private let loadDaemonEndpoints: @Sendable () -> [DaemonEndpoint]
-    private let hasDaemonDirectory: @Sendable () -> Bool
-    private let hasRunningServer: @Sendable () -> Bool
-    private let loadMainLog: @Sendable () throws -> Data
-    private let loadServerLog: @Sendable () throws -> Data
     private let send: @Sendable (URLRequest) async throws -> (Data, URLResponse)
     private let now: @Sendable () -> Date
 
     public init(environment: [String: String] = ProcessInfo.processInfo.environment) {
         let daemonDirectory = Self.antigravityHomeURL(environment: environment)
             .appendingPathComponent("daemon", isDirectory: true)
-        let logDirectory = Self.logDirectory(environment: environment)
         let loopbackClient = LoopbackLanguageServerHTTPClient()
         self.loadDaemonEndpoints = {
             Self.daemonEndpoints(in: daemonDirectory)
-        }
-        self.hasDaemonDirectory = {
-            var isDir: ObjCBool = false
-            return FileManager.default.fileExists(atPath: daemonDirectory.path, isDirectory: &isDir)
-                && isDir.boolValue
-        }
-        self.hasRunningServer = {
-            Self.hasRunningLanguageServer()
-        }
-        self.loadMainLog = {
-            try Self.loadLog(at: logDirectory.appendingPathComponent("main.log"))
-        }
-        self.loadServerLog = {
-            try Self.loadLog(at: logDirectory.appendingPathComponent("language_server.log"))
         }
         self.send = { request in try await loopbackClient.data(for: request) }
         self.now = Date.init
@@ -90,18 +66,10 @@ public struct AntigravityQuotaService: QuotaProviding, Sendable {
 
     init(
         loadDaemonEndpoints: @escaping @Sendable () -> [DaemonEndpoint] = { [] },
-        hasDaemonDirectory: @escaping @Sendable () -> Bool = { false },
-        hasRunningServer: @escaping @Sendable () -> Bool = { true },
-        loadMainLog: @escaping @Sendable () throws -> Data,
-        loadServerLog: @escaping @Sendable () throws -> Data,
         send: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse),
         now: @escaping @Sendable () -> Date = Date.init)
     {
         self.loadDaemonEndpoints = loadDaemonEndpoints
-        self.hasDaemonDirectory = hasDaemonDirectory
-        self.hasRunningServer = hasRunningServer
-        self.loadMainLog = loadMainLog
-        self.loadServerLog = loadServerLog
         self.send = send
         self.now = now
     }
@@ -118,31 +86,7 @@ public struct AntigravityQuotaService: QuotaProviding, Sendable {
                 daemonError = daemonError ?? error
             }
         }
-
-        if self.hasDaemonDirectory() || !self.hasRunningServer() {
-            throw daemonError ?? AntigravityQuotaServiceError.serverUnavailable
-        }
-
-        do {
-            let mainLog = try self.loadMainLog()
-            let serverLog = try self.loadServerLog()
-            let ports = Self.latestServerPorts(in: serverLog)
-            guard let token = Self.latestCSRFToken(in: mainLog),
-                  ports.httpsPort != nil || ports.httpPort != nil
-            else {
-                throw daemonError ?? AntigravityQuotaServiceError.serverUnavailable
-            }
-            return try await self.fetchQuota(
-                endpoint: DaemonEndpoint(
-                    httpsPort: ports.httpsPort,
-                    httpPort: ports.httpPort,
-                    token: token))
-        } catch let error as AntigravityQuotaServiceError {
-            if let daemonError, case .logUnavailable = error {
-                throw daemonError
-            }
-            throw error
-        }
+        throw daemonError ?? AntigravityQuotaServiceError.serverUnavailable
     }
 
     private func fetchQuota(endpoint: DaemonEndpoint) async throws -> QuotaSnapshot {
@@ -277,44 +221,6 @@ public struct AntigravityQuotaService: QuotaProviding, Sendable {
             resetsAt: bucket.resetTime.flatMap(Self.parseDate))
     }
 
-    /// The IDE appends every launch to the same log, so the last spawn wins.
-    static func latestCSRFToken(in log: Data) -> String? {
-        Self.lastMatch(in: log, pattern: "--csrf_token ([0-9a-fA-F-]{36})")
-    }
-
-    static func latestServerPorts(in log: Data) -> (httpsPort: Int?, httpPort: Int?) {
-        let httpsPort = Self.lastMatch(
-            in: log,
-            pattern: "listening on \\w+ port at ([0-9]{1,5}) for HTTPS\\b")
-            .flatMap(Int.init)
-            .flatMap { (1 ... 65_535).contains($0) ? $0 : nil }
-        let httpPort = Self.lastMatch(
-            in: log,
-            pattern: "listening on \\w+ port at ([0-9]{1,5}) for HTTP\\b")
-            .flatMap(Int.init)
-            .flatMap { (1 ... 65_535).contains($0) ? $0 : nil }
-        return (httpsPort, httpPort)
-    }
-
-    static func latestHTTPPort(in log: Data) -> Int? {
-        Self.latestServerPorts(in: log).httpPort
-    }
-
-    private static func lastMatch(in log: Data, pattern: String) -> String? {
-        guard let text = String(data: log, encoding: .utf8),
-              let expression = try? NSRegularExpression(pattern: pattern)
-        else {
-            return nil
-        }
-        let range = NSRange(text.startIndex ..< text.endIndex, in: text)
-        guard let match = expression.matches(in: text, range: range).last,
-              let captured = Range(match.range(at: 1), in: text)
-        else {
-            return nil
-        }
-        return String(text[captured])
-    }
-
     private static func failureMessage(status: Int, body: Data) -> String {
         let detail = String(data: body.prefix(200), encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -322,12 +228,26 @@ public struct AntigravityQuotaService: QuotaProviding, Sendable {
         return "HTTP \(status): \(detail)"
     }
 
-    private static func loadLog(at url: URL) throws -> Data {
-        do {
-            return try Data(contentsOf: url, options: .mappedIfSafe)
-        } catch {
-            throw AntigravityQuotaServiceError.logUnavailable
+    /// Returns true if local Antigravity state (`conversation_summaries.db`, `-wal`, or `brain/`)
+    /// has been modified at or after `date`, indicating turns may have consumed quota.
+    public static func hasLocalActivity(
+        since date: Date,
+        environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool
+    {
+        let root = Self.antigravityHomeURL(environment: environment)
+        let probes = [
+            root.appendingPathComponent("conversation_summaries.db", isDirectory: false),
+            root.appendingPathComponent("conversation_summaries.db-wal", isDirectory: false),
+            root.appendingPathComponent("brain", isDirectory: true),
+        ]
+        var latestModified: Date?
+        for url in probes {
+            if let modified = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date {
+                latestModified = latestModified.map { max($0, modified) } ?? modified
+            }
         }
+        guard let latestModified else { return true }
+        return latestModified >= date
     }
 
     public static func antigravityHomeURL(
@@ -345,6 +265,116 @@ public struct AntigravityQuotaService: QuotaProviding, Sendable {
         } ?? FileManager.default.homeDirectoryForCurrentUser.path
         return URL(fileURLWithPath: home, isDirectory: true)
             .appendingPathComponent(".gemini/antigravity", isDirectory: true)
+    }
+
+    public static func antigravityConfigURL(
+        environment: [String: String] = ProcessInfo.processInfo.environment) -> URL
+    {
+        if let configured = environment["ANTIGRAVITY_CONFIG_DIR"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !configured.isEmpty
+        {
+            return URL(fileURLWithPath: configured, isDirectory: true)
+        }
+        let home = environment["HOME"].flatMap { value -> String? in
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        } ?? FileManager.default.homeDirectoryForCurrentUser.path
+        return URL(fileURLWithPath: home, isDirectory: true)
+            .appendingPathComponent(".gemini/config", isDirectory: true)
+    }
+
+    /// Calls a public `/product.v1.ConversationService/<method>` RPC on the live local
+    /// Antigravity language server (`daemon/hub_*.json`), returning `nil` if offline.
+    public static func callPublicConversationServiceSync(
+        method: String,
+        payload: [String: Any],
+        antigravityHome: URL,
+        timeout: TimeInterval = 0.6) -> [String: Any]?
+    {
+        let daemonDir = antigravityHome.appendingPathComponent("daemon", isDirectory: true)
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
+            return nil
+        }
+        let session = URLSession(configuration: EphemeralHTTPTransport.configuration(bypassesProxy: true))
+        defer { session.finishTasksAndInvalidate() }
+
+        for endpoint in Self.daemonEndpoints(in: daemonDir) {
+            guard let httpPort = endpoint.httpPort,
+                  let url = URL(string: "http://127.0.0.1:\(httpPort)/product.v1.ConversationService/\(method)")
+            else {
+                continue
+            }
+            var request = URLRequest(url: url, timeoutInterval: timeout)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
+            request.setValue(endpoint.token, forHTTPHeaderField: "x-antigravity-csrf-token")
+            request.setValue(endpoint.token, forHTTPHeaderField: "x-codeium-csrf-token")
+            request.httpBody = bodyData
+
+            let box = SyncResponseBox()
+            let semaphore = DispatchSemaphore(value: 0)
+            let task = session.dataTask(with: request) { data, response, _ in
+                if let httpResponse = response as? HTTPURLResponse,
+                   (200 ... 299).contains(httpResponse.statusCode)
+                {
+                    box.data = data
+                }
+                semaphore.signal()
+            }
+            task.resume()
+            if semaphore.wait(timeout: .now() + timeout + 0.1) == .timedOut {
+                task.cancel()
+                continue
+            }
+            if let data = box.data,
+               let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            {
+                return object
+            }
+        }
+        return nil
+    }
+
+    public static func projectWorkspacePath(projectID: String, configDirectory: URL) -> String? {
+        let trimmedID = projectID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty else { return nil }
+        let projectsDir = configDirectory.appendingPathComponent("projects", isDirectory: true)
+        let directURL = projectsDir.appendingPathComponent("\(trimmedID).json", isDirectory: false)
+        var candidateURLs: [URL] = [directURL]
+        if !FileManager.default.fileExists(atPath: directURL.path),
+           let files = try? FileManager.default.contentsOfDirectory(
+               at: projectsDir,
+               includingPropertiesForKeys: nil,
+               options: [.skipsHiddenFiles])
+        {
+            candidateURLs.append(contentsOf: files.filter { $0.pathExtension == "json" })
+        }
+        for url in candidateURLs {
+            guard let data = try? Data(contentsOf: url),
+                  let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            else {
+                continue
+            }
+            let fileID = (object["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? url.deletingPathExtension().lastPathComponent
+            guard fileID == trimmedID else { continue }
+            let resources = ((object["projectResources"] as? [String: Any])?["resources"] as? [[String: Any]]) ?? []
+            for resource in resources {
+                let rawURI = (resource["folderUri"] as? String)
+                    ?? ((resource["gitFolder"] as? [String: Any])?["folderUri"] as? String)
+                guard let trimmedURI = rawURI?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !trimmedURI.isEmpty
+                else {
+                    continue
+                }
+                if let parsed = URL(string: trimmedURI), parsed.isFileURL, !parsed.path.isEmpty {
+                    return parsed.path
+                }
+            }
+        }
+        return nil
     }
 
     static func daemonEndpoints(
@@ -415,38 +445,6 @@ public struct AntigravityQuotaService: QuotaProviding, Sendable {
         return Self.isLanguageServerExecutableName(basename)
     }
 
-    private static func hasRunningLanguageServer() -> Bool {
-        var mib = [CTL_KERN, KERN_PROC, KERN_PROC_UID, Int32(getuid())]
-        var size = 0
-        guard sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0 else { return false }
-        var processes = [kinfo_proc](
-            repeating: kinfo_proc(),
-            count: size / MemoryLayout<kinfo_proc>.stride + 16)
-        size = processes.count * MemoryLayout<kinfo_proc>.stride
-        guard sysctl(&mib, u_int(mib.count), &processes, &size, nil, 0) == 0 else { return false }
-        for process in processes.prefix(size / MemoryLayout<kinfo_proc>.stride) {
-            if Self.isLanguageServerProcess(process.kp_proc.p_pid) {
-                return true
-            }
-        }
-        return false
-    }
-
-    private static func logDirectory(environment: [String: String]) -> URL {
-        if let configured = environment["ANTIGRAVITY_LOG_DIR"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-            !configured.isEmpty
-        {
-            return URL(fileURLWithPath: configured, isDirectory: true)
-        }
-        let home = environment["HOME"].flatMap { value -> String? in
-            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
-        } ?? FileManager.default.homeDirectoryForCurrentUser.path
-        return URL(fileURLWithPath: home, isDirectory: true)
-            .appendingPathComponent("Library/Logs/Antigravity", isDirectory: true)
-    }
-
     private static func parseDate(_ value: String) -> Date? {
         let fractional = ISO8601DateFormatter()
         fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -474,6 +472,10 @@ extension AntigravityQuotaService {
         let remainingFraction: Double
         let resetTime: String?
     }
+}
+
+private final class SyncResponseBox: @unchecked Sendable {
+    var data: Data?
 }
 
 private final class LoopbackLanguageServerHTTPClient: @unchecked Sendable {

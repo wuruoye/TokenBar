@@ -556,18 +556,68 @@ struct AntigravitySessionTarget: Equatable, Sendable {
 }
 
 struct AntigravitySessionResolver {
+    private let antigravityHome: URL?
+    private let configDirectory: URL?
     private let databaseURL: URL
 
     init(environment: [String: String] = ProcessInfo.processInfo.environment) {
-        self.databaseURL = AntigravityQuotaService.antigravityHomeURL(environment: environment)
-            .appendingPathComponent("conversation_summaries.db", isDirectory: false)
+        let home = AntigravityQuotaService.antigravityHomeURL(environment: environment)
+        self.antigravityHome = home
+        self.configDirectory = AntigravityQuotaService.antigravityConfigURL(environment: environment)
+        self.databaseURL = home.appendingPathComponent("conversation_summaries.db", isDirectory: false)
     }
 
     init(databaseURL: URL) {
+        self.antigravityHome = nil
+        self.configDirectory = nil
         self.databaseURL = databaseURL
     }
 
     func target(for conversationID: String) -> AntigravitySessionTarget? {
+        let publicTarget = self.publicTarget(for: conversationID)
+        if let publicTarget, publicTarget.workspacePath != nil {
+            return publicTarget
+        }
+        let sqliteTarget = self.sqliteTarget(for: conversationID)
+        if let publicTarget {
+            return AntigravitySessionTarget(
+                title: publicTarget.title ?? sqliteTarget?.title,
+                projectID: publicTarget.projectID ?? sqliteTarget?.projectID,
+                workspacePath: publicTarget.workspacePath ?? sqliteTarget?.workspacePath)
+        }
+        return sqliteTarget
+    }
+
+    private func publicTarget(for conversationID: String) -> AntigravitySessionTarget? {
+        guard let antigravityHome,
+              let response = AntigravityQuotaService.callPublicConversationServiceSync(
+                  method: "GetConversation",
+                  payload: ["conversationId": conversationID],
+                  antigravityHome: antigravityHome)
+        else {
+            return nil
+        }
+        let conv = (response["conversation"] as? [String: Any]) ?? response
+        let annotations = conv["annotations"] as? [String: Any]
+        let state = conv["state"] as? [String: Any]
+        let metadata = conv["metadata"] as? [String: Any]
+        let rawTitle = (annotations?["title"] as? String)
+            ?? (conv["title"] as? String)
+            ?? (state?["summary"] as? String)
+        let title = rawTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let projectID = (metadata?["projectId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let workspacePath: String? = if let projectID, !projectID.isEmpty, let configDirectory {
+            AntigravityQuotaService.projectWorkspacePath(projectID: projectID, configDirectory: configDirectory)
+        } else {
+            nil
+        }
+        return AntigravitySessionTarget(
+            title: title?.isEmpty == true ? nil : title,
+            projectID: projectID?.isEmpty == true ? nil : projectID,
+            workspacePath: workspacePath)
+    }
+
+    private func sqliteTarget(for conversationID: String) -> AntigravitySessionTarget? {
         let sql = """
             SELECT title, project_id, workspace_uris
             FROM conversation_summaries

@@ -187,3 +187,25 @@ private extension CodexLocalQuotaClient {
         }
     }
 }
+
+enum CodexAuthStore {
+    static func codexHomeURL(
+        environment: [String: String],
+        fileManager: FileManager = .default) -> URL
+    {
+        if let configured = environment["CODEX_HOME"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !configured.isEmpty
+        {
+            return URL(fileURLWithPath: (configured as NSString).expandingTildeInPath, isDirectory: true)
+        }
+        if let home = environment["HOME"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !home.isEmpty
+        {
+            return URL(fileURLWithPath: (home as NSString).expandingTildeInPath, isDirectory: true)
+                .appendingPathComponent(".codex", isDirectory: true)
+        }
+        return fileManager.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
+    }
+}

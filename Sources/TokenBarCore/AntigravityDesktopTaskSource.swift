@@ -102,7 +102,66 @@ struct AntigravitySessionSnapshot: Equatable, Sendable {
     }
 }
 
+private struct AntigravityStepDatabaseSnapshot: Equatable {
+    struct FileSignature: Equatable {
+        let dbModifiedAt: Date?
+        let dbSize: UInt64?
+        let walModifiedAt: Date?
+        let walSize: UInt64?
+    }
+
+    let signature: FileSignature
+    let runningIndices: Set<Int>
+    let statusesByIndex: [Int: Int64]
+    let maxIndex: Int
+    let lastStatus: Int64?
+}
+
+private final class AntigravityStepDatabaseCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String: AntigravityStepDatabaseSnapshot] = [:]
+
+    func snapshot(at databaseURL: URL, load: (AntigravityStepDatabaseSnapshot.FileSignature) -> AntigravityStepDatabaseSnapshot?) -> AntigravityStepDatabaseSnapshot? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: databaseURL.path) else {
+            self.remove(path: databaseURL.path)
+            return nil
+        }
+        let dbAttrs = try? fm.attributesOfItem(atPath: databaseURL.path)
+        let walAttrs = try? fm.attributesOfItem(atPath: databaseURL.path + "-wal")
+        let signature = AntigravityStepDatabaseSnapshot.FileSignature(
+            dbModifiedAt: dbAttrs?[.modificationDate] as? Date,
+            dbSize: (dbAttrs?[.size] as? NSNumber)?.uint64Value,
+            walModifiedAt: walAttrs?[.modificationDate] as? Date,
+            walSize: (walAttrs?[.size] as? NSNumber)?.uint64Value)
+
+        self.lock.lock()
+        if let cached = self.entries[databaseURL.path], cached.signature == signature {
+            self.lock.unlock()
+            return cached
+        }
+        self.lock.unlock()
+
+        guard let loaded = load(signature) else { return nil }
+        self.lock.lock()
+        if self.entries.count > 256 {
+            self.entries.removeAll(keepingCapacity: true)
+        }
+        self.entries[databaseURL.path] = loaded
+        self.lock.unlock()
+        return loaded
+    }
+
+    private func remove(path: String) {
+        self.lock.lock()
+        self.entries.removeValue(forKey: path)
+        self.lock.unlock()
+    }
+}
+
 extension DesktopUnreadTaskReader {
+    private static let antigravityStepCache = AntigravityStepDatabaseCache()
+
     func antigravityTranscriptURL(conversationID: String) -> URL? {
         guard !conversationID.isEmpty,
               !conversationID.contains("/"),
@@ -138,31 +197,52 @@ extension DesktopUnreadTaskReader {
         return createdAt
     }
 
+    private func antigravityStepSnapshot(conversationID: String) -> AntigravityStepDatabaseSnapshot? {
+        guard let url = self.antigravityConversationDatabaseURL(conversationID: conversationID) else {
+            return nil
+        }
+        return Self.antigravityStepCache.snapshot(at: url) { signature in
+            var database: OpaquePointer?
+            defer { sqlite3_close(database) }
+            guard Self.openReadonlySQLite(at: url, probeTable: "steps", into: &database) else {
+                return nil
+            }
+            var statement: OpaquePointer?
+            defer { sqlite3_finalize(statement) }
+            let sql = "SELECT idx, status FROM steps ORDER BY idx ASC"
+            guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
+                return nil
+            }
+            var running = Set<Int>()
+            var byIndex: [Int: Int64] = [:]
+            var maxIdx = -1
+            var lastStatus: Int64?
+            while sqlite3_step(statement) == SQLITE_ROW {
+                let idx = Int(sqlite3_column_int64(statement, 0))
+                let status = sqlite3_column_int64(statement, 1)
+                byIndex[idx] = status
+                if status == 2 {
+                    running.insert(idx)
+                }
+                if idx >= maxIdx {
+                    maxIdx = idx
+                    lastStatus = status
+                }
+            }
+            return AntigravityStepDatabaseSnapshot(
+                signature: signature,
+                runningIndices: running,
+                statusesByIndex: byIndex,
+                maxIndex: maxIdx,
+                lastStatus: lastStatus)
+        }
+    }
+
     /// Returns the step indices currently marked `RUNNING` (`status == 2`) in
     /// `conversations/<id>.db`, or `nil` when the conversation database cannot
     /// be opened.
     func antigravityRunningStepIndices(conversationID: String) -> Set<Int>? {
-        guard let url = self.antigravityConversationDatabaseURL(conversationID: conversationID),
-              FileManager.default.fileExists(atPath: url.path)
-        else {
-            return nil
-        }
-        var database: OpaquePointer?
-        defer { sqlite3_close(database) }
-        guard Self.openReadonlySQLite(at: url, probeTable: "steps", into: &database) else {
-            return nil
-        }
-        var statement: OpaquePointer?
-        defer { sqlite3_finalize(statement) }
-        let sql = "SELECT idx FROM steps WHERE status = 2"
-        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
-            return nil
-        }
-        var indices = Set<Int>()
-        while sqlite3_step(statement) == SQLITE_ROW {
-            indices.insert(Int(sqlite3_column_int64(statement, 0)))
-        }
-        return indices
+        self.antigravityStepSnapshot(conversationID: conversationID)?.runningIndices
     }
 
     /// Whether any pausing tool step (`stepIndices`), or else the latest step
@@ -173,71 +253,33 @@ extension DesktopUnreadTaskReader {
         stepIndices: [Int] = [],
         after stepIndex: Int?) -> Bool
     {
-        guard let url = self.antigravityConversationDatabaseURL(conversationID: conversationID),
-              FileManager.default.fileExists(atPath: url.path)
-        else {
+        guard let snapshot = self.antigravityStepSnapshot(conversationID: conversationID) else {
             return true
         }
-        var database: OpaquePointer?
-        defer { sqlite3_close(database) }
-        guard Self.openReadonlySQLite(at: url, probeTable: "steps", into: &database) else {
-            return true
-        }
-        var statement: OpaquePointer?
-        defer { sqlite3_finalize(statement) }
         if !stepIndices.isEmpty {
-            let placeholders = Array(repeating: "?", count: stepIndices.count).joined(separator: ",")
-            let sql = "SELECT status FROM steps WHERE idx IN (\(placeholders))"
-            guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
-                return true
-            }
-            for (offset, idx) in stepIndices.enumerated() {
-                sqlite3_bind_int64(statement, Int32(offset + 1), Int64(idx))
-            }
             var foundCount = 0
-            while sqlite3_step(statement) == SQLITE_ROW {
+            for idx in stepIndices {
+                guard let status = snapshot.statusesByIndex[idx] else { continue }
                 foundCount += 1
-                let status = sqlite3_column_int64(statement, 0)
                 if status == 1 || status == 2 || status == 9 {
                     return true
                 }
             }
             return foundCount < stepIndices.count
         }
-        let sql = "SELECT status FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1"
-        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
+        let threshold = stepIndex ?? -1
+        guard snapshot.maxIndex > threshold, let status = snapshot.lastStatus else {
             return true
         }
-        sqlite3_bind_int64(statement, 1, Int64(stepIndex ?? -1))
-        guard sqlite3_step(statement) == SQLITE_ROW else {
-            return true
-        }
-        let status = sqlite3_column_int64(statement, 0)
         return status == 1 || status == 2 || status == 9
     }
 
     /// Whether the last step recorded in `conversations/<id>.db` was cancelled (`6`)
     /// or interrupted (`12`) by the user.
     func antigravityIsLastStepCancelled(conversationID: String) -> Bool {
-        guard let url = self.antigravityConversationDatabaseURL(conversationID: conversationID),
-              FileManager.default.fileExists(atPath: url.path)
-        else {
+        guard let status = self.antigravityStepSnapshot(conversationID: conversationID)?.lastStatus else {
             return false
         }
-        var database: OpaquePointer?
-        defer { sqlite3_close(database) }
-        guard Self.openReadonlySQLite(at: url, probeTable: "steps", into: &database) else {
-            return false
-        }
-        var statement: OpaquePointer?
-        defer { sqlite3_finalize(statement) }
-        let sql = "SELECT status FROM steps ORDER BY idx DESC LIMIT 1"
-        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK,
-              sqlite3_step(statement) == SQLITE_ROW
-        else {
-            return false
-        }
-        let status = sqlite3_column_int64(statement, 0)
         return status == 6 || status == 12
     }
 
