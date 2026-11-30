@@ -81,6 +81,7 @@ final class UnreadWidgetPublisher {
             _ = self.unreadTasks.running
             _ = self.unreadTasks.hiddenFromRecent
             _ = self.unreadTasks.pinnedAssistant
+            _ = self.unreadTasks.assistantManagedTasks
             _ = self.model.activity
             _ = self.model.weeklyQuotaUsageHistories
             _ = self.settings.enabledPlatformSet
@@ -222,6 +223,7 @@ final class UnreadWidgetPublisher {
         return UnreadWidgetSnapshot(
             platforms: next.platforms,
             pinnedAssistant: next.pinnedAssistant,
+            assistantTasks: next.assistantTasks,
             tasks: next.tasks,
             running: next.running,
             background: next.background,
@@ -267,6 +269,23 @@ final class UnreadWidgetPublisher {
         } else {
             nil
         }
+        let assistantTasks: [UnreadWidgetSnapshot.AssistantTaskItem] = if platforms.contains(.antigravity) {
+            unreadTasks.assistantManagedTasks.map { task in
+                UnreadWidgetSnapshot.AssistantTaskItem(
+                    id: task.id,
+                    platform: task.platform.rawValue,
+                    originTaskID: task.originSessionID,
+                    name: task.name,
+                    subtitle: task.detail,
+                    workspaceName: task.workspacePath.map {
+                        URL(fileURLWithPath: $0).lastPathComponent
+                    },
+                    logPath: task.logPath,
+                    startedAt: task.startedAt)
+            }
+        } else {
+            []
+        }
         let assistantKey = pinnedAssistant?.id
         let unread = platforms.flatMap { unreadTasks.tasks[$0] ?? [] }
         let active = platforms
@@ -302,6 +321,7 @@ final class UnreadWidgetPublisher {
                     })
             },
             pinnedAssistant: pinnedAssistant,
+            assistantTasks: assistantTasks,
             tasks: tasks.map { task in
                 UnreadWidgetSnapshot.Item(
                     platform: task.platform.rawValue,

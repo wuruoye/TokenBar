@@ -614,6 +614,7 @@ async fn poll_desktop_tasks_now(app: &tauri::AppHandle) -> DesktopTaskSnapshot {
     let changed = {
         let mut dashboard = state.dashboard.lock().await;
         let changed = dashboard.desktop_tasks.assistant != snapshot.assistant
+            || dashboard.desktop_tasks.assistant_tasks != snapshot.assistant_tasks
             || dashboard.desktop_tasks.running != snapshot.running
             || dashboard.desktop_tasks.background != snapshot.background
             || dashboard.desktop_tasks.unread != snapshot.unread

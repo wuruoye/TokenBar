@@ -26,6 +26,19 @@ interface PinnedAssistant {
   currentStep?: string | null;
 }
 
+interface AssistantTask {
+  id: string;
+  platform: string;
+  originSessionId?: string | null;
+  originSessionTitle?: string | null;
+  name: string;
+  detail?: string | null;
+  workspacePath?: string | null;
+  workspaceLabel?: string | null;
+  logPath?: string | null;
+  startedAtMs: number;
+}
+
 interface RunningTask {
   id: string;
   platform: string;
@@ -48,6 +61,7 @@ interface RecentTask {
 
 interface Snapshot {
   assistant?: PinnedAssistant | null;
+  assistantTasks?: AssistantTask[];
   running: RunningTask[];
   background: RunningTask[];
   unread: UnreadTask[];
@@ -195,15 +209,16 @@ function recentMetaText(t: RecentTask): string {
   return [t.workspaceLabel, `${ago(t.readAtMs)}看过`].filter(Boolean).join(" · ");
 }
 
-function assistantStepText(a: PinnedAssistant): string {
+function assistantStepText(a: PinnedAssistant, managedCount: number): string {
   if (a.isRunning) {
-    return a.isBackground ? `后台 · ${a.currentStep ?? "运行中"}` : (a.currentStep ?? "执行中");
+    const base = a.isBackground ? `后台 · ${a.currentStep ?? "运行中"}` : (a.currentStep ?? "执行中");
+    return managedCount > 0 ? `${base} · ${managedCount} 个托管` : base;
   }
-  return [a.workspaceLabel, "置顶助手"].filter(Boolean).join(" · ");
+  return [a.workspaceLabel, managedCount > 0 ? `正托管 ${managedCount} 个任务` : "置顶助手"].filter(Boolean).join(" · ");
 }
 
-function assistantItem(a: PinnedAssistant): string {
-  const step = assistantStepText(a);
+function assistantItem(a: PinnedAssistant, managedCount: number): string {
+  const step = assistantStepText(a, managedCount);
   const sincePart =
     a.isRunning && a.startedAtMs
       ? `<span class="live-time" data-since="${a.startedAtMs}">${elapsed(a.startedAtMs)}</span> · `
@@ -214,6 +229,47 @@ function assistantItem(a: PinnedAssistant): string {
       <div class="item-text">
         <div class="item-title"><span data-role="title">${esc(a.title)}</span><span class="pin-tag">置顶</span></div>
         <div class="item-sub">${sincePart}<span data-role="step">${esc(step)}</span></div>
+      </div>
+      <div class="item-go">›</div>
+    </div>`;
+}
+
+function managedStepText(t: AssistantTask): string {
+  return t.detail ?? t.workspaceLabel ?? "助手后台托管";
+}
+
+function managedTaskTarget(t: AssistantTask, assistant: PinnedAssistant | null): {
+  platform: string;
+  id: string;
+  title: string;
+  workspacePath?: string | null;
+} {
+  if (t.originSessionId) {
+    return {
+      platform: t.platform,
+      id: t.originSessionId,
+      title: t.originSessionTitle ?? t.name,
+      workspacePath: t.workspacePath,
+    };
+  }
+  return {
+    platform: assistant?.platform ?? t.platform,
+    id: assistant?.id ?? "",
+    title: assistant?.title ?? t.name,
+    workspacePath: t.workspacePath ?? assistant?.workspacePath,
+  };
+}
+
+function managedTaskItem(t: AssistantTask, assistant: PinnedAssistant | null): string {
+  const step = managedStepText(t);
+  const target = managedTaskTarget(t, assistant);
+  const hint = t.originSessionId ? "打开来源会话" : "打开置顶 AGY 助手";
+  return `
+    <div class="item managed" data-key="${esc(`managed:${t.id}`)}" data-kind="managed" data-platform="${esc(target.platform)}" data-id="${esc(target.id)}" data-title="${esc(target.title)}" data-workspace="${esc(target.workspacePath ?? "")}" title="${hint}">
+      <div class="badge ${esc(t.platform)} live">${badgeLetter(t.platform)}</div>
+      <div class="item-text">
+        <div class="item-title" data-role="title">${esc(t.name)}</div>
+        <div class="item-sub"><span class="live-time" data-since="${t.startedAtMs}">${elapsed(t.startedAtMs)}</span> · <span data-role="step">${esc(step)}</span></div>
       </div>
       <div class="item-go">›</div>
     </div>`;
@@ -295,11 +351,13 @@ function applySnapshot(next: Snapshot) {
 
 function render() {
   const assistant = snapshot.assistant ?? null;
+  const assistantTasks = snapshot.assistantTasks ?? [];
+  const managedCount = assistantTasks.length;
   const live = [...snapshot.running, ...snapshot.background];
   const runningCount = live.length;
   const unreadCount = snapshot.unread.length;
   const recent = snapshot.recent ?? [];
-  const hasAny = unreadCount > 0 || runningCount > 0;
+  const hasAny = unreadCount > 0 || runningCount > 0 || managedCount > 0;
   const hasList = hasAny || recent.length > 0 || Boolean(assistant);
   if (!hasList) expanded = false;
 
@@ -327,9 +385,9 @@ function render() {
   setPassthrough(false);
 
   const total = runningCount + unreadCount;
-  const orbState = runningCount > 0 ? "orb running" : total > 0 ? "orb" : "orb idle";
+  const orbState = runningCount > 0 || managedCount > 0 ? "orb running" : total > 0 ? "orb" : "orb idle";
   if (orbEl.className !== orbState) orbEl.className = orbState;
-  orbEl.title = `${runningCount} 个在做，${unreadCount} 个做完未看 · 拖动可移动`;
+  orbEl.title = `${runningCount} 个在做，${unreadCount} 个做完未看${managedCount > 0 ? `，${managedCount} 个助手托管` : ""} · 拖动可移动`;
   const totalText = String(total);
   if (orbCountEl.textContent !== totalText) orbCountEl.textContent = totalText;
 
@@ -347,11 +405,12 @@ function render() {
 
   panelEl.hidden = !expanded;
   if (expanded) {
-    panelTitleEl.innerHTML = `<b>${runningCount}</b> 在做 · <b>${unreadCount}</b> 做完`;
+    panelTitleEl.innerHTML = `<b>${runningCount}</b> 在做 · <b>${unreadCount}</b> 做完${managedCount > 0 ? ` · <b>${managedCount}</b> 托管` : ""}`;
     readAllBtn.hidden = unreadCount === 0;
 
     const bodyKey = [
       assistant ? `a:${assistant.platform}:${assistant.id}:${assistant.isRunning ? 1 : 0}:${assistant.startedAtMs ? 1 : 0}` : "",
+      ...assistantTasks.map((t) => `m:${t.id}`),
       ...snapshot.unread.map((t) => `u:${t.platform}:${t.id}:${unreadBodyText(t) ? 1 : 0}`),
       ...live.map((t) => `r:${t.platform}:${t.id}`),
       ...recent.map((t) => `c:${t.platform}:${t.id}`),
@@ -360,7 +419,8 @@ function render() {
     if (bodyKey !== lastBodyKey) {
       lastBodyKey = bodyKey;
       panelBodyEl.innerHTML = `
-        ${assistant ? assistantItem(assistant) : ""}
+        ${assistant ? assistantItem(assistant, managedCount) : ""}
+        ${managedCount > 0 ? `<div class="section-label">助手托管</div>${assistantTasks.map((t) => managedTaskItem(t, assistant)).join("")}` : ""}
         ${unreadCount > 0 ? `<div class="section-label">做完</div>${snapshot.unread.map(unreadItem).join("")}` : ""}
         ${runningCount > 0 ? `<div class="section-label">在做</div>${live.map(runningItem).join("")}` : ""}
         ${!hasAny ? `<div class="empty">没有在做或做完未看的任务</div>` : ""}
@@ -376,9 +436,28 @@ function render() {
             sinceEl.textContent = elapsed(assistant.startedAtMs);
           }
           const stepEl = el.querySelector<HTMLElement>('[data-role="step"]');
-          const step = assistantStepText(assistant);
+          const step = assistantStepText(assistant, managedCount);
           if (stepEl && stepEl.textContent !== step) stepEl.textContent = step;
         }
+      }
+      for (const t of assistantTasks) {
+        const el = panelBodyEl.querySelector<HTMLElement>(`[data-key="${CSS.escape(`managed:${t.id}`)}"]`);
+        if (!el) continue;
+        const target = managedTaskTarget(t, assistant);
+        el.dataset.platform = target.platform;
+        el.dataset.id = target.id;
+        el.dataset.title = target.title;
+        el.dataset.workspace = target.workspacePath ?? "";
+        const titleEl = el.querySelector<HTMLElement>('[data-role="title"]');
+        if (titleEl && titleEl.textContent !== t.name) titleEl.textContent = t.name;
+        const sinceEl = el.querySelector<HTMLElement>("[data-since]");
+        if (sinceEl) {
+          sinceEl.dataset.since = String(t.startedAtMs);
+          sinceEl.textContent = elapsed(t.startedAtMs);
+        }
+        const stepEl = el.querySelector<HTMLElement>('[data-role="step"]');
+        const step = managedStepText(t);
+        if (stepEl && stepEl.textContent !== step) stepEl.textContent = step;
       }
       for (const t of snapshot.unread) {
         const el = panelBodyEl.querySelector<HTMLElement>(`[data-key="${CSS.escape(`unread:${t.platform}:${t.id}`)}"]`);
@@ -446,7 +525,7 @@ async function openTask(el: HTMLElement) {
   } catch (error) {
     console.error(error);
   }
-  if (kind === "assistant" || snapshot.unread.length === 0) expanded = false;
+  if (kind === "assistant" || kind === "managed" || snapshot.unread.length === 0) expanded = false;
   setTimeout(render, kind === "unread" ? 180 : 0);
 }
 
@@ -482,6 +561,7 @@ root.addEventListener("pointerup", () => {
     snapshot.unread.length +
     snapshot.running.length +
     snapshot.background.length +
+    (snapshot.assistantTasks?.length ?? 0) +
     (snapshot.recent?.length ?? 0) +
     (snapshot.assistant ? 1 : 0);
   expanded = total > 0 ? !expanded : false;

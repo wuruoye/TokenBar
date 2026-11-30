@@ -77,6 +77,42 @@ public struct DesktopPinnedAssistant: Equatable, Sendable {
     }
 }
 
+/// Long-running background task managed by the pinned AGY assistant (`assistant/state.json`),
+/// decoupled from the origin session's own foreground/background turn lifecycle.
+public struct DesktopAssistantManagedTask: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let platform: TokenPlatform
+    public let originSessionID: String?
+    public let originSessionTitle: String?
+    public let name: String
+    public let detail: String?
+    public let workspacePath: String?
+    public let logPath: String?
+    public let startedAt: Date?
+
+    public init(
+        id: String,
+        platform: TokenPlatform = .antigravity,
+        originSessionID: String? = nil,
+        originSessionTitle: String? = nil,
+        name: String,
+        detail: String? = nil,
+        workspacePath: String? = nil,
+        logPath: String? = nil,
+        startedAt: Date? = nil)
+    {
+        self.id = id
+        self.platform = platform
+        self.originSessionID = originSessionID
+        self.originSessionTitle = originSessionTitle
+        self.name = name
+        self.detail = detail
+        self.workspacePath = workspacePath
+        self.logPath = logPath
+        self.startedAt = startedAt
+    }
+}
+
 /// A desktop app's window started showing a session, or `nil` for anything else.
 struct DesktopFocusChange: Codable, Equatable, Sendable {
     let sessionID: String?
@@ -98,6 +134,8 @@ public final class DesktopUnreadTaskMonitor {
     public private(set) var hiddenFromRecent: [TokenPlatform: Set<String>] = [:]
     /// Active pinned AGY assistant session, when enabled.
     public private(set) var pinnedAssistant: DesktopPinnedAssistant?
+    /// Active long-running tasks currently managed by the AGY assistant.
+    public private(set) var assistantManagedTasks: [DesktopAssistantManagedTask] = []
 
     /// A time an app was in front.
     private struct Visit {
@@ -224,6 +262,7 @@ public final class DesktopUnreadTaskMonitor {
             if platform == .antigravity {
                 self.antigravityFocus = []
                 self.pinnedAssistant = nil
+                self.assistantManagedTasks = []
             } else if platform == .claude {
                 self.claudeFocusCache = nil
             }
@@ -309,6 +348,11 @@ public final class DesktopUnreadTaskMonitor {
                 Task { @MainActor [weak self] in
                     self?.acceptPinnedAssistant(assistant)
                 }
+            },
+            publishAssistantTasks: { [weak self] tasks in
+                Task { @MainActor [weak self] in
+                    self?.acceptAssistantTasks(tasks)
+                }
             })
         self.watcher = watcher
         watcher.setAppActive(self.isClaudeActive, for: .claude)
@@ -323,6 +367,7 @@ public final class DesktopUnreadTaskMonitor {
         self.running = [:]
         self.hiddenFromRecent = [:]
         self.pinnedAssistant = nil
+        self.assistantManagedTasks = []
         self.reported = [:]
         self.held = [:]
         self.existing = [:]
@@ -400,6 +445,13 @@ public final class DesktopUnreadTaskMonitor {
         let effective = self.enabledPlatforms.contains(.antigravity) ? assistant : nil
         guard self.pinnedAssistant != effective else { return }
         self.pinnedAssistant = effective
+    }
+
+    private func acceptAssistantTasks(_ tasks: [DesktopAssistantManagedTask]) {
+        guard self.watcher != nil else { return }
+        let effective = self.enabledPlatforms.contains(.antigravity) ? tasks : []
+        guard self.assistantManagedTasks != effective else { return }
+        self.assistantManagedTasks = effective
     }
 
     private func claudeFocusChanges() -> [DesktopFocusChange]? {
@@ -771,6 +823,7 @@ typealias DesktopPlatformPublish = @Sendable (
 typealias DesktopPlatformPublishRunning = @Sendable (TokenPlatform, [DesktopRunningTask]) -> Void
 typealias DesktopPlatformPublishHidden = @Sendable (TokenPlatform, Set<String>) -> Void
 typealias DesktopPlatformPublishPinnedAssistant = @Sendable (DesktopPinnedAssistant?) -> Void
+typealias DesktopPlatformPublishAssistantTasks = @Sendable ([DesktopAssistantManagedTask]) -> Void
 
 enum DesktopEventMatch: Comparable {
     case none
@@ -824,7 +877,8 @@ final class DesktopUnreadTaskWatcher: @unchecked Sendable {
         publish: @escaping DesktopPlatformPublish,
         publishRunning: @escaping DesktopPlatformPublishRunning,
         publishHiddenFromRecent: @escaping DesktopPlatformPublishHidden = { _, _ in },
-        publishPinnedAssistant: @escaping DesktopPlatformPublishPinnedAssistant = { _ in })
+        publishPinnedAssistant: @escaping DesktopPlatformPublishPinnedAssistant = { _ in },
+        publishAssistantTasks: @escaping DesktopPlatformPublishAssistantTasks = { _ in })
     {
         self.reader = reader
         self.enabledPlatforms = enabledPlatforms.intersection(DesktopUnreadTaskReader.platforms)
@@ -850,7 +904,8 @@ final class DesktopUnreadTaskWatcher: @unchecked Sendable {
                 publish: publish,
                 publishRunning: publishRunning,
                 publishHiddenFromRecent: publishHiddenFromRecent,
-                publishPinnedAssistant: publishPinnedAssistant),
+                publishPinnedAssistant: publishPinnedAssistant,
+                publishAssistantTasks: publishAssistantTasks),
             WorkBuddyDesktopTaskSource(
                 queue: self.queue,
                 reader: reader,

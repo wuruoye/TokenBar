@@ -134,9 +134,43 @@ struct UnreadWidgetSnapshot: Equatable, Sendable {
         }
     }
 
+    /// A long-running background task managed independently by the AGY assistant.
+    struct AssistantTaskItem: Equatable, Identifiable, Sendable {
+        let id: String
+        let platform: String
+        let originTaskID: String?
+        let name: String
+        let subtitle: String?
+        let workspaceName: String?
+        let logPath: String?
+        let startedAt: Date?
+
+        init(
+            id: String,
+            platform: String = "antigravity",
+            originTaskID: String? = nil,
+            name: String,
+            subtitle: String? = nil,
+            workspaceName: String? = nil,
+            logPath: String? = nil,
+            startedAt: Date? = nil)
+        {
+            self.id = id
+            self.platform = platform
+            self.originTaskID = originTaskID
+            self.name = name
+            self.subtitle = subtitle
+            self.workspaceName = workspaceName
+            self.logPath = logPath
+            self.startedAt = startedAt
+        }
+    }
+
     let platforms: [Platform]
     /// Pinned AGY assistant entry, when enabled.
     let pinnedAssistant: PinnedItem?
+    /// Long-running background tasks currently managed by the AGY assistant.
+    let assistantTasks: [AssistantTaskItem]
     /// Every platform's unread tasks, most recently updated first.
     let tasks: [Item]
     /// Every platform's running tasks, most recently started first.
@@ -150,6 +184,7 @@ struct UnreadWidgetSnapshot: Equatable, Sendable {
     init(
         platforms: [Platform],
         pinnedAssistant: PinnedItem? = nil,
+        assistantTasks: [AssistantTaskItem] = [],
         tasks: [Item],
         running: [RunningItem],
         background: [RunningItem] = [],
@@ -157,6 +192,7 @@ struct UnreadWidgetSnapshot: Equatable, Sendable {
     {
         self.platforms = platforms
         self.pinnedAssistant = pinnedAssistant
+        self.assistantTasks = assistantTasks
         self.tasks = tasks
         self.running = running
         self.background = background

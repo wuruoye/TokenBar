@@ -66,7 +66,10 @@ struct DesktopSessionPresentation {
 
 @MainActor
 enum DesktopSessionMenuBuilder {
-    static func makeMenu(for presentation: DesktopSessionPresentation) -> NSMenu {
+    static func makeMenu(
+        for presentation: DesktopSessionPresentation,
+        logPath: String? = nil) -> NSMenu
+    {
         let menu = SessionContextNSMenu()
         menu.autoenablesItems = false
         menu.minimumWidth = DesktopSessionMenuCardView.preferredWidth
@@ -89,6 +92,14 @@ enum DesktopSessionMenuBuilder {
                 systemImageName: "folder")
             {
                 Self.copy(path)
+            }
+        }
+        if let logPath, !logPath.isEmpty {
+            menu.addActionItem(
+                title: "Copy Log Path",
+                systemImageName: "doc.text")
+            {
+                Self.copy(logPath)
             }
         }
 
@@ -179,6 +190,21 @@ enum DesktopSessionMenuBuilder {
             workspaceName: assistant.workspaceName,
             liveNote: assistant.activity,
             timestamp: assistant.startedAt,
+            turnDuration: nil)
+    }
+
+    static func presentation(
+        for task: UnreadWidgetSnapshot.AssistantTaskItem,
+        info: DesktopSessionInfo) -> DesktopSessionPresentation
+    {
+        DesktopSessionPresentation(
+            title: task.name,
+            statusLabel: "Assistant Managed",
+            statusKind: .pinned,
+            info: info,
+            workspaceName: task.workspaceName,
+            liveNote: task.subtitle,
+            timestamp: task.startedAt,
             turnDuration: nil)
     }
 

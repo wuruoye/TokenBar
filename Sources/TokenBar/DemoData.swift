@@ -1089,6 +1089,16 @@ enum DemoPreviewRenderer {
                 taskID: "demo-agy-assistant",
                 title: "AGY助手",
                 workspaceName: "agents"),
+            assistantTasks: [
+                .init(
+                    id: "bg-demo-1",
+                    platform: "antigravity",
+                    originTaskID: "demo-antigravity",
+                    name: "蓝盾构建与 XLOG 拉取",
+                    subtitle: "Wire Antigravity quota daemon",
+                    workspaceName: "TokenBar",
+                    startedAt: now.addingTimeInterval(-720)),
+            ],
             tasks: [
                 .init(
                     platform: "claude",
@@ -1173,6 +1183,7 @@ enum DemoPreviewRenderer {
                     .init(id: $0.id, name: $0.name, unreadCount: 0, today: $0.today)
                 },
                 pinnedAssistant: state.snapshot.pinnedAssistant,
+                assistantTasks: state.snapshot.assistantTasks,
                 tasks: [],
                 running: state.snapshot.running,
                 background: state.snapshot.background,

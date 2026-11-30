@@ -80,7 +80,7 @@ struct ExternalBackgroundTaskReader: Sendable {
             at: self.directory,
             includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey])) ?? []
         var mapping: [String: TokenPlatform] = [:]
-        for file in files where file.pathExtension == "json" {
+        for file in files where file.pathExtension == "json" && !file.lastPathComponent.hasPrefix("assistant-") {
             let path = Self.canonicalPath(file) ?? file.path
             if let platform = Self.platform(atFilePath: path) {
                 mapping[path] = platform
@@ -97,6 +97,7 @@ struct ExternalBackgroundTaskReader: Sendable {
         let decoder = JSONDecoder()
         let records = files.compactMap { url -> Record? in
             guard url.pathExtension == "json",
+                  !url.lastPathComponent.hasPrefix("assistant-"),
                   let info = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
                   info.isRegularFile == true, (info.fileSize ?? .max) <= 64 * 1024,
                   let data = try? Data(contentsOf: url),
@@ -149,7 +150,7 @@ struct ExternalBackgroundTaskReader: Sendable {
         }
     }
 
-    private static func date(_ value: String) -> Date? {
+    static func date(_ value: String) -> Date? {
         (try? Date(value, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
             ?? (try? Date(value, strategy: Date.ISO8601FormatStyle()))
     }
@@ -162,7 +163,7 @@ struct ExternalBackgroundTaskReader: Sendable {
 
     /// One bounded process query per refresh. Matching start times prevents PID
     /// reuse from keeping an abandoned task alive; zombies have already exited.
-    private static func processIdentities(_ pids: Set<Int32>) -> [Int32: String] {
+    static func processIdentities(_ pids: Set<Int32>) -> [Int32: String] {
         let pids = pids.filter { $0 > 0 }
         guard !pids.isEmpty else { return [:] }
         let process = Process()

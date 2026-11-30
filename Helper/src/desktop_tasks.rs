@@ -78,6 +78,27 @@ pub struct DesktopPinnedAssistant {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DesktopAssistantTask {
+    pub id: String,
+    pub platform: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_session_title: Option<String>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<String>,
+    pub started_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DesktopRunningTask {
     pub id: String,
     pub platform: String,
@@ -119,6 +140,8 @@ pub struct DesktopTaskSnapshot {
     pub generated_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant: Option<DesktopPinnedAssistant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assistant_tasks: Vec<DesktopAssistantTask>,
     pub running: Vec<DesktopRunningTask>,
     pub background: Vec<DesktopRunningTask>,
     pub unread: Vec<DesktopUnreadTask>,
@@ -630,7 +653,7 @@ pub struct DesktopTaskMonitor {
     agy_background_ids: HashSet<String>,
     agy_subagent_cache: HashMap<PathBuf, (FileStamp, AgySubagentMeta)>,
     agy_swarm_cache: HashMap<PathBuf, (FileStamp, AgySwarmManifest)>,
-    agy_assistant_cache: Option<(PathBuf, Option<FileStamp>, Option<(String, Option<String>)>)>,
+    agy_assistant_cache: Option<(PathBuf, Option<FileStamp>, AgyAssistantParsedState)>,
     active_agy_assistant_id: Option<String>,
     codex_turns: HashMap<PathBuf, CodexTurnProgress>,
     codex_previews: HashMap<PathBuf, (FileStamp, CodexPreview)>,
@@ -776,13 +799,17 @@ impl DesktopTaskMonitor {
     pub fn poll(&mut self, codex_root: &Path, antigravity_root: &Path, now_ms: i64) -> DesktopTaskSnapshot {
         let mut active: Vec<DesktopRunningTask> = Vec::new();
         let mut pinned_assistant: Option<DesktopPinnedAssistant> = None;
+        let mut assistant_tasks: Vec<DesktopAssistantTask> = Vec::new();
 
-        if let Some((unread, existing, running, assistant)) = self.collect_antigravity(antigravity_root, now_ms) {
+        if let Some((unread, existing, running, assistant, managed_tasks)) =
+            self.collect_antigravity(antigravity_root, now_ms)
+        {
             self.running_ids.insert(
                 "antigravity".into(),
                 running.iter().filter(|t| !t.is_background).map(|t| t.id.clone()).collect(),
             );
             pinned_assistant = assistant;
+            assistant_tasks = managed_tasks;
             active.extend(running);
             self.accept("antigravity", unread, Some(existing), now_ms);
         }
@@ -847,6 +874,7 @@ impl DesktopTaskMonitor {
         let mut snapshot = DesktopTaskSnapshot {
             generated_at_ms: now_ms,
             assistant: pinned_assistant,
+            assistant_tasks,
             running,
             background,
             unread,
@@ -1109,7 +1137,7 @@ impl DesktopTaskMonitor {
 
     // -- Antigravity ---------------------------------------------------------
 
-    /// Unread tasks, unarchived conversation ids, running tasks, and pinned assistant.
+    /// Unread tasks, unarchived conversation ids, running tasks, pinned assistant, and assistant-managed tasks.
     #[allow(clippy::type_complexity)]
     fn collect_antigravity(
         &mut self,
@@ -1120,6 +1148,7 @@ impl DesktopTaskMonitor {
         HashSet<String>,
         Vec<DesktopRunningTask>,
         Option<DesktopPinnedAssistant>,
+        Vec<DesktopAssistantTask>,
     )> {
         let mut followed = HashSet::new();
         let sessions = self.read_antigravity_sessions(root, now_ms, &mut followed)?;
@@ -1282,13 +1311,13 @@ impl DesktopTaskMonitor {
         let active = self.was_active_since("antigravity", self.previous.generated_at_ms);
         let mut unread_ids = self.agy.update(&sessions, &active_running_ids, &waiting, active, now_ms);
         let assistant_state = self.read_agy_assistant_state(root);
-        let assistant_id = assistant_state.as_ref().map(|(id, _)| id.clone());
+        let assistant_id = assistant_state.assistant.as_ref().map(|(id, _)| id.clone());
         self.active_agy_assistant_id = assistant_id.clone();
         if let Some(aid) = &assistant_id {
             unread_ids.remove(aid);
             self.agy.mark_viewed(aid, now_ms, now_ms, false);
         }
-        let pinned_assistant = assistant_state.map(|(aid, configured_title)| {
+        let pinned_assistant = assistant_state.assistant.map(|(aid, configured_title)| {
             let session = sessions.get(&aid);
             let running_task = running.iter().find(|t| t.id == aid);
             let workspace_path = running_task
@@ -1313,6 +1342,58 @@ impl DesktopTaskMonitor {
                 current_step: running_task.and_then(|t| t.current_step.clone()),
             }
         });
+        let mut assistant_tasks: Vec<DesktopAssistantTask> = assistant_state
+            .background_tasks
+            .iter()
+            .filter(|task| is_assistant_task_live(task, now_ms))
+            .map(|task| {
+                let origin_session = (task.platform == "antigravity")
+                    .then(|| task.origin_session_id.as_deref().and_then(|id| sessions.get(id)))
+                    .flatten();
+                let origin_title = origin_session
+                    .and_then(|s| s.title.clone())
+                    .or_else(|| {
+                        task.origin_session_id
+                            .as_deref()
+                            .and_then(|id| assistant_state.session_hints.get(&format!("{}/{id}", task.platform)))
+                            .cloned()
+                    });
+                let workspace_path = task
+                    .cwd
+                    .clone()
+                    .or_else(|| origin_session.and_then(|s| s.workspace_path.clone()));
+                let workspace_label = workspace_path
+                    .as_deref()
+                    .and_then(workspace_basename)
+                    .map(str::to_string);
+                let custom_note = task
+                    .activity
+                    .as_deref()
+                    .map(|s| s.strip_prefix("助手托管 · ").map(str::trim).unwrap_or(s))
+                    .filter(|s| !s.is_empty() && *s != task.name)
+                    .map(str::to_string);
+                let mut detail_parts = Vec::new();
+                if let Some(note) = custom_note {
+                    detail_parts.push(note);
+                }
+                if let Some(context) = origin_title.clone().or_else(|| workspace_label.clone()) {
+                    detail_parts.push(context);
+                }
+                DesktopAssistantTask {
+                    id: task.id.clone(),
+                    platform: task.platform.clone(),
+                    origin_session_id: task.origin_session_id.clone(),
+                    origin_session_title: origin_title,
+                    name: task.name.clone(),
+                    detail: (!detail_parts.is_empty()).then(|| detail_parts.join(" · ")),
+                    workspace_path,
+                    workspace_label,
+                    log_path: task.log_path.clone(),
+                    started_at_ms: task.started_at_ms.unwrap_or(now_ms),
+                }
+            })
+            .collect();
+        assistant_tasks.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms).then_with(|| a.id.cmp(&b.id)));
         if let Some(aid) = &assistant_id {
             running.retain(|t| &t.id != aid);
         }
@@ -1351,7 +1432,7 @@ impl DesktopTaskMonitor {
             .filter(|s| !s.archived && assistant_id.as_deref() != Some(s.id.as_str()))
             .map(|s| s.id.clone())
             .collect();
-        Some((unread, existing, running, pinned_assistant))
+        Some((unread, existing, running, pinned_assistant, assistant_tasks))
     }
 
     fn agy_turn(&mut self, path: &Path, len: u64) -> AgyTurn {
@@ -1496,6 +1577,12 @@ impl DesktopTaskMonitor {
                 return Some(path);
             }
         }
+        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+            let path = PathBuf::from(home).join(".gemini/antigravity/assistant/state.json");
+            if path.is_file() {
+                return Some(path);
+            }
+        }
         if let Some(gate) = std::env::var_os("TOKENBAR_ASSISTANT_GATE_PATH").filter(|s| !s.is_empty()) {
             let path = PathBuf::from(gate);
             if path.is_file() {
@@ -1524,10 +1611,10 @@ impl DesktopTaskMonitor {
         None
     }
 
-    fn read_agy_assistant_state(&mut self, root: &Path) -> Option<(String, Option<String>)> {
+    fn read_agy_assistant_state(&mut self, root: &Path) -> AgyAssistantParsedState {
         let Some(path) = self.agy_assistant_state_path(root) else {
             self.agy_assistant_cache = None;
-            return None;
+            return AgyAssistantParsedState::default();
         };
         let stamp = file_stamp(&path);
         if let Some((cached_path, cached_stamp, cached_state)) = &self.agy_assistant_cache {
@@ -1537,10 +1624,11 @@ impl DesktopTaskMonitor {
         }
         let parsed = stamp
             .as_ref()
-            .filter(|s| s.len <= 256 * 1024)
+            .filter(|s| s.len <= 1024 * 1024)
             .and_then(|_| fs::read(&path).ok())
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .and_then(|json| parse_agy_assistant_state(&json));
+            .map(|json| parse_agy_assistant_state(&json))
+            .unwrap_or_default();
         self.agy_assistant_cache = Some((path, stamp, parsed.clone()));
         parsed
     }
@@ -1595,6 +1683,13 @@ impl DesktopTaskMonitor {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("assistant-"))
+            {
                 continue;
             }
             let Ok(meta) = fs::metadata(&path) else {
@@ -2795,28 +2890,219 @@ fn is_safe_agy_id(id: &str) -> bool {
     !id.is_empty() && !id.contains('/') && !id.contains('\\') && !id.contains("..")
 }
 
-fn parse_agy_assistant_state(json: &Value) -> Option<(String, Option<String>)> {
-    let assistant = json.get("assistant")?.as_object()?;
-    if assistant.get("enabled").and_then(Value::as_bool) != Some(true) {
-        return None;
+#[derive(Debug, Clone, Default)]
+struct AgyAssistantRawTask {
+    id: String,
+    platform: String,
+    origin_session_id: Option<String>,
+    name: String,
+    activity: Option<String>,
+    cwd: Option<String>,
+    log_path: Option<String>,
+    status: String,
+    started_at_ms: Option<i64>,
+    worker_pid: Option<i64>,
+    pid: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AgyAssistantParsedState {
+    assistant: Option<(String, Option<String>)>,
+    background_tasks: Vec<AgyAssistantRawTask>,
+    session_hints: HashMap<String, String>,
+}
+
+fn parse_agy_assistant_state(json: &Value) -> AgyAssistantParsedState {
+    let mut assistant_entry = None;
+    if let Some(assistant) = json.get("assistant").and_then(Value::as_object) {
+        if assistant.get("enabled").and_then(Value::as_bool) == Some(true) {
+            let provider = assistant
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase());
+            if matches!(provider.as_deref(), None | Some("") | Some("antigravity")) {
+                if let Some(session_id) = assistant
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| is_safe_agy_id(id))
+                {
+                    let title = assistant
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .and_then(flattened);
+                    assistant_entry = Some((session_id.to_string(), title));
+                }
+            }
+        }
     }
-    let provider = assistant
-        .get("provider")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase());
-    if !matches!(provider.as_deref(), None | Some("") | Some("antigravity")) {
-        return None;
+
+    let mut session_hints = HashMap::new();
+    if let Some(sessions) = json.get("sessions").and_then(Value::as_object) {
+        for (key, value) in sessions {
+            let Some(record) = value.as_object() else {
+                continue;
+            };
+            let hint = record
+                .get("goal")
+                .and_then(Value::as_str)
+                .and_then(reply_summary)
+                .or_else(|| {
+                    record
+                        .get("projectName")
+                        .and_then(Value::as_str)
+                        .and_then(flattened)
+                });
+            if let Some(hint) = hint {
+                session_hints.insert(key.clone(), hint);
+            }
+        }
     }
-    let session_id = assistant
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|id| is_safe_agy_id(id))?;
-    let title = assistant
-        .get("title")
-        .and_then(Value::as_str)
-        .and_then(flattened);
-    Some((session_id.to_string(), title))
+
+    let mut background_tasks = Vec::new();
+    if assistant_entry.is_some() {
+        if let Some(tasks) = json.get("backgroundTasks").and_then(Value::as_object) {
+            for (fallback_id, value) in tasks {
+                let Some(item) = value.as_object() else {
+                    continue;
+                };
+                let status = item
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !matches!(status.as_str(), "starting" | "running") {
+                    continue;
+                }
+                let task_id = item
+                    .get("taskId")
+                    .and_then(Value::as_str)
+                    .unwrap_or(fallback_id.as_str())
+                    .trim();
+                if task_id.is_empty() {
+                    continue;
+                }
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .and_then(flattened)
+                    .unwrap_or_else(|| "后台长任务".into());
+                let provider = item
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "antigravity".into());
+                let origin_session_id = item
+                    .get("originSessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| is_safe_agy_id(id))
+                    .map(str::to_string);
+                let activity = item
+                    .get("activity")
+                    .and_then(Value::as_str)
+                    .and_then(flattened);
+                let cwd = item
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let log_path = item
+                    .get("logPath")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let started_at_ms = item
+                    .get("startedAt")
+                    .and_then(Value::as_str)
+                    .and_then(parse_timestamp_ms);
+                let worker_pid = item.get("workerPid").and_then(Value::as_i64);
+                let pid = item.get("pid").and_then(Value::as_i64);
+                background_tasks.push(AgyAssistantRawTask {
+                    id: task_id.to_string(),
+                    platform: provider,
+                    origin_session_id,
+                    name,
+                    activity,
+                    cwd,
+                    log_path,
+                    status,
+                    started_at_ms,
+                    worker_pid,
+                    pid,
+                });
+            }
+        }
+    }
+
+    AgyAssistantParsedState {
+        assistant: assistant_entry,
+        background_tasks,
+        session_hints,
+    }
+}
+
+fn is_assistant_task_live(task: &AgyAssistantRawTask, now_ms: i64) -> bool {
+    if task.status == "starting" {
+        if let Some(started_ms) = task.started_at_ms {
+            if now_ms.saturating_sub(started_ms) < 10_000 {
+                return true;
+            }
+        }
+    }
+    let has_recorded_pid = task.worker_pid.unwrap_or(0) > 0 || task.pid.unwrap_or(0) > 0;
+    if !has_recorded_pid {
+        return task
+            .started_at_ms
+            .is_none_or(|started_ms| now_ms.saturating_sub(started_ms) < HOLD_LIMIT_MS);
+    }
+    task.worker_pid.is_some_and(is_process_alive) || task.pid.is_some_and(is_process_alive)
+}
+
+fn is_process_alive(pid: i64) -> bool {
+    if pid <= 0 || pid > i32::MAX as i64 {
+        return false;
+    }
+    #[cfg(unix)]
+    unsafe {
+        if libc::kill(pid as libc::pid_t, 0) == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(
+                desired_access: u32,
+                inherit_handle: i32,
+                process_id: u32,
+            ) -> *mut std::ffi::c_void;
+            fn GetExitCodeProcess(
+                process: *mut std::ffi::c_void,
+                exit_code: *mut u32,
+            ) -> i32;
+            fn CloseHandle(object: *mut std::ffi::c_void) -> i32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
+        if handle.is_null() {
+            return std::io::Error::last_os_error().raw_os_error() == Some(5);
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut code) != 0 && code == STILL_ACTIVE;
+        let _ = CloseHandle(handle);
+        ok
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        true
+    }
 }
 
 fn is_auxiliary_agy_agent(name: &str) -> bool {
@@ -4352,9 +4638,22 @@ mod tests {
             "title:\"Worker Task\" last_user_view_time:{seconds:1796007200 nanos:0}\n",
         )
         .unwrap();
+        fs::create_dir_all(dir.join("background-tasks")).unwrap();
+        let self_pid = std::process::id();
+        // Legacy assistant snapshot files in `background-tasks/` must be ignored so the origin
+        // session is never held back in ordinary `background` once its own turn finishes.
+        fs::write(
+            dir.join("background-tasks/assistant-bg-1.json"),
+            format!(
+                r#"{{"schema_version":1,"task_id":"assistant-bg-1","platform":"antigravity","thread_id":"worker-1","name":"蓝盾构建等待","activity":"助手托管 · 蓝盾构建等待","status":"running","pid":{self_pid},"created_at":"2026-11-30T02:54:00Z","started_at":"2026-11-30T02:54:00Z"}}"#
+            ),
+        )
+        .unwrap();
         fs::write(
             dir.join("assistant/state.json"),
-            r#"{"schemaVersion":1,"assistant":{"enabled":true,"provider":"antigravity","sessionId":"agy-assistant"}}"#,
+            format!(
+                r#"{{"schemaVersion":1,"assistant":{{"enabled":true,"provider":"antigravity","sessionId":"agy-assistant"}},"backgroundTasks":{{"bg-1":{{"taskId":"bg-1","provider":"antigravity","originSessionId":"worker-1","name":"蓝盾构建等待","activity":"助手托管 · 蓝盾构建等待","cwd":"/tmp/demo","status":"running","startedAt":"2026-11-30T02:54:00Z","workerPid":{self_pid},"logPath":"/tmp/bg-1.log"}}}}}}"#
+            ),
         )
         .unwrap();
 
@@ -4363,7 +4662,7 @@ mod tests {
         monitor.set_app_state("antigravity", true, Some(1_796_000_000_000));
 
         // While running, `agy-assistant` sits in the pinned `assistant` slot (live) rather than
-        // duplicating in `running`, while `worker-1` shows in `running`.
+        // duplicating in `running`, `worker-1` shows in `running`, and `bg-1` shows in `assistant_tasks`.
         let t0 = 1_796_007_300_000;
         let snap_running = monitor.poll(&codex_dir, &dir, t0);
         let pinned = snap_running.assistant.as_ref().expect("pinned assistant present");
@@ -4374,10 +4673,18 @@ mod tests {
             snap_running.running.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
             vec!["worker-1"]
         );
+        assert!(snap_running.background.is_empty());
+        assert_eq!(snap_running.assistant_tasks.len(), 1);
+        assert_eq!(snap_running.assistant_tasks[0].id, "bg-1");
+        assert_eq!(snap_running.assistant_tasks[0].name, "蓝盾构建等待");
+        assert_eq!(snap_running.assistant_tasks[0].origin_session_id.as_deref(), Some("worker-1"));
+        assert_eq!(snap_running.assistant_tasks[0].origin_session_title.as_deref(), Some("Worker Task"));
+        assert_eq!(snap_running.assistant_tasks[0].detail.as_deref(), Some("Worker Task"));
         assert!(snap_running.unread.is_empty());
 
-        // Both finish in background: `worker-1` enters `unread` ("done"), while `agy-assistant` stays
-        // in the pinned `assistant` slot (idle) and is suppressed from `unread` and `recent`.
+        // Both sessions finish their turns while `bg-1` keeps running under assistant management:
+        // `worker-1` enters `unread` ("done") cleanly without coupling to `bg-1`, while `bg-1` stays
+        // in `assistant_tasks` and `agy-assistant` stays idle in the pinned slot.
         summary_conn
             .execute(
                 "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0, last_modified_time = '2026-11-30 02:55:17+00:00'",
@@ -4386,12 +4693,25 @@ mod tests {
             .unwrap();
         let snap_finished = monitor.poll(&codex_dir, &dir, t0 + 20_000);
         assert_eq!(snap_finished.assistant.as_ref().map(|a| (a.id.as_str(), a.is_running)), Some(("agy-assistant", false)));
+        assert!(snap_finished.background.is_empty());
         assert_eq!(snap_finished.unread.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["worker-1"]);
+        assert_eq!(snap_finished.assistant_tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["bg-1"]);
         assert!(snap_finished.recent.is_empty());
 
         let snap_after_grace = monitor.poll(&codex_dir, &dir, t0 + 25_000);
         assert_eq!(snap_after_grace.unread.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["worker-1"]);
+        assert_eq!(snap_after_grace.assistant_tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["bg-1"]);
         assert!(snap_after_grace.recent.is_empty());
+
+        // Once the assistant-managed task finishes, `assistant_tasks` clears automatically.
+        fs::write(
+            dir.join("assistant/state.json"),
+            r#"{"schemaVersion":1,"assistant":{"enabled":true,"provider":"antigravity","sessionId":"agy-assistant"},"backgroundTasks":{"bg-1":{"taskId":"bg-1","provider":"antigravity","originSessionId":"worker-1","name":"蓝盾构建等待","status":"succeeded","startedAt":"2026-11-30T02:54:00Z"}}}"#,
+        )
+        .unwrap();
+        let snap_bg_done = monitor.poll(&codex_dir, &dir, t0 + 28_000);
+        assert!(snap_bg_done.assistant_tasks.is_empty());
+        assert_eq!(snap_bg_done.unread.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["worker-1"]);
 
         // Deactivating assistant clears the pinned slot without retroactively surfacing past assistant turns as unread.
         fs::write(
@@ -4401,6 +4721,7 @@ mod tests {
         .unwrap();
         let snap_deactivated = monitor.poll(&codex_dir, &dir, t0 + 30_000);
         assert!(snap_deactivated.assistant.is_none());
+        assert!(snap_deactivated.assistant_tasks.is_empty());
         assert_eq!(snap_deactivated.unread.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["worker-1"]);
 
         drop(summary_conn);
