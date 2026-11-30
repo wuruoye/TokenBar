@@ -38,6 +38,7 @@ struct DesktopSessionInfo {
 
 struct DesktopSessionPresentation {
     enum StatusKind {
+        case pinned
         case unread
         case running
         case background
@@ -145,13 +146,7 @@ enum DesktopSessionMenuBuilder {
         isUnread: Bool,
         info: DesktopSessionInfo) -> DesktopSessionPresentation
     {
-        let liveNote: String? = if let ask = task.askQuestion {
-            "Waiting for reply · \(ask)"
-        } else if let bg = task.backgroundActivity {
-            "Background · \(bg)"
-        } else {
-            nil
-        }
+        let liveNote = task.askQuestion.map { "Waiting for reply · \($0)" }
         return DesktopSessionPresentation(
             title: task.title,
             statusLabel: isUnread ? "Unread" : "Recently read",
@@ -161,6 +156,30 @@ enum DesktopSessionMenuBuilder {
             liveNote: liveNote,
             timestamp: task.updatedAt,
             turnDuration: task.turnDuration)
+    }
+
+    static func presentation(
+        for assistant: UnreadWidgetSnapshot.PinnedItem,
+        info: DesktopSessionInfo) -> DesktopSessionPresentation
+    {
+        let statusLabel: String
+        let statusKind: DesktopSessionPresentation.StatusKind
+        if assistant.isRunning {
+            statusLabel = assistant.isInBackground ? "Pinned · Background" : "Pinned · Running"
+            statusKind = assistant.isInBackground ? .background : .running
+        } else {
+            statusLabel = "Pinned"
+            statusKind = .pinned
+        }
+        return DesktopSessionPresentation(
+            title: assistant.title,
+            statusLabel: statusLabel,
+            statusKind: statusKind,
+            info: info,
+            workspaceName: assistant.workspaceName,
+            liveNote: assistant.activity,
+            timestamp: assistant.startedAt,
+            turnDuration: nil)
     }
 
     static func presentation(
@@ -665,6 +684,8 @@ private struct DesktopSessionMenuCardView: View {
 
     private var statusColor: Color {
         switch self.presentation.statusKind {
+        case .pinned:
+            self.platformTint
         case .unread:
             Color(red: 1.0, green: 0.30, blue: 0.24)
         case .running:

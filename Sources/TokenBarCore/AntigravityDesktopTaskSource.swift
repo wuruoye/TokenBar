@@ -255,7 +255,9 @@ extension DesktopUnreadTaskReader {
             || lower.hasPrefix("coordinator-")
     }
 
-    func antigravityAssistantSessionID(reusing cache: inout AntigravityAssistantStateCache?) -> String? {
+    func antigravityAssistantState(
+        reusing cache: inout AntigravityAssistantStateCache?) -> (sessionID: String, title: String?)?
+    {
         let candidateURL: URL? = if FileManager.default.fileExists(atPath: self.assistantStateURL.path) {
             self.assistantStateURL
         } else if FileManager.default.fileExists(atPath: self.assistantGateURL.path) {
@@ -275,18 +277,19 @@ extension DesktopUnreadTaskReader {
            cached.modifiedAt == modifiedAt,
            cached.size == size
         {
-            return cached.sessionID
+            return cached.sessionID.map { ($0, cached.title) }
         }
-        let sessionID = Self.parseAntigravityAssistantSessionID(at: url)
+        let parsed = Self.parseAntigravityAssistantState(at: url)
         cache = AntigravityAssistantStateCache(
             path: url.path,
             modifiedAt: modifiedAt,
             size: size,
-            sessionID: sessionID)
-        return sessionID
+            sessionID: parsed?.sessionID,
+            title: parsed?.title)
+        return parsed
     }
 
-    private static func parseAntigravityAssistantSessionID(at url: URL) -> String? {
+    private static func parseAntigravityAssistantState(at url: URL) -> (sessionID: String, title: String?)? {
         guard let data = try? Data(contentsOf: url),
               data.count <= 256 * 1_024,
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -308,7 +311,8 @@ extension DesktopUnreadTaskReader {
         else {
             return nil
         }
-        return rawID
+        let title = (assistant["title"] as? String).flatMap(DesktopUnreadTurnReader.flattened)
+        return (rawID, title)
     }
 
     /// Reads Antigravity's conversation summary database, side-question parent
@@ -1012,7 +1016,7 @@ struct AntigravityUnreadTracker {
 
     mutating func update(
         sessions: [String: AntigravitySessionSnapshot],
-        foregroundRunningIDs: Set<String>,
+        activeRunningIDs: Set<String>,
         waiting: Set<String> = [],
         isAntigravityActive: Bool,
         now: Date) -> Set<String>
@@ -1069,7 +1073,7 @@ struct AntigravityUnreadTracker {
                     || session.lastModifiedSeconds > previousEffectiveViewed
                 let currentViewMillis = session.focusMillis(includingInput: false)
                 if hadUnreadTurn, currentViewMillis > previousFocusMillis {
-                    let isWorking = foregroundRunningIDs.contains(id)
+                    let isWorking = activeRunningIDs.contains(id)
                     let turnAdvancedInBackground = !isAntigravityActive
                         && (self.state.progress[id].map { previous in
                             session.lastModifiedSeconds > previous.lastModifiedSeconds
@@ -1126,7 +1130,7 @@ struct AntigravityUnreadTracker {
         let activeShownID = isAntigravityActive
             ? (self.state.shownSessionID ?? Self.initialShownSession(in: sessions)?.id)
             : nil
-        for id in self.waiting.subtracting(waiting) where !foregroundRunningIDs.contains(id) {
+        for id in self.waiting.subtracting(waiting) where !activeRunningIDs.contains(id) {
             if let session = sessions[id], session.lastModifiedSeconds > 0 {
                 self.state.viewedSeconds[id] = max(
                     self.state.viewedSeconds[id] ?? 0,
@@ -1145,19 +1149,14 @@ struct AntigravityUnreadTracker {
         if self.hasBaseline,
            isAntigravityActive,
            let shownID = activeShownID,
-           let shown = sessions[shownID]
+           let shown = sessions[shownID],
+           !activeRunningIDs.contains(shownID),
+           shown.lastModifiedSeconds > 0
         {
-            let isWorking = foregroundRunningIDs.contains(shownID)
-            let advanced = self.state.progress[shownID].map { previous in
-                shown.lastModifiedSeconds > previous.lastModifiedSeconds
-                    || (previous.isWorking && !isWorking)
-            } ?? true
-            if !isWorking || advanced, shown.lastModifiedSeconds > 0 {
-                self.state.viewedSeconds[shownID] = max(
-                    self.state.viewedSeconds[shownID] ?? 0,
-                    shown.lastModifiedSeconds)
-                self.state.unseenViewMillis.removeValue(forKey: shownID)
-            }
+            self.state.viewedSeconds[shownID] = max(
+                self.state.viewedSeconds[shownID] ?? 0,
+                shown.lastModifiedSeconds)
+            self.state.unseenViewMillis.removeValue(forKey: shownID)
         }
 
         self.sessions = sessions
@@ -1167,7 +1166,7 @@ struct AntigravityUnreadTracker {
                 id,
                 Progress(
                     lastModifiedSeconds: session.lastModifiedSeconds,
-                    isWorking: foregroundRunningIDs.contains(id),
+                    isWorking: activeRunningIDs.contains(id),
                     lastFocusMillis: session.focusMillis(includingInput: true))
             )
         })
@@ -1191,10 +1190,13 @@ struct AntigravityUnreadTracker {
 
         return Set(sessions.compactMap { id, session -> String? in
             guard !session.isArchived else { return nil }
-            if waiting.contains(id) || session.markedAsUnread || self.state.waitingUnreadIDs.contains(id) {
+            if waiting.contains(id) || self.state.waitingUnreadIDs.contains(id) {
                 return id
             }
-            guard !foregroundRunningIDs.contains(id) else { return nil }
+            guard !activeRunningIDs.contains(id) else { return nil }
+            if session.markedAsUnread {
+                return id
+            }
             if !session.hasAnnotation {
                 guard let modifiedAt = session.lastModifiedAt,
                       now.timeIntervalSince(modifiedAt) < 7 * 24 * 60 * 60
@@ -1293,6 +1295,7 @@ struct AntigravityAssistantStateCache: Equatable, Sendable {
     let modifiedAt: Date?
     let size: UInt64?
     let sessionID: String?
+    let title: String?
 }
 
 final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked Sendable {
@@ -1305,6 +1308,7 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
     private let publish: DesktopPlatformPublish
     private let publishRunning: DesktopPlatformPublishRunning
     private let publishHiddenFromRecent: DesktopPlatformPublishHidden
+    private let publishPinnedAssistant: DesktopPlatformPublishPinnedAssistant
 
     private let activities = AntigravityActivityReader()
     private var tracker = AntigravityUnreadTracker()
@@ -1349,7 +1353,8 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
         stateURL: URL?,
         publish: @escaping DesktopPlatformPublish,
         publishRunning: @escaping DesktopPlatformPublishRunning,
-        publishHiddenFromRecent: @escaping DesktopPlatformPublishHidden = { _, _ in })
+        publishHiddenFromRecent: @escaping DesktopPlatformPublishHidden = { _, _ in },
+        publishPinnedAssistant: @escaping DesktopPlatformPublishPinnedAssistant = { _ in })
     {
         self.queue = queue
         self.reader = reader
@@ -1358,6 +1363,7 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
         self.publish = publish
         self.publishRunning = publishRunning
         self.publishHiddenFromRecent = publishHiddenFromRecent
+        self.publishPinnedAssistant = publishPinnedAssistant
     }
 
     func start() {
@@ -1377,6 +1383,7 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
         self.activities.forget(except: [])
         self.assistantCache = nil
         self.activeAssistantID = nil
+        self.publishPinnedAssistant(nil)
         self.runningIDs = []
         self.backgroundIDs = []
         self.waiting = [:]
@@ -1559,10 +1566,10 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
     private func recount(sessions: [String: AntigravitySessionSnapshot]) {
         let now = Date()
         let (running, waiting, watchedTranscripts) = self.runningTasks(sessions, now: now)
-        let foregroundIDs = Set(running.filter { !$0.isInBackground }.map(\.id))
+        let activeRunningIDs = Set(running.filter { !$0.isInterrupted }.map(\.id))
         var unreadIDs = self.tracker.update(
             sessions: sessions,
-            foregroundRunningIDs: foregroundIDs,
+            activeRunningIDs: activeRunningIDs,
             waiting: Set(waiting.keys),
             isAntigravityActive: self.isAppActive,
             now: now)
@@ -1574,7 +1581,8 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
                 unreadIDs.remove(id)
             }
         }
-        let assistantID = self.reader.antigravityAssistantSessionID(reusing: &self.assistantCache)
+        let assistantState = self.reader.antigravityAssistantState(reusing: &self.assistantCache)
+        let assistantID = assistantState?.sessionID
         if assistantID != self.activeAssistantID {
             NSLog(
                 "[DesktopTasks] Antigravity assistant session changed: previous=%@ current=%@",
@@ -1589,6 +1597,20 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
                 Int64(floor(now.timeIntervalSince1970)))
             self.tracker.markCancelledViewed(id: assistantID, lastModifiedSeconds: viewedSeconds)
         }
+        let pinnedAssistant: DesktopPinnedAssistant? = assistantID.map { id in
+            let session = sessions[id]
+            let runningTask = running.first { $0.id == id }
+            let isLive = runningTask != nil && runningTask?.isInterrupted != true
+            return DesktopPinnedAssistant(
+                platform: .antigravity,
+                id: id,
+                title: session?.title ?? assistantState?.title ?? "AGY助手",
+                workspacePath: session?.workspacePath,
+                isRunning: isLive,
+                isInBackground: isLive && runningTask?.isInBackground == true,
+                startedAt: isLive ? runningTask?.startedAt : nil,
+                activity: isLive ? runningTask?.activity : nil)
+        }
         let hiddenIDs: Set<String> = assistantID.map { [$0] } ?? []
         let watchedPaths = Set(watchedTranscripts.values.map(\.path))
         self.transcripts.watch(watchedPaths)
@@ -1597,12 +1619,13 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
         self.backgroundIDs = Set(running.filter(\.isInBackground).map(\.id))
         self.waiting = waiting
         self.publishHiddenFromRecent(.antigravity, hiddenIDs)
+        self.publishPinnedAssistant(pinnedAssistant)
         self.publish(
             .antigravity,
             self.unreadTasks(unreadIDs, waiting: waiting, sessions: sessions),
             Set(sessions.filter { !$0.value.isArchived && !hiddenIDs.contains($0.key) }.keys),
             self.tracker.state.focusChanges)
-        self.publishRunning(.antigravity, running)
+        self.publishRunning(.antigravity, running.filter { !hiddenIDs.contains($0.id) })
         self.saveTracker()
     }
 

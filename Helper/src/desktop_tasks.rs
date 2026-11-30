@@ -56,9 +56,24 @@ pub struct DesktopUnreadTask {
     pub last_user_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reply_preview: Option<String>,
-    /// What the conversation still runs in the background after its turn ended.
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopPinnedAssistant {
+    pub id: String,
+    pub platform: String,
+    pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub background_activity: Option<String>,
+    pub workspace_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_label: Option<String>,
+    pub is_running: bool,
+    pub is_background: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_step: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +117,8 @@ pub struct DesktopPlatformCounts {
 #[serde(rename_all = "camelCase")]
 pub struct DesktopTaskSnapshot {
     pub generated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant: Option<DesktopPinnedAssistant>,
     pub running: Vec<DesktopRunningTask>,
     pub background: Vec<DesktopRunningTask>,
     pub unread: Vec<DesktopUnreadTask>,
@@ -293,7 +310,7 @@ impl AgyTracker {
     fn update(
         &mut self,
         sessions: &HashMap<String, AgySession>,
-        foreground_running: &HashSet<String>,
+        active_running: &HashSet<String>,
         waiting: &HashSet<String>,
         antigravity_active: bool,
         now_ms: i64,
@@ -343,7 +360,7 @@ impl AgyTracker {
                     session.marked_as_unread || session.last_modified_s > previous_viewed;
                 let current_view = session.focus_ms(false);
                 if current_view > previous_focus {
-                    let is_working = foreground_running.contains(id);
+                    let is_working = active_running.contains(id);
                     let advanced_in_background = !antigravity_active
                         && self.state.progress.get(id).is_some_and(|p| {
                             session.last_modified_s > p.last_modified_seconds
@@ -432,11 +449,7 @@ impl AgyTracker {
         if self.has_baseline && antigravity_active {
             if let Some(shown_id) = &active_shown {
                 if let Some(shown) = sessions.get(shown_id) {
-                    let is_working = foreground_running.contains(shown_id);
-                    let advanced = self.state.progress.get(shown_id).map_or(true, |p| {
-                        shown.last_modified_s > p.last_modified_seconds || (p.is_working && !is_working)
-                    });
-                    if (!is_working || advanced) && shown.last_modified_s > 0 {
+                    if !active_running.contains(shown_id) && shown.last_modified_s > 0 {
                         let viewed = self.state.viewed_seconds.entry(shown_id.clone()).or_insert(0);
                         *viewed = (*viewed).max(shown.last_modified_s);
                         self.state.unseen_view_millis.remove(shown_id);
@@ -454,7 +467,7 @@ impl AgyTracker {
                     id.clone(),
                     AgyProgress {
                         last_modified_seconds: s.last_modified_s,
-                        is_working: foreground_running.contains(id),
+                        is_working: active_running.contains(id),
                         last_focus_millis: Some(s.focus_ms(true)),
                     },
                 )
@@ -484,11 +497,14 @@ impl AgyTracker {
             .iter()
             .filter(|(_, s)| !s.archived)
             .filter_map(|(id, session)| {
-                if waiting.contains(id) || session.marked_as_unread || self.state.waiting_unread_ids.contains(id) {
+                if waiting.contains(id) || self.state.waiting_unread_ids.contains(id) {
                     return Some(id.clone());
                 }
-                if foreground_running.contains(id) {
+                if active_running.contains(id) {
                     return None;
+                }
+                if session.marked_as_unread {
+                    return Some(id.clone());
                 }
                 if !session.has_annotation {
                     let recent = session
@@ -614,7 +630,7 @@ pub struct DesktopTaskMonitor {
     agy_background_ids: HashSet<String>,
     agy_subagent_cache: HashMap<PathBuf, (FileStamp, AgySubagentMeta)>,
     agy_swarm_cache: HashMap<PathBuf, (FileStamp, AgySwarmManifest)>,
-    agy_assistant_cache: Option<(PathBuf, Option<FileStamp>, Option<String>)>,
+    agy_assistant_cache: Option<(PathBuf, Option<FileStamp>, Option<(String, Option<String>)>)>,
     active_agy_assistant_id: Option<String>,
     codex_turns: HashMap<PathBuf, CodexTurnProgress>,
     codex_previews: HashMap<PathBuf, (FileStamp, CodexPreview)>,
@@ -759,12 +775,14 @@ impl DesktopTaskMonitor {
 
     pub fn poll(&mut self, codex_root: &Path, antigravity_root: &Path, now_ms: i64) -> DesktopTaskSnapshot {
         let mut active: Vec<DesktopRunningTask> = Vec::new();
+        let mut pinned_assistant: Option<DesktopPinnedAssistant> = None;
 
-        if let Some((unread, existing, running)) = self.collect_antigravity(antigravity_root, now_ms) {
+        if let Some((unread, existing, running, assistant)) = self.collect_antigravity(antigravity_root, now_ms) {
             self.running_ids.insert(
                 "antigravity".into(),
                 running.iter().filter(|t| !t.is_background).map(|t| t.id.clone()).collect(),
             );
+            pinned_assistant = assistant;
             active.extend(running);
             self.accept("antigravity", unread, Some(existing), now_ms);
         }
@@ -789,21 +807,16 @@ impl DesktopTaskMonitor {
         });
 
         active.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms).then_with(|| a.id.cmp(&b.id)));
-        let unread_keys: HashSet<String> = unread.iter().map(|t| task_key(&t.platform, &t.id)).collect();
+        let active_keys: HashSet<String> = active.iter().map(|t| task_key(&t.platform, &t.id)).collect();
         let running: Vec<DesktopRunningTask> = active.iter().filter(|t| !t.is_background).cloned().collect();
-        let running_keys: HashSet<String> = running.iter().map(|t| task_key(&t.platform, &t.id)).collect();
-        let background: Vec<DesktopRunningTask> = active
-            .iter()
-            .filter(|t| t.is_background && !unread_keys.contains(&task_key(&t.platform, &t.id)))
-            .cloned()
-            .collect();
-        unread.retain(|t| !running_keys.contains(&task_key(&t.platform, &t.id)));
-        for task in unread.iter_mut() {
-            task.background_activity = active
-                .iter()
-                .find(|r| r.is_background && r.platform == task.platform && r.id == task.id)
-                .and_then(|r| r.current_step.clone());
-        }
+        let background: Vec<DesktopRunningTask> = active.iter().filter(|t| t.is_background).cloned().collect();
+        let assistant_key = pinned_assistant
+            .as_ref()
+            .map(|a| task_key(&a.platform, &a.id));
+        unread.retain(|t| {
+            let key = task_key(&t.platform, &t.id);
+            !active_keys.contains(&key) && assistant_key.as_deref() != Some(key.as_str())
+        });
         unread.sort_by(|a, b| b.completed_at_ms.cmp(&a.completed_at_ms).then_with(|| a.id.cmp(&b.id)));
 
         // Drop dismissals that no longer match a reported or held task.
@@ -833,6 +846,7 @@ impl DesktopTaskMonitor {
 
         let mut snapshot = DesktopTaskSnapshot {
             generated_at_ms: now_ms,
+            assistant: pinned_assistant,
             running,
             background,
             unread,
@@ -1095,13 +1109,18 @@ impl DesktopTaskMonitor {
 
     // -- Antigravity ---------------------------------------------------------
 
-    /// Unread tasks, unarchived conversation ids, and running tasks.
+    /// Unread tasks, unarchived conversation ids, running tasks, and pinned assistant.
     #[allow(clippy::type_complexity)]
     fn collect_antigravity(
         &mut self,
         root: &Path,
         now_ms: i64,
-    ) -> Option<(Vec<DesktopUnreadTask>, HashSet<String>, Vec<DesktopRunningTask>)> {
+    ) -> Option<(
+        Vec<DesktopUnreadTask>,
+        HashSet<String>,
+        Vec<DesktopRunningTask>,
+        Option<DesktopPinnedAssistant>,
+    )> {
         let mut followed = HashSet::new();
         let sessions = self.read_antigravity_sessions(root, now_ms, &mut followed)?;
         let brain = root.join("brain");
@@ -1256,13 +1275,46 @@ impl DesktopTaskMonitor {
         }
         self.agy_background_ids = next_background_ids;
 
+        let active_running_ids: HashSet<String> = foreground_ids
+            .union(&self.agy_background_ids)
+            .cloned()
+            .collect();
         let active = self.was_active_since("antigravity", self.previous.generated_at_ms);
-        let mut unread_ids = self.agy.update(&sessions, &foreground_ids, &waiting, active, now_ms);
-        let assistant_id = self.read_agy_assistant_id(root);
+        let mut unread_ids = self.agy.update(&sessions, &active_running_ids, &waiting, active, now_ms);
+        let assistant_state = self.read_agy_assistant_state(root);
+        let assistant_id = assistant_state.as_ref().map(|(id, _)| id.clone());
         self.active_agy_assistant_id = assistant_id.clone();
         if let Some(aid) = &assistant_id {
             unread_ids.remove(aid);
             self.agy.mark_viewed(aid, now_ms, now_ms, false);
+        }
+        let pinned_assistant = assistant_state.map(|(aid, configured_title)| {
+            let session = sessions.get(&aid);
+            let running_task = running.iter().find(|t| t.id == aid);
+            let workspace_path = running_task
+                .and_then(|t| t.workspace_path.clone())
+                .or_else(|| session.and_then(|s| s.workspace_path.clone()));
+            let workspace_label = workspace_path
+                .as_deref()
+                .and_then(workspace_basename)
+                .map(str::to_string);
+            DesktopPinnedAssistant {
+                id: aid,
+                platform: "antigravity".into(),
+                title: session
+                    .and_then(|s| s.title.clone())
+                    .or(configured_title)
+                    .unwrap_or_else(|| "AGY助手".into()),
+                workspace_path,
+                workspace_label,
+                is_running: running_task.is_some(),
+                is_background: running_task.is_some_and(|t| t.is_background),
+                started_at_ms: running_task.map(|t| t.started_at_ms),
+                current_step: running_task.and_then(|t| t.current_step.clone()),
+            }
+        });
+        if let Some(aid) = &assistant_id {
+            running.retain(|t| &t.id != aid);
         }
         let mut unread = Vec::new();
         for id in unread_ids {
@@ -1290,7 +1342,6 @@ impl DesktopTaskMonitor {
                     .clone()
                     .or_else(|| turn.user_input.clone())
                     .or_else(|| session.preview.as_deref().and_then(|p| reply_summary(p))),
-                background_activity: None,
             });
         }
         self.agy_turns.retain(|p, _| followed.contains(p));
@@ -1300,7 +1351,7 @@ impl DesktopTaskMonitor {
             .filter(|s| !s.archived && assistant_id.as_deref() != Some(s.id.as_str()))
             .map(|s| s.id.clone())
             .collect();
-        Some((unread, existing, running))
+        Some((unread, existing, running, pinned_assistant))
     }
 
     fn agy_turn(&mut self, path: &Path, len: u64) -> AgyTurn {
@@ -1473,15 +1524,15 @@ impl DesktopTaskMonitor {
         None
     }
 
-    fn read_agy_assistant_id(&mut self, root: &Path) -> Option<String> {
+    fn read_agy_assistant_state(&mut self, root: &Path) -> Option<(String, Option<String>)> {
         let Some(path) = self.agy_assistant_state_path(root) else {
             self.agy_assistant_cache = None;
             return None;
         };
         let stamp = file_stamp(&path);
-        if let Some((cached_path, cached_stamp, cached_id)) = &self.agy_assistant_cache {
+        if let Some((cached_path, cached_stamp, cached_state)) = &self.agy_assistant_cache {
             if cached_path == &path && cached_stamp == &stamp {
-                return cached_id.clone();
+                return cached_state.clone();
             }
         }
         let parsed = stamp
@@ -1489,7 +1540,7 @@ impl DesktopTaskMonitor {
             .filter(|s| s.len <= 256 * 1024)
             .and_then(|_| fs::read(&path).ok())
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .and_then(|json| parse_agy_assistant_id(&json));
+            .and_then(|json| parse_agy_assistant_state(&json));
         self.agy_assistant_cache = Some((path, stamp, parsed.clone()));
         parsed
     }
@@ -2225,7 +2276,6 @@ impl DesktopTaskMonitor {
                 turn_duration_ms: preview.duration_ms,
                 last_user_prompt: preview.prompt,
                 last_reply_preview: preview.reply,
-                background_activity: None,
             });
         }
         self.codex_turns.retain(|path, _| followed.contains(path));
@@ -2745,7 +2795,7 @@ fn is_safe_agy_id(id: &str) -> bool {
     !id.is_empty() && !id.contains('/') && !id.contains('\\') && !id.contains("..")
 }
 
-fn parse_agy_assistant_id(json: &Value) -> Option<String> {
+fn parse_agy_assistant_state(json: &Value) -> Option<(String, Option<String>)> {
     let assistant = json.get("assistant")?.as_object()?;
     if assistant.get("enabled").and_then(Value::as_bool) != Some(true) {
         return None;
@@ -2762,7 +2812,11 @@ fn parse_agy_assistant_id(json: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|id| is_safe_agy_id(id))?;
-    Some(session_id.to_string())
+    let title = assistant
+        .get("title")
+        .and_then(Value::as_str)
+        .and_then(flattened);
+    Some((session_id.to_string(), title))
 }
 
 fn is_auxiliary_agy_agent(name: &str) -> bool {
@@ -3669,7 +3723,6 @@ mod tests {
             turn_duration_ms: None,
             last_user_prompt: None,
             last_reply_preview: None,
-            background_activity: None,
         }
     }
 
@@ -3897,7 +3950,6 @@ mod tests {
         assert!(snap_done.background.is_empty());
         assert_eq!(snap_done.unread.len(), 1);
         assert_eq!(snap_done.unread[0].id, "root-1");
-        assert_eq!(snap_done.unread[0].background_activity, None);
 
         monitor.mark_opened("antigravity", "root-1", now_ms + 26_000);
         let snap_opened = monitor.poll(&codex_dir, &dir, now_ms + 27_000);
@@ -4058,10 +4110,11 @@ mod tests {
             .unwrap();
         drop(summary_conn);
 
-        // Already viewed by user, so true background tasks show under `background`.
+        // Viewed before `last_modified_time` (`1794486600`): while background steps run,
+        // the session stays in `background` and does NOT enter `unread` ("done") until truly idle.
         fs::write(
             dir.join("annotations/root-bg.pbtxt"),
-            "title:\"Preview Server\" last_user_view_time:{seconds:1794486610 nanos:0}\n",
+            "title:\"Preview Server\" last_user_view_time:{seconds:1794486500 nanos:0}\n",
         )
         .unwrap();
 
@@ -4160,12 +4213,16 @@ mod tests {
             Some("Daemon · Dev server startup")
         );
 
-        // Daemon cancelled (`status = 6`) -> background clears immediately.
+        // Final background step finishes (`status = 3`) -> background clears and session now enters `unread` ("done").
         conv_db
-            .execute("UPDATE steps SET status = 6 WHERE idx = 11", [])
+            .execute("UPDATE steps SET status = 3 WHERE idx = 11", [])
             .unwrap();
         let snap_cleared = monitor.poll(&codex_dir, &dir, now_ms + 7 * 60 * 60 * 1000 + 1_000);
         assert!(snap_cleared.background.is_empty());
+        assert_eq!(
+            snap_cleared.unread.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["root-bg"]
+        );
 
         drop(conv_db);
         let _ = fs::remove_dir_all(&dir);
@@ -4305,14 +4362,22 @@ mod tests {
         let mut monitor = DesktopTaskMonitor::new(None);
         monitor.set_app_state("antigravity", true, Some(1_796_000_000_000));
 
-        // While running, both show in `running`.
+        // While running, `agy-assistant` sits in the pinned `assistant` slot (live) rather than
+        // duplicating in `running`, while `worker-1` shows in `running`.
         let t0 = 1_796_007_300_000;
         let snap_running = monitor.poll(&codex_dir, &dir, t0);
-        assert_eq!(snap_running.running.len(), 2);
+        let pinned = snap_running.assistant.as_ref().expect("pinned assistant present");
+        assert_eq!(pinned.id, "agy-assistant");
+        assert_eq!(pinned.title, "AGY助手");
+        assert!(pinned.is_running);
+        assert_eq!(
+            snap_running.running.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["worker-1"]
+        );
         assert!(snap_running.unread.is_empty());
 
-        // Both finish in background: `worker-1` enters `unread` ("done"), while `agy-assistant` is suppressed
-        // from both `unread` and `recent` (even after `FINISH_GRACE_MS`).
+        // Both finish in background: `worker-1` enters `unread` ("done"), while `agy-assistant` stays
+        // in the pinned `assistant` slot (idle) and is suppressed from `unread` and `recent`.
         summary_conn
             .execute(
                 "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0, last_modified_time = '2026-11-30 02:55:17+00:00'",
@@ -4320,6 +4385,7 @@ mod tests {
             )
             .unwrap();
         let snap_finished = monitor.poll(&codex_dir, &dir, t0 + 20_000);
+        assert_eq!(snap_finished.assistant.as_ref().map(|a| (a.id.as_str(), a.is_running)), Some(("agy-assistant", false)));
         assert_eq!(snap_finished.unread.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["worker-1"]);
         assert!(snap_finished.recent.is_empty());
 
@@ -4327,13 +4393,14 @@ mod tests {
         assert_eq!(snap_after_grace.unread.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["worker-1"]);
         assert!(snap_after_grace.recent.is_empty());
 
-        // Deactivating assistant does not retroactively surface past assistant turns as unread.
+        // Deactivating assistant clears the pinned slot without retroactively surfacing past assistant turns as unread.
         fs::write(
             dir.join("assistant/state.json"),
             r#"{"schemaVersion":1,"assistant":{"enabled":false,"provider":"antigravity","sessionId":"agy-assistant"}}"#,
         )
         .unwrap();
         let snap_deactivated = monitor.poll(&codex_dir, &dir, t0 + 30_000);
+        assert!(snap_deactivated.assistant.is_none());
         assert_eq!(snap_deactivated.unread.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["worker-1"]);
 
         drop(summary_conn);

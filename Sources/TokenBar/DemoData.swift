@@ -1084,6 +1084,11 @@ enum DemoPreviewRenderer {
                     unreadCount: 1,
                     today: .init(tokens: 84_000_000, costUsd: 38.6, weeklyQuotaUsedToday: 4.5, tokensPerSecond: 64)),
             ],
+            pinnedAssistant: .init(
+                platform: "antigravity",
+                taskID: "demo-agy-assistant",
+                title: "AGY助手",
+                workspaceName: "agents"),
             tasks: [
                 .init(
                     platform: "claude",
@@ -1167,6 +1172,7 @@ enum DemoPreviewRenderer {
                 platforms: state.snapshot.platforms.map {
                     .init(id: $0.id, name: $0.name, unreadCount: 0, today: $0.today)
                 },
+                pinnedAssistant: state.snapshot.pinnedAssistant,
                 tasks: [],
                 running: state.snapshot.running,
                 background: state.snapshot.background,

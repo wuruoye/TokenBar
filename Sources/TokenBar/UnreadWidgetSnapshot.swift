@@ -43,8 +43,6 @@ struct UnreadWidgetSnapshot: Equatable, Sendable {
         let updatedAt: Date?
         /// A question or review request waiting for the user's answer.
         var askQuestion: String? = nil
-        /// Background work is also shown on the unread card for this session.
-        var backgroundActivity: String? = nil
 
         var id: String {
             "\(self.platform)/\(self.taskID)"
@@ -100,25 +98,65 @@ struct UnreadWidgetSnapshot: Equatable, Sendable {
         }
     }
 
+    /// Pinned assistant session shown in a fixed slot on the desktop card.
+    struct PinnedItem: Equatable, Identifiable, Sendable {
+        let platform: String
+        let taskID: String
+        let title: String
+        let workspaceName: String?
+        let isRunning: Bool
+        let isInBackground: Bool
+        let startedAt: Date?
+        let activity: String?
+
+        var id: String {
+            "\(self.platform)/\(self.taskID)"
+        }
+
+        init(
+            platform: String = "antigravity",
+            taskID: String,
+            title: String,
+            workspaceName: String? = nil,
+            isRunning: Bool = false,
+            isInBackground: Bool = false,
+            startedAt: Date? = nil,
+            activity: String? = nil)
+        {
+            self.platform = platform
+            self.taskID = taskID
+            self.title = title
+            self.workspaceName = workspaceName
+            self.isRunning = isRunning
+            self.isInBackground = isInBackground
+            self.startedAt = startedAt
+            self.activity = activity
+        }
+    }
+
     let platforms: [Platform]
+    /// Pinned AGY assistant entry, when enabled.
+    let pinnedAssistant: PinnedItem?
     /// Every platform's unread tasks, most recently updated first.
     let tasks: [Item]
     /// Every platform's running tasks, most recently started first.
     let running: [RunningItem]
-    /// Read tasks whose turn ended while work it started in the background
-    /// still runs, most recently started first.
+    /// Tasks whose turn ended while work started in the background still runs,
+    /// most recently started first.
     let background: [RunningItem]
     /// The last tasks the user read, most recently read first.
     let recent: [Item]
 
     init(
         platforms: [Platform],
+        pinnedAssistant: PinnedItem? = nil,
         tasks: [Item],
         running: [RunningItem],
         background: [RunningItem] = [],
         recent: [Item] = [])
     {
         self.platforms = platforms
+        self.pinnedAssistant = pinnedAssistant
         self.tasks = tasks
         self.running = running
         self.background = background

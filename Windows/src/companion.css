@@ -312,6 +312,37 @@ body {
   transform: translateX(8px);
 }
 
+.item.pinned {
+  margin: 2px 2px 3px;
+  background: rgba(91, 124, 245, 0.06);
+  border: 1px solid rgba(91, 124, 245, 0.14);
+}
+
+.item.pinned:hover {
+  background: rgba(91, 124, 245, 0.11);
+}
+
+.item.pinned .item-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.item.pinned .item-title > [data-role="title"] {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pin-tag {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #5b7cf5;
+  background: rgba(91, 124, 245, 0.12);
+}
+
 .badge {
   position: relative;
   width: 28px;

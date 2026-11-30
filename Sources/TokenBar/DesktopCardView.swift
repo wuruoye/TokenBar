@@ -117,14 +117,26 @@ struct DesktopCardView: View {
             self.mediumContent(snapshot)
         case .large:
             VStack(alignment: .leading, spacing: CardMetrics.headerSpacing) {
-                CardHeader(snapshot: snapshot, animates: self.state.isVisible, openNewSession: self.openNewSession)
+                CardHeader(
+                    snapshot: snapshot,
+                    pinnedChip: nil,
+                    animates: self.state.isVisible,
+                    open: self.open,
+                    openNewSession: self.openNewSession,
+                    assistantContextMenu: { self.sessionContextAnchor(for: $0) })
                 self.listContent(
                     snapshot,
                     height: inner.height - CardMetrics.headerHeight - CardMetrics.headerSpacing)
             }
         case .automatic, .extraLarge:
             VStack(alignment: .leading, spacing: CardMetrics.headerSpacing) {
-                CardHeader(snapshot: snapshot, animates: self.state.isVisible, openNewSession: self.openNewSession)
+                CardHeader(
+                    snapshot: snapshot,
+                    pinnedChip: nil,
+                    animates: self.state.isVisible,
+                    open: self.open,
+                    openNewSession: self.openNewSession,
+                    assistantContextMenu: { self.sessionContextAnchor(for: $0) })
                 self.columnContent(
                     snapshot,
                     height: inner.height - CardMetrics.headerHeight - CardMetrics.headerSpacing,
@@ -138,11 +150,24 @@ struct DesktopCardView: View {
     @ViewBuilder
     private func smallContent(_ snapshot: UnreadWidgetSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 BreathingBadge(count: snapshot.unreadCount, animates: self.state.isVisible)
                 Text("Unread")
                     .font(CardFont.sans(13, .semibold))
                     .foregroundStyle(snapshot.unreadCount > 0 ? .primary : .secondary)
+                    .lineLimit(1)
+                    .fixedSize()
+                Spacer(minLength: 2)
+                if let assistant = snapshot.pinnedAssistant {
+                    PinnedAssistantChip(
+                        assistant: assistant,
+                        showsTitle: false,
+                        animates: self.state.isVisible)
+                    {
+                        self.open(assistant.platform, assistant.taskID)
+                    }
+                    .background(self.sessionContextAnchor(for: assistant))
+                }
             }
             if let task = snapshot.tasks.first {
                 Button { self.open(task.platform, task.taskID) } label: {
@@ -174,15 +199,32 @@ struct DesktopCardView: View {
     /// unread, the tasks read last take their place.
     @ViewBuilder
     private func mediumContent(_ snapshot: UnreadWidgetSnapshot) -> some View {
-        let limit = snapshot.running.isEmpty && snapshot.background.isEmpty ? 2 : 1
+        let hasSummary = !snapshot.running.isEmpty || !snapshot.background.isEmpty
+        let limit = hasSummary ? 1 : 2
         let rows = Array(snapshot.tasks.prefix(limit))
+        let showsPinnedRow = snapshot.pinnedAssistant != nil && rows.isEmpty
+        let recentLimit = showsPinnedRow ? (hasSummary ? 0 : 1) : limit
         VStack(alignment: .leading, spacing: CardMetrics.headerSpacing) {
-            CardHeader(snapshot: snapshot, animates: self.state.isVisible, openNewSession: self.openNewSession)
+            CardHeader(
+                snapshot: snapshot,
+                pinnedChip: showsPinnedRow ? nil : snapshot.pinnedAssistant,
+                animates: self.state.isVisible,
+                open: self.open,
+                openNewSession: self.openNewSession,
+                assistantContextMenu: { self.sessionContextAnchor(for: $0) })
+            if let assistant = snapshot.pinnedAssistant, showsPinnedRow {
+                self.pinnedAssistantRow(assistant)
+            }
             if rows.isEmpty {
                 if snapshot.recent.isEmpty {
-                    CaughtUpRow()
-                } else {
-                    self.compactSection("Recently read", rows: Array(snapshot.recent.prefix(limit)), isUnread: false)
+                    if !showsPinnedRow || !hasSummary {
+                        CaughtUpRow()
+                    }
+                } else if recentLimit > 0 {
+                    self.compactSection(
+                        "Recently read",
+                        rows: Array(snapshot.recent.prefix(recentLimit)),
+                        isUnread: false)
                 }
             }
             VStack(alignment: .leading, spacing: 0) {
@@ -226,13 +268,17 @@ struct DesktopCardView: View {
     @ViewBuilder
     private func listContent(_ snapshot: UnreadWidgetSnapshot, height: CGFloat) -> some View {
         let fit = CardMetrics.fit(
+            hasPinned: snapshot.pinnedAssistant != nil,
             unread: snapshot.tasks.count,
             running: snapshot.running.count,
             background: snapshot.background.count,
             recent: snapshot.recent.count,
             height: height)
         VStack(alignment: .leading, spacing: CardMetrics.sectionGap) {
-            if snapshot.tasks.isEmpty, snapshot.recent.isEmpty {
+            if let assistant = snapshot.pinnedAssistant {
+                self.pinnedAssistantRow(assistant)
+            }
+            if snapshot.tasks.isEmpty, snapshot.recent.isEmpty, snapshot.running.isEmpty, snapshot.background.isEmpty {
                 CaughtUpRow()
             }
             if fit.unread > 0 {
@@ -260,6 +306,7 @@ struct DesktopCardView: View {
             ? min(snapshot.tasks.count, CardMetrics.rows(fitting: height, rowHeight: CardMetrics.unreadRowHeight))
             : 0
         let more = Array(snapshot.tasks.dropFirst(unreadCount))
+        let pinnedUsed: CGFloat = snapshot.pinnedAssistant != nil ? CardMetrics.pinnedRowHeight : 0
         let fit = CardMetrics.sections(
             [
                 (snapshot.running.count, CardMetrics.runningRowHeight),
@@ -267,9 +314,13 @@ struct DesktopCardView: View {
                 (more.count, CardMetrics.compactRowHeight),
                 (snapshot.recent.count, CardMetrics.compactRowHeight),
             ],
-            height: height)
+            height: height,
+            used: pinnedUsed)
         HStack(alignment: .top, spacing: CardMetrics.columnGap) {
             VStack(alignment: .leading, spacing: CardMetrics.sectionGap) {
+                if let assistant = snapshot.pinnedAssistant {
+                    self.pinnedAssistantRow(assistant)
+                }
                 if snapshot.running.isEmpty, snapshot.background.isEmpty, more.isEmpty, snapshot.recent.isEmpty {
                     CaughtUpRow(isCaughtUp: snapshot.tasks.isEmpty)
                 }
@@ -293,6 +344,15 @@ struct DesktopCardView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
+    }
+
+    @ViewBuilder
+    private func pinnedAssistantRow(_ assistant: UnreadWidgetSnapshot.PinnedItem) -> some View {
+        PinnedAssistantRow(assistant: assistant, animates: self.state.isVisible) {
+            self.open(assistant.platform, assistant.taskID)
+        }
+        .background(self.sessionContextAnchor(for: assistant))
+        .transition(Self.rowTransition)
     }
 
     @ViewBuilder
@@ -375,12 +435,24 @@ struct DesktopCardView: View {
                     info: self.sessionInfo(task.platform, task.taskID)))
         }
     }
+
+    private func sessionContextAnchor(
+        for assistant: UnreadWidgetSnapshot.PinnedItem) -> some View
+    {
+        SessionContextMenuAnchor {
+            DesktopSessionMenuBuilder.makeMenu(
+                for: DesktopSessionMenuBuilder.presentation(
+                    for: assistant,
+                    info: self.sessionInfo(assistant.platform, assistant.taskID)))
+        }
+    }
 }
 
 /// Fixed row heights, so each widget size shows only whole rows.
 private enum CardMetrics {
     static let headerHeight: CGFloat = 26
     static let headerSpacing: CGFloat = 8
+    static let pinnedRowHeight: CGFloat = 32
     /// A title, two reply lines, the prompt and project line, and a divider.
     static let unreadRowHeight: CGFloat = 86
     /// A title and what the task is doing.
@@ -410,41 +482,51 @@ private enum CardMetrics {
             snapshot.tasks.count,
             self.rows(fitting: maxHeight, rowHeight: self.unreadRowHeight))
         let moreCount = snapshot.tasks.count - unreadRows
+        let pinnedSpace: CGFloat = snapshot.pinnedAssistant != nil ? self.pinnedRowHeight : 0
         let leftSections: [(count: Int, rowHeight: CGFloat)] = [
             (snapshot.running.count, self.runningRowHeight),
             (snapshot.background.count, self.runningRowHeight),
             (moreCount, self.compactRowHeight),
             (snapshot.recent.count, self.compactRowHeight),
         ]
-        let fit = self.sections(leftSections, height: maxHeight)
+        let fit = self.sections(leftSections, height: maxHeight, used: pinnedSpace)
         let parts = zip(fit, leftSections).compactMap { rows, section in
             rows > 0 ? self.sectionHeight(rows: rows, rowHeight: section.rowHeight) : nil
         }
-        let leftHeight = parts.isEmpty
+        let bodyHeight = parts.isEmpty
             ? self.caughtUpHeight
             : parts.reduce(0, +) + CGFloat(parts.count - 1) * self.sectionGap
+        let leftHeight = pinnedSpace > 0
+            ? pinnedSpace + self.sectionGap + bodyHeight
+            : bodyHeight
         let rightHeight = CGFloat(unreadRows) * self.unreadRowHeight
         return max(leftHeight, rightHeight)
     }
 
-    /// Splits the height between unread rows, the running and background
-    /// sections, and the tasks read last. Unread rows come first, but up to two
-    /// running rows always keep their place.
+    /// Splits the height between the pinned entry, unread rows, the running and
+    /// background sections, and the tasks read last. Unread rows come first,
+    /// while the pinned entry and up to two running rows always keep their place.
     static func fit(
+        hasPinned: Bool,
         unread: Int,
         running: Int,
         background: Int,
         recent: Int,
         height: CGFloat) -> (unread: Int, running: Int, background: Int, recent: Int)
     {
+        let pinnedSpace = hasPinned ? self.pinnedRowHeight : 0
         let reservedRunning = min(running, 2)
         let runningSpace = reservedRunning > 0
             ? self.sectionGap + self.sectionHeight(rows: reservedRunning, rowHeight: self.runningRowHeight)
             : 0
-        let unreadRows = min(unread, self.rows(fitting: height - runningSpace, rowHeight: self.unreadRowHeight))
-        let used = unread == 0 && recent == 0
-            ? self.caughtUpHeight
-            : CGFloat(unreadRows) * self.unreadRowHeight
+        let unreadBudget = height - pinnedSpace - (hasPinned ? self.sectionGap : 0) - runningSpace
+        let unreadRows = min(unread, self.rows(fitting: unreadBudget, rowHeight: self.unreadRowHeight))
+        var used = pinnedSpace
+        if unread == 0, recent == 0, running == 0, background == 0 {
+            used += (used > 0 ? self.sectionGap : 0) + self.caughtUpHeight
+        } else if unreadRows > 0 {
+            used += (used > 0 ? self.sectionGap : 0) + CGFloat(unreadRows) * self.unreadRowHeight
+        }
         let sections = self.sections(
             [
                 (running, self.runningRowHeight),
@@ -537,6 +619,126 @@ private struct RunningSummaryRow: View {
             }
             .buttonStyle(.plain)
         }
+    }
+}
+
+/// Fixed pinned entry for the active AGY assistant session. Keeps a constant
+/// single-line height whether idle or running so background review turns never
+/// shift the rows below it.
+private struct PinnedAssistantRow: View {
+    let assistant: UnreadWidgetSnapshot.PinnedItem
+    let animates: Bool
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: self.action) {
+            HStack(spacing: CardGrid.spacing) {
+                ZStack {
+                    if self.assistant.isRunning {
+                        SpinningRing(
+                            tint: CardAccent.ringTint(
+                                for: self.assistant.platform,
+                                isInBackground: self.assistant.isInBackground),
+                            animates: self.animates)
+                            .frame(width: 20, height: 20)
+                    }
+                    CardPlatformIcon(platform: self.assistant.platform, size: 13)
+                }
+                .frame(width: CardGrid.iconColumn)
+                HStack(spacing: 5) {
+                    Text(self.assistant.title)
+                        .font(CardFont.sans(12, .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                    if self.assistant.isRunning, let activity = self.assistant.activity {
+                        Text("· \(activity)")
+                            .font(CardFont.sans(11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 4)
+                if self.assistant.isRunning, let startedAt = self.assistant.startedAt {
+                    ElapsedMinutesText(since: startedAt)
+                        .foregroundStyle(.secondary)
+                }
+                Image(systemName: "pin.fill")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .rotationEffect(.degrees(35))
+                    .foregroundStyle(CardAccent.tint(for: self.assistant.platform).opacity(0.8))
+            }
+            .frame(height: CardMetrics.pinnedRowHeight)
+            .padding(.horizontal, CardGrid.highlightOutset)
+            .background {
+                let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+                ZStack {
+                    shape.fill(Color.primary.opacity(self.isHovered ? 0.08 : 0.04))
+                    shape.strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+                }
+            }
+            .padding(.horizontal, -CardGrid.highlightOutset)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Open pinned \(self.assistant.title)")
+        .onHover { self.isHovered = $0 }
+        .animation(.easeOut(duration: 0.15), value: self.isHovered)
+    }
+}
+
+/// Compact pinned assistant pill shown in the header of small/medium cards when
+/// there is no room for the full pinned row.
+private struct PinnedAssistantChip: View {
+    let assistant: UnreadWidgetSnapshot.PinnedItem
+    let showsTitle: Bool
+    let animates: Bool
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: self.action) {
+            HStack(spacing: 4) {
+                ZStack {
+                    if self.assistant.isRunning {
+                        SpinningRing(
+                            tint: CardAccent.ringTint(
+                                for: self.assistant.platform,
+                                isInBackground: self.assistant.isInBackground),
+                            animates: self.animates)
+                            .frame(width: 15, height: 15)
+                    }
+                    CardPlatformIcon(platform: self.assistant.platform, size: 11)
+                }
+                if self.showsTitle {
+                    Text(self.assistant.title)
+                        .font(CardFont.sans(11, .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
+                Image(systemName: "pin.fill")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .rotationEffect(.degrees(35))
+                    .foregroundStyle(CardAccent.tint(for: self.assistant.platform).opacity(0.85))
+            }
+            .padding(.horizontal, 7)
+            .frame(height: 22)
+            .background {
+                Capsule(style: .continuous)
+                    .fill(Color.primary.opacity(self.isHovered ? 0.09 : 0.045))
+                    .overlay {
+                        Capsule(style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5)
+                    }
+            }
+            .fixedSize()
+            .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help("Open pinned \(self.assistant.title)")
+        .onHover { self.isHovered = $0 }
+        .animation(.easeOut(duration: 0.15), value: self.isHovered)
     }
 }
 
@@ -646,10 +848,13 @@ private struct RowHighlight: ViewModifier {
 
 /// The unread count, then what each agent used today. The usage drops its
 /// last figures first when the card is too narrow.
-private struct CardHeader: View {
+private struct CardHeader<AssistantMenu: View>: View {
     let snapshot: UnreadWidgetSnapshot
+    let pinnedChip: UnreadWidgetSnapshot.PinnedItem?
     let animates: Bool
+    let open: (String, String) -> Void
     let openNewSession: (TokenPlatform) -> Void
+    let assistantContextMenu: (UnreadWidgetSnapshot.PinnedItem) -> AssistantMenu
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: CardGrid.spacing) {
@@ -658,6 +863,17 @@ private struct CardHeader: View {
                 .font(CardFont.sans(13, .semibold))
                 .foregroundStyle(self.snapshot.unreadCount > 0 ? .primary : .secondary)
                 .fixedSize()
+            if let assistant = self.pinnedChip {
+                PinnedAssistantChip(
+                    assistant: assistant,
+                    showsTitle: true,
+                    animates: self.animates)
+                {
+                    self.open(assistant.platform, assistant.taskID)
+                }
+                .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 5 }
+                .background(self.assistantContextMenu(assistant))
+            }
             Spacer(minLength: 8)
             ViewThatFits(in: .horizontal) {
                 self.usage(figures: 3)
@@ -786,7 +1002,6 @@ private struct UnreadCardRow: View {
                         CardTimeText(date: self.task.updatedAt)
                     }
                     if let reply = self.task.askQuestion.map({ "Ask · \($0)" })
-                        ?? self.task.backgroundActivity.map({ "Background · \($0)" })
                         ?? self.task.reply
                     {
                         Text(reply)

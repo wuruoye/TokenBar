@@ -80,6 +80,7 @@ final class UnreadWidgetPublisher {
             _ = self.unreadTasks.tasks
             _ = self.unreadTasks.running
             _ = self.unreadTasks.hiddenFromRecent
+            _ = self.unreadTasks.pinnedAssistant
             _ = self.model.activity
             _ = self.model.weeklyQuotaUsageHistories
             _ = self.settings.enabledPlatformSet
@@ -102,11 +103,15 @@ final class UnreadWidgetPublisher {
             let next = Self.snapshot(of: self.unreadTasks, model: self.model, settings: self.settings)
             self.snapshot = self.recordingReads(from: previous, in: next)
             if self.hasPublishedInitialSnapshot {
-                let nextRunningIDs = Set(next.running.map(\.id))
+                let nextActiveIDs = Set(
+                    next.running.map(\.id)
+                        + next.background.filter { !$0.isInterrupted }.map(\.id)
+                        + (next.pinnedAssistant.flatMap { $0.isRunning ? [$0.id] : nil } ?? []))
+                let previousActive = previous.running + previous.background.filter { !$0.isInterrupted }
                 let previousTasksByID = Dictionary(
                     uniqueKeysWithValues: previous.tasks.map { ($0.id, $0) })
-                let finishedPlatforms = previous.running
-                    .filter { !nextRunningIDs.contains($0.id) && !$0.isInterrupted }
+                let finishedPlatforms = previousActive
+                    .filter { !nextActiveIDs.contains($0.id) && !$0.isInterrupted }
                     .compactMap { TokenPlatform(rawValue: $0.platform) }
                 let newUnreadPlatforms = next.tasks
                     .filter { task in
@@ -171,7 +176,7 @@ final class UnreadWidgetPublisher {
         let current = Set(next.tasks.map(\.id) + next.running.map(\.id) + next.background.map(\.id))
         let platforms = Set(next.platforms.map(\.id))
         let now = ContinuousClock.now
-        for task in previous.running + previous.background
+        for task in previous.running + previous.background.filter({ !$0.isInterrupted })
             where !current.contains(task.id) && !hiddenKeys.contains(task.id)
         {
             let item = UnreadWidgetSnapshot.Item(
@@ -202,7 +207,6 @@ final class UnreadWidgetPublisher {
         } + settled).map { item in
             var copy = item
             copy.askQuestion = nil
-            copy.backgroundActivity = nil
             return copy
         }
         let hadHiddenInHistory = !hiddenKeys.isEmpty && self.readHistory.contains { hiddenKeys.contains($0.id) }
@@ -217,6 +221,7 @@ final class UnreadWidgetPublisher {
             .prefix(Self.recentLimit)
         return UnreadWidgetSnapshot(
             platforms: next.platforms,
+            pinnedAssistant: next.pinnedAssistant,
             tasks: next.tasks,
             running: next.running,
             background: next.background,
@@ -245,18 +250,41 @@ final class UnreadWidgetPublisher {
         let platforms = settings.enabledPlatforms.filter {
             TokenProviderRegistry.supportsDesktopTasks($0)
         }
+        let pinnedAssistant: UnreadWidgetSnapshot.PinnedItem? = if platforms.contains(.antigravity),
+                                                                    let assistant = unreadTasks.pinnedAssistant
+        {
+            UnreadWidgetSnapshot.PinnedItem(
+                platform: assistant.platform.rawValue,
+                taskID: assistant.id,
+                title: assistant.title,
+                workspaceName: assistant.workspacePath.map {
+                    URL(fileURLWithPath: $0).lastPathComponent
+                },
+                isRunning: assistant.isRunning,
+                isInBackground: assistant.isInBackground,
+                startedAt: assistant.startedAt,
+                activity: assistant.activity)
+        } else {
+            nil
+        }
+        let assistantKey = pinnedAssistant?.id
         let unread = platforms.flatMap { unreadTasks.tasks[$0] ?? [] }
-        let unreadIDs = Set(unread.map { "\($0.platform.rawValue)/\($0.id)" })
         let active = platforms
             .flatMap { unreadTasks.running[$0] ?? [] }
+            .filter { "\($0.platform.rawValue)/\($0.id)" != assistantKey }
             .sorted { ($0.startedAt ?? .distantPast) > ($1.startedAt ?? .distantPast) }
         let running = active.filter { !$0.isInBackground }
-        let background = active.filter {
-            $0.isInBackground && !unreadIDs.contains("\($0.platform.rawValue)/\($0.id)")
-        }
-        let runningIDs = Set(running.map { "\($0.platform.rawValue)/\($0.id)" })
+        let background = active.filter(\.isInBackground)
+        let activeRunningIDs = Set(
+            active
+                .filter { !$0.isInterrupted }
+                .map { "\($0.platform.rawValue)/\($0.id)" })
         let tasks = unread
-            .filter { $0.askQuestion != nil || !runningIDs.contains("\($0.platform.rawValue)/\($0.id)") }
+            .filter { task in
+                let key = "\(task.platform.rawValue)/\(task.id)"
+                guard key != assistantKey else { return false }
+                return task.askQuestion != nil || !activeRunningIDs.contains(key)
+            }
             .sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
         return UnreadWidgetSnapshot(
             platforms: platforms.map { platform in
@@ -273,8 +301,9 @@ final class UnreadWidgetPublisher {
                             tokensPerSecond: today.averageGenerationTokensPerSecond)
                     })
             },
+            pinnedAssistant: pinnedAssistant,
             tasks: tasks.map { task in
-                var item = UnreadWidgetSnapshot.Item(
+                UnreadWidgetSnapshot.Item(
                     platform: task.platform.rawValue,
                     taskID: task.id,
                     title: task.title ?? task.prompt ?? "\(task.platform.displayName) task",
@@ -286,10 +315,6 @@ final class UnreadWidgetPublisher {
                     },
                     updatedAt: task.updatedAt,
                     askQuestion: task.askQuestion)
-                item.backgroundActivity = active.first {
-                    $0.platform == task.platform && $0.id == task.id && $0.isInBackground
-                }?.activity
-                return item
             },
             running: running.map(Self.runningItem),
             background: background.map(Self.runningItem))

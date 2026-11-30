@@ -12,7 +12,18 @@ interface UnreadTask {
   turnDurationMs?: number | null;
   lastUserPrompt?: string | null;
   lastReplyPreview?: string | null;
-  backgroundActivity?: string | null;
+}
+
+interface PinnedAssistant {
+  id: string;
+  platform: string;
+  title: string;
+  workspacePath?: string | null;
+  workspaceLabel?: string | null;
+  isRunning: boolean;
+  isBackground: boolean;
+  startedAtMs?: number | null;
+  currentStep?: string | null;
 }
 
 interface RunningTask {
@@ -36,6 +47,7 @@ interface RecentTask {
 }
 
 interface Snapshot {
+  assistant?: PinnedAssistant | null;
   running: RunningTask[];
   background: RunningTask[];
   unread: UnreadTask[];
@@ -166,7 +178,7 @@ function taskAttrs(kind: string, t: { platform: string; id: string; title: strin
 
 function unreadBodyText(t: UnreadTask): string | null {
   const prompt = t.lastUserPrompt && t.lastUserPrompt !== t.title ? t.lastUserPrompt : null;
-  return t.backgroundActivity ? `后台 · ${t.backgroundActivity}` : (t.lastReplyPreview ?? prompt ?? null);
+  return t.lastReplyPreview ?? prompt ?? null;
 }
 
 function unreadMetaText(t: UnreadTask): string {
@@ -181,6 +193,30 @@ function runningStepText(t: RunningTask): string {
 
 function recentMetaText(t: RecentTask): string {
   return [t.workspaceLabel, `${ago(t.readAtMs)}看过`].filter(Boolean).join(" · ");
+}
+
+function assistantStepText(a: PinnedAssistant): string {
+  if (a.isRunning) {
+    return a.isBackground ? `后台 · ${a.currentStep ?? "运行中"}` : (a.currentStep ?? "执行中");
+  }
+  return [a.workspaceLabel, "置顶助手"].filter(Boolean).join(" · ");
+}
+
+function assistantItem(a: PinnedAssistant): string {
+  const step = assistantStepText(a);
+  const sincePart =
+    a.isRunning && a.startedAtMs
+      ? `<span class="live-time" data-since="${a.startedAtMs}">${elapsed(a.startedAtMs)}</span> · `
+      : "";
+  return `
+    <div class="item pinned" ${taskAttrs("assistant", a)} title="打开置顶 AGY 助手">
+      <div class="badge ${esc(a.platform)}${a.isRunning ? " live" : ""}">${badgeLetter(a.platform)}</div>
+      <div class="item-text">
+        <div class="item-title"><span data-role="title">${esc(a.title)}</span><span class="pin-tag">置顶</span></div>
+        <div class="item-sub">${sincePart}<span data-role="step">${esc(step)}</span></div>
+      </div>
+      <div class="item-go">›</div>
+    </div>`;
 }
 
 function unreadItem(t: UnreadTask): string {
@@ -258,12 +294,13 @@ function applySnapshot(next: Snapshot) {
 }
 
 function render() {
+  const assistant = snapshot.assistant ?? null;
   const live = [...snapshot.running, ...snapshot.background];
   const runningCount = live.length;
   const unreadCount = snapshot.unread.length;
   const recent = snapshot.recent ?? [];
   const hasAny = unreadCount > 0 || runningCount > 0;
-  const hasList = hasAny || recent.length > 0;
+  const hasList = hasAny || recent.length > 0 || Boolean(assistant);
   if (!hasList) expanded = false;
 
   if (fullscreen) {
@@ -314,6 +351,7 @@ function render() {
     readAllBtn.hidden = unreadCount === 0;
 
     const bodyKey = [
+      assistant ? `a:${assistant.platform}:${assistant.id}:${assistant.isRunning ? 1 : 0}:${assistant.startedAtMs ? 1 : 0}` : "",
       ...snapshot.unread.map((t) => `u:${t.platform}:${t.id}:${unreadBodyText(t) ? 1 : 0}`),
       ...live.map((t) => `r:${t.platform}:${t.id}`),
       ...recent.map((t) => `c:${t.platform}:${t.id}`),
@@ -322,11 +360,26 @@ function render() {
     if (bodyKey !== lastBodyKey) {
       lastBodyKey = bodyKey;
       panelBodyEl.innerHTML = `
+        ${assistant ? assistantItem(assistant) : ""}
         ${unreadCount > 0 ? `<div class="section-label">做完</div>${snapshot.unread.map(unreadItem).join("")}` : ""}
         ${runningCount > 0 ? `<div class="section-label">在做</div>${live.map(runningItem).join("")}` : ""}
         ${!hasAny ? `<div class="empty">没有在做或做完未看的任务</div>` : ""}
         ${recent.length > 0 ? `<div class="section-label">最近看过</div>${recent.map(recentItem).join("")}` : ""}`;
     } else {
+      if (assistant) {
+        const el = panelBodyEl.querySelector<HTMLElement>(`[data-key="${CSS.escape(`assistant:${assistant.platform}:${assistant.id}`)}"]`);
+        if (el) {
+          updateItemInPlace(el, assistant.title, assistant.workspacePath);
+          const sinceEl = el.querySelector<HTMLElement>("[data-since]");
+          if (sinceEl && assistant.startedAtMs) {
+            sinceEl.dataset.since = String(assistant.startedAtMs);
+            sinceEl.textContent = elapsed(assistant.startedAtMs);
+          }
+          const stepEl = el.querySelector<HTMLElement>('[data-role="step"]');
+          const step = assistantStepText(assistant);
+          if (stepEl && stepEl.textContent !== step) stepEl.textContent = step;
+        }
+      }
       for (const t of snapshot.unread) {
         const el = panelBodyEl.querySelector<HTMLElement>(`[data-key="${CSS.escape(`unread:${t.platform}:${t.id}`)}"]`);
         if (!el) continue;
@@ -393,7 +446,7 @@ async function openTask(el: HTMLElement) {
   } catch (error) {
     console.error(error);
   }
-  if (snapshot.unread.length === 0) expanded = false;
+  if (kind === "assistant" || snapshot.unread.length === 0) expanded = false;
   setTimeout(render, kind === "unread" ? 180 : 0);
 }
 
@@ -425,7 +478,12 @@ root.addEventListener("pointerup", () => {
   const wasClick = press && !press.dragging;
   press = null;
   if (!wasClick) return;
-  const total = snapshot.unread.length + snapshot.running.length + snapshot.background.length + (snapshot.recent?.length ?? 0);
+  const total =
+    snapshot.unread.length +
+    snapshot.running.length +
+    snapshot.background.length +
+    (snapshot.recent?.length ?? 0) +
+    (snapshot.assistant ? 1 : 0);
   expanded = total > 0 ? !expanded : false;
   render();
 });

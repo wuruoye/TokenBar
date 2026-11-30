@@ -45,6 +45,38 @@ public struct DesktopUnreadTask: Equatable, Identifiable, Sendable {
     }
 }
 
+/// Pinned Antigravity assistant session surfaced at a fixed slot on the desktop card.
+public struct DesktopPinnedAssistant: Equatable, Sendable {
+    public let platform: TokenPlatform
+    public let id: String
+    public let title: String
+    public let workspacePath: String?
+    public let isRunning: Bool
+    public let isInBackground: Bool
+    public let startedAt: Date?
+    public let activity: String?
+
+    public init(
+        platform: TokenPlatform = .antigravity,
+        id: String,
+        title: String,
+        workspacePath: String? = nil,
+        isRunning: Bool = false,
+        isInBackground: Bool = false,
+        startedAt: Date? = nil,
+        activity: String? = nil)
+    {
+        self.platform = platform
+        self.id = id
+        self.title = title
+        self.workspacePath = workspacePath
+        self.isRunning = isRunning
+        self.isInBackground = isInBackground
+        self.startedAt = startedAt
+        self.activity = activity
+    }
+}
+
 /// A desktop app's window started showing a session, or `nil` for anything else.
 struct DesktopFocusChange: Codable, Equatable, Sendable {
     let sessionID: String?
@@ -64,6 +96,8 @@ public final class DesktopUnreadTaskMonitor {
     public private(set) var running: [TokenPlatform: [DesktopRunningTask]] = [:]
     /// Session IDs excluded from completed/recent card lists per platform (such as pinned AGY assistant).
     public private(set) var hiddenFromRecent: [TokenPlatform: Set<String>] = [:]
+    /// Active pinned AGY assistant session, when enabled.
+    public private(set) var pinnedAssistant: DesktopPinnedAssistant?
 
     /// A time an app was in front.
     private struct Visit {
@@ -189,6 +223,7 @@ public final class DesktopUnreadTaskMonitor {
             self.openLagChecks.removeValue(forKey: platform)?.cancel()
             if platform == .antigravity {
                 self.antigravityFocus = []
+                self.pinnedAssistant = nil
             } else if platform == .claude {
                 self.claudeFocusCache = nil
             }
@@ -269,6 +304,11 @@ public final class DesktopUnreadTaskMonitor {
                 Task { @MainActor [weak self] in
                     self?.acceptHiddenFromRecent(ids, for: platform)
                 }
+            },
+            publishPinnedAssistant: { [weak self] assistant in
+                Task { @MainActor [weak self] in
+                    self?.acceptPinnedAssistant(assistant)
+                }
             })
         self.watcher = watcher
         watcher.setAppActive(self.isClaudeActive, for: .claude)
@@ -282,6 +322,7 @@ public final class DesktopUnreadTaskMonitor {
         self.tasks = [:]
         self.running = [:]
         self.hiddenFromRecent = [:]
+        self.pinnedAssistant = nil
         self.reported = [:]
         self.held = [:]
         self.existing = [:]
@@ -337,10 +378,7 @@ public final class DesktopUnreadTaskMonitor {
             return
         }
         self.running[platform] = tasks
-        // A new turn means the user saw the last one.
-        if !(self.held[platform] ?? [:]).isEmpty {
-            self.publishTasks(for: platform)
-        }
+        self.publishTasks(for: platform)
     }
 
     private func acceptHiddenFromRecent(_ ids: Set<String>, for platform: TokenPlatform) {
@@ -355,6 +393,13 @@ public final class DesktopUnreadTaskMonitor {
         } else {
             self.hiddenFromRecent[platform] = ids
         }
+    }
+
+    private func acceptPinnedAssistant(_ assistant: DesktopPinnedAssistant?) {
+        guard self.watcher != nil else { return }
+        let effective = self.enabledPlatforms.contains(.antigravity) ? assistant : nil
+        guard self.pinnedAssistant != effective else { return }
+        self.pinnedAssistant = effective
     }
 
     private func claudeFocusChanges() -> [DesktopFocusChange]? {
@@ -487,11 +532,18 @@ public final class DesktopUnreadTaskMonitor {
         let foregroundRunningIDs = (self.running[platform] ?? [])
             .filter { !$0.isInBackground }
             .map(\.id)
+        let activeRunningIDs = Set(
+            (self.running[platform] ?? [])
+                .filter { !$0.isInterrupted }
+                .map(\.id))
         let excluded = Set((self.reported[platform] ?? []).map(\.id) + foregroundRunningIDs)
         let held = (self.held[platform] ?? [:]).filter { !excluded.contains($0.key) && opened[$0.key] == nil }
         self.held[platform] = held
-        let tasks = held.isEmpty ? reported : (reported + held.values.map(\.task)).sorted {
+        let combined = held.isEmpty ? reported : (reported + held.values.map(\.task)).sorted {
             ($0.updatedAt ?? .distantPast, $0.id) > ($1.updatedAt ?? .distantPast, $1.id)
+        }
+        let tasks = combined.filter {
+            $0.askQuestion != nil || !activeRunningIDs.contains($0.id)
         }
         if !held.isEmpty {
             self.scheduleReleaseCheck(for: platform)
@@ -718,6 +770,7 @@ typealias DesktopPlatformPublish = @Sendable (
 
 typealias DesktopPlatformPublishRunning = @Sendable (TokenPlatform, [DesktopRunningTask]) -> Void
 typealias DesktopPlatformPublishHidden = @Sendable (TokenPlatform, Set<String>) -> Void
+typealias DesktopPlatformPublishPinnedAssistant = @Sendable (DesktopPinnedAssistant?) -> Void
 
 enum DesktopEventMatch: Comparable {
     case none
@@ -770,7 +823,8 @@ final class DesktopUnreadTaskWatcher: @unchecked Sendable {
         antigravityTrackerStateURL: URL? = nil,
         publish: @escaping DesktopPlatformPublish,
         publishRunning: @escaping DesktopPlatformPublishRunning,
-        publishHiddenFromRecent: @escaping DesktopPlatformPublishHidden = { _, _ in })
+        publishHiddenFromRecent: @escaping DesktopPlatformPublishHidden = { _, _ in },
+        publishPinnedAssistant: @escaping DesktopPlatformPublishPinnedAssistant = { _ in })
     {
         self.reader = reader
         self.enabledPlatforms = enabledPlatforms.intersection(DesktopUnreadTaskReader.platforms)
@@ -795,7 +849,8 @@ final class DesktopUnreadTaskWatcher: @unchecked Sendable {
                 stateURL: antigravityTrackerStateURL,
                 publish: publish,
                 publishRunning: publishRunning,
-                publishHiddenFromRecent: publishHiddenFromRecent),
+                publishHiddenFromRecent: publishHiddenFromRecent,
+                publishPinnedAssistant: publishPinnedAssistant),
             WorkBuddyDesktopTaskSource(
                 queue: self.queue,
                 reader: reader,
