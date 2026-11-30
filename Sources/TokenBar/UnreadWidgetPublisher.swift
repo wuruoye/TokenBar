@@ -252,8 +252,8 @@ final class UnreadWidgetPublisher {
         let platforms = settings.enabledPlatforms.filter {
             TokenProviderRegistry.supportsDesktopTasks($0)
         }
-        let pinnedAssistant: UnreadWidgetSnapshot.PinnedItem? = if platforms.contains(.antigravity),
-                                                                    let assistant = unreadTasks.pinnedAssistant
+        let pinnedAssistant: UnreadWidgetSnapshot.PinnedItem? = if let assistant = unreadTasks.pinnedAssistant,
+                                                                    platforms.contains(assistant.platform)
         {
             UnreadWidgetSnapshot.PinnedItem(
                 platform: assistant.platform.rawValue,
@@ -269,7 +269,7 @@ final class UnreadWidgetPublisher {
         } else {
             nil
         }
-        let assistantTasks: [UnreadWidgetSnapshot.AssistantTaskItem] = if platforms.contains(.antigravity) {
+        let assistantTasks: [UnreadWidgetSnapshot.AssistantTaskItem] = if pinnedAssistant != nil {
             unreadTasks.assistantManagedTasks.map { task in
                 UnreadWidgetSnapshot.AssistantTaskItem(
                     id: task.id,

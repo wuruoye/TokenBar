@@ -183,6 +183,8 @@ public final class DesktopUnreadTaskMonitor {
     @ObservationIgnored private var antigravityFocus: [DesktopFocusChange] = []
     /// Tasks opened from TokenBar, which count as read as soon as their app shows them.
     @ObservationIgnored private var openedAt: [TokenPlatform: [String: Date]] = [:]
+    @ObservationIgnored private var pinnedAssistantsByPlatform: [TokenPlatform: DesktopPinnedAssistant] = [:]
+    @ObservationIgnored private var assistantTasksByPlatform: [TokenPlatform: [DesktopAssistantManagedTask]] = [:]
     /// Sessions opened from TokenBar per platform, oldest first. Claude and
     /// Antigravity record the switch to one like a switch the user makes.
     @ObservationIgnored private var opens: [TokenPlatform: [(id: String, at: Date)]] = [:]
@@ -263,12 +265,13 @@ public final class DesktopUnreadTaskMonitor {
             self.openLagChecks.removeValue(forKey: platform)?.cancel()
             if platform == .antigravity {
                 self.antigravityFocus = []
-                self.pinnedAssistant = nil
-                self.assistantManagedTasks = []
             } else if platform == .claude {
                 self.claudeFocusCache = nil
             }
+            self.pinnedAssistantsByPlatform.removeValue(forKey: platform)
+            self.assistantTasksByPlatform.removeValue(forKey: platform)
         }
+        self.recomputePinnedAssistant()
         self.watcher?.setEnabledPlatforms(next)
     }
 
@@ -346,14 +349,14 @@ public final class DesktopUnreadTaskMonitor {
                     self?.acceptHiddenFromRecent(ids, for: platform)
                 }
             },
-            publishPinnedAssistant: { [weak self] assistant in
+            publishPinnedAssistant: { [weak self] platform, assistant in
                 Task { @MainActor [weak self] in
-                    self?.acceptPinnedAssistant(assistant)
+                    self?.acceptPinnedAssistant(assistant, for: platform)
                 }
             },
-            publishAssistantTasks: { [weak self] tasks in
+            publishAssistantTasks: { [weak self] platform, tasks in
                 Task { @MainActor [weak self] in
-                    self?.acceptAssistantTasks(tasks)
+                    self?.acceptAssistantTasks(tasks, for: platform)
                 }
             },
             publishCacheExpiryAlerts: { [weak self] alerts in
@@ -389,6 +392,8 @@ public final class DesktopUnreadTaskMonitor {
         self.hiddenFromRecent = [:]
         self.pinnedAssistant = nil
         self.assistantManagedTasks = []
+        self.pinnedAssistantsByPlatform = [:]
+        self.assistantTasksByPlatform = [:]
         self.reported = [:]
         self.held = [:]
         self.existing = [:]
@@ -461,18 +466,38 @@ public final class DesktopUnreadTaskMonitor {
         }
     }
 
-    private func acceptPinnedAssistant(_ assistant: DesktopPinnedAssistant?) {
-        guard self.watcher != nil else { return }
-        let effective = self.enabledPlatforms.contains(.antigravity) ? assistant : nil
-        guard self.pinnedAssistant != effective else { return }
-        self.pinnedAssistant = effective
+    private func recomputePinnedAssistant() {
+        let activePlatform = [TokenPlatform.claude, .antigravity].first {
+            self.enabledPlatforms.contains($0) && self.pinnedAssistantsByPlatform[$0] != nil
+        }
+        let nextAssistant = activePlatform.flatMap { self.pinnedAssistantsByPlatform[$0] }
+        let nextTasks = activePlatform.flatMap { self.assistantTasksByPlatform[$0] } ?? []
+        if self.pinnedAssistant != nextAssistant {
+            self.pinnedAssistant = nextAssistant
+        }
+        if self.assistantManagedTasks != nextTasks {
+            self.assistantManagedTasks = nextTasks
+        }
     }
 
-    private func acceptAssistantTasks(_ tasks: [DesktopAssistantManagedTask]) {
+    private func acceptPinnedAssistant(_ assistant: DesktopPinnedAssistant?, for platform: TokenPlatform) {
         guard self.watcher != nil else { return }
-        let effective = self.enabledPlatforms.contains(.antigravity) ? tasks : []
-        guard self.assistantManagedTasks != effective else { return }
-        self.assistantManagedTasks = effective
+        if let assistant {
+            self.pinnedAssistantsByPlatform[platform] = assistant
+        } else {
+            self.pinnedAssistantsByPlatform.removeValue(forKey: platform)
+        }
+        self.recomputePinnedAssistant()
+    }
+
+    private func acceptAssistantTasks(_ tasks: [DesktopAssistantManagedTask], for platform: TokenPlatform) {
+        guard self.watcher != nil else { return }
+        if tasks.isEmpty {
+            self.assistantTasksByPlatform.removeValue(forKey: platform)
+        } else {
+            self.assistantTasksByPlatform[platform] = tasks
+        }
+        self.recomputePinnedAssistant()
     }
 
     private func claudeFocusChanges() -> [DesktopFocusChange]? {
@@ -843,8 +868,8 @@ typealias DesktopPlatformPublish = @Sendable (
 
 typealias DesktopPlatformPublishRunning = @Sendable (TokenPlatform, [DesktopRunningTask]) -> Void
 typealias DesktopPlatformPublishHidden = @Sendable (TokenPlatform, Set<String>) -> Void
-typealias DesktopPlatformPublishPinnedAssistant = @Sendable (DesktopPinnedAssistant?) -> Void
-typealias DesktopPlatformPublishAssistantTasks = @Sendable ([DesktopAssistantManagedTask]) -> Void
+typealias DesktopPlatformPublishPinnedAssistant = @Sendable (TokenPlatform, DesktopPinnedAssistant?) -> Void
+typealias DesktopPlatformPublishAssistantTasks = @Sendable (TokenPlatform, [DesktopAssistantManagedTask]) -> Void
 
 enum DesktopEventMatch: Comparable {
     case none
@@ -899,8 +924,8 @@ final class DesktopUnreadTaskWatcher: @unchecked Sendable {
         publish: @escaping DesktopPlatformPublish,
         publishRunning: @escaping DesktopPlatformPublishRunning,
         publishHiddenFromRecent: @escaping DesktopPlatformPublishHidden = { _, _ in },
-        publishPinnedAssistant: @escaping DesktopPlatformPublishPinnedAssistant = { _ in },
-        publishAssistantTasks: @escaping DesktopPlatformPublishAssistantTasks = { _ in },
+        publishPinnedAssistant: @escaping DesktopPlatformPublishPinnedAssistant = { _, _ in },
+        publishAssistantTasks: @escaping DesktopPlatformPublishAssistantTasks = { _, _ in },
         publishCacheExpiryAlerts: @escaping DesktopPlatformPublishCacheExpiry = { _ in })
     {
         self.reader = reader
@@ -930,7 +955,10 @@ final class DesktopUnreadTaskWatcher: @unchecked Sendable {
                 turns: self.turns,
                 stateURL: claudeTrackerStateURL,
                 publish: publish,
-                publishRunning: publishRunning),
+                publishRunning: publishRunning,
+                publishHiddenFromRecent: publishHiddenFromRecent,
+                publishPinnedAssistant: publishPinnedAssistant,
+                publishAssistantTasks: publishAssistantTasks),
             antigravitySource,
             WorkBuddyDesktopTaskSource(
                 queue: self.queue,

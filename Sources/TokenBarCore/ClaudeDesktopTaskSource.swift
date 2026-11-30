@@ -386,6 +386,9 @@ final class ClaudeDesktopTaskSource: DesktopPlatformTaskSource, @unchecked Senda
     private let stateURL: URL?
     private let publish: DesktopPlatformPublish
     private let publishRunning: DesktopPlatformPublishRunning
+    private let publishHiddenFromRecent: DesktopPlatformPublishHidden
+    private let publishPinnedAssistant: DesktopPlatformPublishPinnedAssistant
+    private let publishAssistantTasks: DesktopPlatformPublishAssistantTasks
 
     private let backgroundTasks = ClaudeBackgroundTaskReader()
     private let activities = ClaudeActivityReader()
@@ -393,6 +396,10 @@ final class ClaudeDesktopTaskSource: DesktopPlatformTaskSource, @unchecked Senda
     private var savedTrackerState: ClaudeUnreadTracker.State?
     private var hasRestoredTracker = false
     private var prefixes: [String] = []
+    private var assistantStatePrefix: String?
+    private var assistantGatePath: String?
+    private var assistantCache: AntigravityAssistantStateCache?
+    private var activeAssistantID: String?
     private var runningIDs: Set<String> = []
     private var backgroundIDs: Set<String> = []
     private var waiting: [String: String] = [:]
@@ -415,7 +422,10 @@ final class ClaudeDesktopTaskSource: DesktopPlatformTaskSource, @unchecked Senda
         turns: DesktopUnreadTurnReader,
         stateURL: URL?,
         publish: @escaping DesktopPlatformPublish,
-        publishRunning: @escaping DesktopPlatformPublishRunning)
+        publishRunning: @escaping DesktopPlatformPublishRunning,
+        publishHiddenFromRecent: @escaping DesktopPlatformPublishHidden = { _, _ in },
+        publishPinnedAssistant: @escaping DesktopPlatformPublishPinnedAssistant = { _, _ in },
+        publishAssistantTasks: @escaping DesktopPlatformPublishAssistantTasks = { _, _ in })
     {
         self.queue = queue
         self.reader = reader
@@ -423,6 +433,9 @@ final class ClaudeDesktopTaskSource: DesktopPlatformTaskSource, @unchecked Senda
         self.stateURL = stateURL
         self.publish = publish
         self.publishRunning = publishRunning
+        self.publishHiddenFromRecent = publishHiddenFromRecent
+        self.publishPinnedAssistant = publishPinnedAssistant
+        self.publishAssistantTasks = publishAssistantTasks
     }
 
     func start() {
@@ -440,6 +453,10 @@ final class ClaudeDesktopTaskSource: DesktopPlatformTaskSource, @unchecked Senda
         self.transcripts.watch([])
         self.backgroundTasks.forget(except: [])
         self.activities.forget(except: [])
+        self.assistantCache = nil
+        self.activeAssistantID = nil
+        self.publishPinnedAssistant(.claude, nil)
+        self.publishAssistantTasks(.claude, [])
         self.runningIDs = []
         self.backgroundIDs = []
         self.waiting = [:]
@@ -448,17 +465,52 @@ final class ClaudeDesktopTaskSource: DesktopPlatformTaskSource, @unchecked Senda
     func watchRoots() -> [String] {
         guard let root = DesktopUnreadTaskWatcher.canonicalPath(self.reader.claudeSupportDirectory) else {
             self.prefixes = []
+            self.assistantStatePrefix = nil
+            self.assistantGatePath = nil
             return []
         }
         self.prefixes = [
             root + "/Local Storage/leveldb/",
             root + "/claude-code-sessions/",
         ]
-        return [root]
+        var roots = [root]
+        let assistantDir = self.reader.assistantStateURL.deletingLastPathComponent()
+        if let canonicalAssistantDir = DesktopUnreadTaskWatcher.canonicalPath(assistantDir) {
+            self.assistantStatePrefix = canonicalAssistantDir + "/"
+            if canonicalAssistantDir != root, !canonicalAssistantDir.hasPrefix(root + "/") {
+                roots.append(canonicalAssistantDir)
+            }
+        } else {
+            self.assistantStatePrefix = nil
+        }
+        let gateDir = self.reader.assistantGateURL.deletingLastPathComponent()
+        if let canonicalGateDir = DesktopUnreadTaskWatcher.canonicalPath(gateDir) {
+            self.assistantGatePath = canonicalGateDir + "/" + self.reader.assistantGateURL.lastPathComponent
+            if canonicalGateDir != root,
+               !canonicalGateDir.hasPrefix(root + "/"),
+               !roots.contains(canonicalGateDir)
+            {
+                roots.append(canonicalGateDir)
+            }
+        } else {
+            self.assistantGatePath = nil
+        }
+        return roots
     }
 
     func matchEvent(path: String) -> DesktopEventMatch {
-        self.prefixes.contains(where: { path.hasPrefix($0) }) ? .full : .none
+        if self.prefixes.contains(where: { path.hasPrefix($0) }) {
+            return .full
+        }
+        if let assistantState = self.assistantStatePrefix,
+           path.hasPrefix(assistantState) || path == String(assistantState.dropLast())
+        {
+            return .full
+        }
+        if let assistantGate = self.assistantGatePath, path == assistantGate {
+            return .full
+        }
+        return .none
     }
 
     func handleEvent(_ match: DesktopEventMatch) {
@@ -538,11 +590,34 @@ final class ClaudeDesktopTaskSource: DesktopPlatformTaskSource, @unchecked Senda
         }
     }
 
+    private static func resolveClaudeSessionID(
+        rawID: String,
+        hostSessionID: String? = nil,
+        sessions: [String: ClaudeSessionSnapshot]) -> String?
+    {
+        if let hostID = hostSessionID, sessions[hostID] != nil {
+            return hostID
+        }
+        if sessions[rawID] != nil {
+            return rawID
+        }
+        if let matched = sessions
+            .filter({ $0.value.cliSessionID == rawID })
+            .max(by: { a, b in
+                (!a.value.isArchived ? 1 : 0, a.value.completedTurns, a.value.lastActivityAt ?? .distantPast)
+                    < (!b.value.isArchived ? 1 : 0, b.value.completedTurns, b.value.lastActivityAt ?? .distantPast)
+            })
+        {
+            return matched.key
+        }
+        return hostSessionID
+    }
+
     private func recount(sessions: [String: ClaudeSessionSnapshot]) {
         let now = Date()
         let (running, waiting, watchedTranscripts) = self.runningTasks(sessions, now: now)
         let waitingIDs = Set(waiting.keys)
-        let ids = self.tracker.update(
+        var ids = self.tracker.update(
             store: self.reader.claudeUnreadStore(),
             storeCommittedAt: self.reader.claudeStoreCommittedAt(),
             sessions: sessions,
@@ -554,6 +629,54 @@ final class ClaudeDesktopTaskSource: DesktopPlatformTaskSource, @unchecked Senda
             isClaudeActive: self.isAppActive,
             shownSession: self.reader.claudeShownSession,
             now: now)
+        let assistantState = self.reader.antigravityAssistantState(reusing: &self.assistantCache, now: now)
+        let assistantID: String? = if assistantState.provider == .claude, let rawID = assistantState.sessionID {
+            Self.resolveClaudeSessionID(
+                rawID: rawID,
+                hostSessionID: assistantState.hostSessionID,
+                sessions: sessions)
+        } else {
+            nil
+        }
+        if assistantID != self.activeAssistantID {
+            NSLog(
+                "[DesktopTasks] Claude assistant session changed: previous=%@ current=%@",
+                self.activeAssistantID ?? "none",
+                assistantID ?? "none")
+            self.activeAssistantID = assistantID
+        }
+        if let assistantID {
+            ids.remove(assistantID)
+        }
+        let pinnedAssistant: DesktopPinnedAssistant? = assistantID.map { id in
+            let session = sessions[id]
+            let runningTask = running.first { $0.id == id }
+            let isLive = runningTask != nil && runningTask?.isInterrupted != true
+            return DesktopPinnedAssistant(
+                platform: .claude,
+                id: id,
+                title: assistantState.title ?? session?.title ?? "Claude助手",
+                workspacePath: session?.workspacePath,
+                isRunning: isLive,
+                isInBackground: isLive && runningTask?.isInBackground == true,
+                startedAt: isLive ? runningTask?.startedAt : nil,
+                activity: isLive ? runningTask?.activity : nil)
+        }
+        let assistantTasks = assistantID != nil
+            ? DesktopUnreadTaskReader.buildAssistantManagedTasks(
+                assistantState.tasks,
+                sessionHints: assistantState.sessionHints)
+            { targetPlatform, originID in
+                guard targetPlatform == .claude,
+                      let resolvedID = Self.resolveClaudeSessionID(rawID: originID, sessions: sessions),
+                      let s = sessions[resolvedID]
+                else {
+                    return nil
+                }
+                return (resolvedID, s.title, s.workspacePath)
+            }
+            : []
+        let hiddenIDs: Set<String> = assistantID.map { [$0] } ?? []
         let watchedPaths = Set(watchedTranscripts.values.map(\.path))
         self.transcripts.watch(watchedPaths)
         self.backgroundTasks.forget(except: watchedPaths)
@@ -561,12 +684,15 @@ final class ClaudeDesktopTaskSource: DesktopPlatformTaskSource, @unchecked Senda
         self.runningIDs = Set(running.map(\.id))
         self.backgroundIDs = Set(running.filter(\.isInBackground).map(\.id))
         self.waiting = waiting
+        self.publishHiddenFromRecent(.claude, hiddenIDs)
+        self.publishPinnedAssistant(.claude, pinnedAssistant)
+        self.publishAssistantTasks(.claude, assistantTasks)
         self.publish(
             .claude,
             self.unreadTasks(ids, waiting: waiting, sessions: sessions),
-            Set(sessions.filter { !$0.value.isArchived }.keys),
+            Set(sessions.filter { !$0.value.isArchived && !hiddenIDs.contains($0.key) }.keys),
             nil)
-        self.publishRunning(.claude, running)
+        self.publishRunning(.claude, running.filter { !hiddenIDs.contains($0.id) })
         self.saveTracker()
         self.scheduleExpiryRecount()
     }
@@ -574,6 +700,10 @@ final class ClaudeDesktopTaskSource: DesktopPlatformTaskSource, @unchecked Senda
     private func recountRunning() {
         guard self.isEnabled else { return }
         let sessions = self.tracker.sessions
+        if self.activeAssistantID != nil {
+            self.recount(sessions: sessions)
+            return
+        }
         let (running, waiting, watchedTranscripts) = self.runningTasks(sessions, now: Date())
         guard self.finishedTurns(
             running: running,

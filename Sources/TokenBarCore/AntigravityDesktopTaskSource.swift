@@ -258,7 +258,9 @@ extension DesktopUnreadTaskReader {
     func antigravityAssistantState(
         reusing cache: inout AntigravityAssistantStateCache?,
         now: Date) -> (
+            provider: TokenPlatform?,
             sessionID: String?,
+            hostSessionID: String?,
             title: String?,
             tasks: [AntigravityRawAssistantTask],
             sessionHints: [String: String],
@@ -276,7 +278,7 @@ extension DesktopUnreadTaskReader {
         }
         guard let url = candidateURL else {
             cache = nil
-            return (nil, nil, [], [:], [], [], [:])
+            return (nil, nil, nil, nil, [], [:], [], [], [:])
         }
         let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
         let modifiedAt = attributes?[.modificationDate] as? Date
@@ -294,7 +296,9 @@ extension DesktopUnreadTaskReader {
                 path: url.path,
                 modifiedAt: modifiedAt,
                 size: size,
+                provider: parsed.provider,
                 sessionID: parsed.sessionID,
+                hostSessionID: parsed.hostSessionID,
                 title: parsed.title,
                 rawTasks: parsed.rawTasks,
                 sessionHints: parsed.sessionHints,
@@ -303,11 +307,13 @@ extension DesktopUnreadTaskReader {
                 legacyCacheNotified: parsed.legacyCacheNotified)
             cache = state
         }
-        let liveTasks = state.sessionID != nil
+        let liveTasks = (state.provider != nil && state.sessionID != nil)
             ? Self.liveAntigravityAssistantTasks(state.rawTasks, now: now)
             : []
         return (
+            state.provider,
             state.sessionID,
+            state.hostSessionID,
             state.title,
             liveTasks,
             state.sessionHints,
@@ -316,8 +322,53 @@ extension DesktopUnreadTaskReader {
             state.legacyCacheNotified)
     }
 
+    static func buildAssistantManagedTasks(
+        _ tasks: [AntigravityRawAssistantTask],
+        sessionHints: [String: String],
+        resolveOrigin: (TokenPlatform, String) -> (id: String, title: String?, workspacePath: String?)?)
+        -> [DesktopAssistantManagedTask]
+    {
+        tasks.map { task in
+            let targetPlatform = TokenPlatform(rawValue: task.provider)
+            let resolvedOrigin = task.originSessionID.flatMap { resolveOrigin(targetPlatform, $0) }
+            let effectiveOriginID = resolvedOrigin?.id ?? task.originSessionID
+            let originTitle = resolvedOrigin?.title
+                ?? task.originSessionID.flatMap { sessionHints["\(task.provider)/\($0)"] }
+            let workspacePath = task.cwd ?? resolvedOrigin?.workspacePath
+            let workspaceName = workspacePath.map { URL(fileURLWithPath: $0).lastPathComponent }
+            let cleanActivity = Self.strippingAssistantPrefix("助手托管 · ", from: task.activity)
+            let customNote = cleanActivity.flatMap { $0 == task.name ? nil : $0 }
+            let detailParts = [customNote, originTitle ?? workspaceName].compactMap { $0 }
+            return DesktopAssistantManagedTask(
+                id: task.id,
+                platform: targetPlatform,
+                originSessionID: effectiveOriginID,
+                originSessionTitle: originTitle,
+                name: task.name,
+                detail: detailParts.isEmpty ? nil : detailParts.joined(separator: " · "),
+                workspacePath: workspacePath,
+                logPath: task.logPath,
+                startedAt: task.startedAt)
+        }
+    }
+
+    static func strippingAssistantPrefix(_ prefix: String, from value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty
+        else {
+            return nil
+        }
+        if trimmed.hasPrefix(prefix) {
+            let rest = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return rest.isEmpty ? nil : rest
+        }
+        return trimmed
+    }
+
     private static func parseAntigravityAssistantState(at url: URL) -> (
+        provider: TokenPlatform?,
         sessionID: String?,
+        hostSessionID: String?,
         title: String?,
         rawTasks: [AntigravityRawAssistantTask],
         sessionHints: [String: String],
@@ -329,21 +380,36 @@ extension DesktopUnreadTaskReader {
               data.count <= 1_024 * 1_024,
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         else {
-            return (nil, nil, [], [:], [], [], [:])
+            return (nil, nil, nil, nil, [], [:], [], [], [:])
         }
+        var assistantProvider: TokenPlatform?
         var sessionID: String?
+        var hostSessionID: String?
         var assistantTitle: String?
         if let assistant = root["assistant"] as? [String: Any],
            (assistant["enabled"] as? Bool) == true
         {
-            let provider = (assistant["provider"] as? String)?
+            let rawProvider = (assistant["provider"] as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
-            if provider == nil || provider?.isEmpty == true || provider == "antigravity",
+            let parsedPlatform: TokenPlatform? = switch rawProvider {
+            case nil, "", "antigravity":
+                .antigravity
+            case "claude":
+                .claude
+            default:
+                nil
+            }
+            if let parsedPlatform,
                let rawID = (assistant["sessionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                ExternalBackgroundTaskReader.isSafeThreadID(rawID)
             {
+                assistantProvider = parsedPlatform
                 sessionID = rawID
+                let rawHostID = (assistant["hostSessionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let rawHostID, ExternalBackgroundTaskReader.isSafeThreadID(rawHostID) {
+                    hostSessionID = rawHostID
+                }
                 assistantTitle = (assistant["title"] as? String).flatMap(DesktopUnreadTurnReader.flattened)
             }
         }
@@ -391,7 +457,7 @@ extension DesktopUnreadTaskReader {
         }
 
         var rawTasks: [AntigravityRawAssistantTask] = []
-        if sessionID != nil, let backgroundTasks = root["backgroundTasks"] as? [String: Any] {
+        if assistantProvider != nil, sessionID != nil, let backgroundTasks = root["backgroundTasks"] as? [String: Any] {
             for (fallbackID, value) in backgroundTasks {
                 guard let item = value as? [String: Any] else { continue }
                 let status = (item["status"] as? String)?
@@ -439,7 +505,9 @@ extension DesktopUnreadTaskReader {
             }
         }
         return (
+            assistantProvider,
             sessionID,
+            hostSessionID,
             assistantTitle,
             rawTasks,
             sessionHints,
@@ -1475,7 +1543,9 @@ struct AntigravityAssistantStateCache: Equatable, Sendable {
     let path: String
     let modifiedAt: Date?
     let size: UInt64?
+    let provider: TokenPlatform?
     let sessionID: String?
+    let hostSessionID: String?
     let title: String?
     let rawTasks: [AntigravityRawAssistantTask]
     let sessionHints: [String: String]
@@ -1545,8 +1615,8 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
         publish: @escaping DesktopPlatformPublish,
         publishRunning: @escaping DesktopPlatformPublishRunning,
         publishHiddenFromRecent: @escaping DesktopPlatformPublishHidden = { _, _ in },
-        publishPinnedAssistant: @escaping DesktopPlatformPublishPinnedAssistant = { _ in },
-        publishAssistantTasks: @escaping DesktopPlatformPublishAssistantTasks = { _ in },
+        publishPinnedAssistant: @escaping DesktopPlatformPublishPinnedAssistant = { _, _ in },
+        publishAssistantTasks: @escaping DesktopPlatformPublishAssistantTasks = { _, _ in },
         publishCacheExpiryAlerts: @escaping DesktopPlatformPublishCacheExpiry = { _ in })
     {
         self.queue = queue
@@ -1583,8 +1653,8 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
         self.activities.forget(except: [])
         self.assistantCache = nil
         self.activeAssistantID = nil
-        self.publishPinnedAssistant(nil)
-        self.publishAssistantTasks([])
+        self.publishPinnedAssistant(.antigravity, nil)
+        self.publishAssistantTasks(.antigravity, [])
         self.runningIDs = []
         self.backgroundIDs = []
         self.waiting = [:]
@@ -1804,7 +1874,7 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
             }
         }
         let assistantState = self.reader.antigravityAssistantState(reusing: &self.assistantCache, now: now)
-        let assistantID = assistantState.sessionID
+        let assistantID = assistantState.provider == .antigravity ? assistantState.sessionID : nil
         if assistantID != self.activeAssistantID {
             NSLog(
                 "[DesktopTasks] Antigravity assistant session changed: previous=%@ current=%@",
@@ -1833,29 +1903,15 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
                 startedAt: isLive ? runningTask?.startedAt : nil,
                 activity: isLive ? runningTask?.activity : nil)
         }
-        let assistantTasks = assistantState.tasks.map { task -> DesktopAssistantManagedTask in
-            let targetPlatform = TokenPlatform(rawValue: task.provider)
-            let originSession = targetPlatform == .antigravity
-                ? task.originSessionID.flatMap { sessions[$0] }
-                : nil
-            let originTitle = originSession?.title
-                ?? task.originSessionID.flatMap { assistantState.sessionHints["\(task.provider)/\($0)"] }
-            let workspacePath = task.cwd ?? originSession?.workspacePath
-            let workspaceName = workspacePath.map { URL(fileURLWithPath: $0).lastPathComponent }
-            let cleanActivity = Self.strippingPrefix("助手托管 · ", from: task.activity)
-            let customNote = cleanActivity.flatMap { $0 == task.name ? nil : $0 }
-            let detailParts = [customNote, originTitle ?? workspaceName].compactMap { $0 }
-            return DesktopAssistantManagedTask(
-                id: task.id,
-                platform: targetPlatform,
-                originSessionID: task.originSessionID,
-                originSessionTitle: originTitle,
-                name: task.name,
-                detail: detailParts.isEmpty ? nil : detailParts.joined(separator: " · "),
-                workspacePath: workspacePath,
-                logPath: task.logPath,
-                startedAt: task.startedAt)
-        }
+        let assistantTasks = assistantID != nil
+            ? DesktopUnreadTaskReader.buildAssistantManagedTasks(
+                assistantState.tasks,
+                sessionHints: assistantState.sessionHints)
+            { targetPlatform, originID in
+                guard targetPlatform == .antigravity, let s = sessions[originID] else { return nil }
+                return (originID, s.title, s.workspacePath)
+            }
+            : []
         let hiddenIDs: Set<String> = assistantID.map { [$0] } ?? []
         let watchedPaths = Set(watchedTranscripts.values.map(\.path))
         self.transcripts.watch(watchedPaths)
@@ -1864,8 +1920,8 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
         self.backgroundIDs = Set(running.filter(\.isInBackground).map(\.id))
         self.waiting = waiting
         self.publishHiddenFromRecent(.antigravity, hiddenIDs)
-        self.publishPinnedAssistant(pinnedAssistant)
-        self.publishAssistantTasks(assistantTasks)
+        self.publishPinnedAssistant(.antigravity, pinnedAssistant)
+        self.publishAssistantTasks(.antigravity, assistantTasks)
         self.publish(
             .antigravity,
             self.unreadTasks(unreadIDs, waiting: waiting, sessions: sessions),
@@ -2142,16 +2198,7 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
     }
 
     private static func strippingPrefix(_ prefix: String, from value: String?) -> String? {
-        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !trimmed.isEmpty
-        else {
-            return nil
-        }
-        if trimmed.hasPrefix(prefix) {
-            let rest = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-            return rest.isEmpty ? nil : rest
-        }
-        return trimmed
+        DesktopUnreadTaskReader.strippingAssistantPrefix(prefix, from: value)
     }
 
     private func unreadTasks(
