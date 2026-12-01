@@ -109,6 +109,7 @@ struct UnreadWidgetSnapshot: Equatable, Sendable {
         let startedAt: Date?
         let activity: String?
         let unreadNotice: String?
+        let lastPatrolLabel: String?
 
         var id: String {
             "\(self.platform)/\(self.taskID)"
@@ -123,7 +124,8 @@ struct UnreadWidgetSnapshot: Equatable, Sendable {
             isInBackground: Bool = false,
             startedAt: Date? = nil,
             activity: String? = nil,
-            unreadNotice: String? = nil)
+            unreadNotice: String? = nil,
+            lastPatrolLabel: String? = nil)
         {
             self.platform = platform
             self.taskID = taskID
@@ -134,6 +136,7 @@ struct UnreadWidgetSnapshot: Equatable, Sendable {
             self.startedAt = startedAt
             self.activity = activity
             self.unreadNotice = unreadNotice
+            self.lastPatrolLabel = lastPatrolLabel
         }
     }
 

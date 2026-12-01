@@ -774,6 +774,12 @@ private struct PinnedAssistantRow: View {
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                    } else if let patrolLabel = self.assistant.lastPatrolLabel {
+                        Text("· \(patrolLabel)")
+                            .font(CardFont.sans(11))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                 }
                 Spacer(minLength: 4)

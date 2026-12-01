@@ -266,7 +266,8 @@ final class UnreadWidgetPublisher {
                 isInBackground: assistant.isInBackground,
                 startedAt: assistant.startedAt,
                 activity: assistant.activity,
-                unreadNotice: assistant.unreadNotice)
+                unreadNotice: assistant.unreadNotice,
+                lastPatrolLabel: assistant.lastPatrolLabel)
         } else {
             nil
         }
@@ -298,13 +299,29 @@ final class UnreadWidgetPublisher {
             active
                 .filter(\.blocksTurnCompletion)
                 .map { "\($0.platform.rawValue)/\($0.id)" })
-        let tasks = unread
+        var tasks = unread
             .filter { task in
                 let key = "\(task.platform.rawValue)/\(task.id)"
                 guard key != assistantKey else { return false }
                 return task.askQuestion != nil || !activeRunningIDs.contains(key)
             }
-            .sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
+        if let assistant = unreadTasks.pinnedAssistant,
+           platforms.contains(assistant.platform),
+           !assistant.isRunning,
+           let noticeTitle = assistant.unreadNotice
+        {
+            tasks.append(DesktopUnreadTask(
+                platform: assistant.platform,
+                id: assistant.id,
+                title: "\(assistant.title) · \(noticeTitle)",
+                prompt: nil,
+                reply: assistant.unreadDetail ?? noticeTitle,
+                askQuestion: nil,
+                turnDuration: nil,
+                workspacePath: assistant.workspacePath,
+                updatedAt: assistant.unreadNoticeAt ?? Date()))
+        }
+        tasks.sort { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
         let unreadKeys = Set(tasks.map { "\($0.platform.rawValue)/\($0.id)" })
         let background = active.filter {
             $0.isInBackground && !unreadKeys.contains("\($0.platform.rawValue)/\($0.id)")

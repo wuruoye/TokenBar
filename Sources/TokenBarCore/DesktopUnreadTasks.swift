@@ -56,7 +56,9 @@ public struct DesktopPinnedAssistant: Equatable, Sendable {
     public let startedAt: Date?
     public let activity: String?
     public let unreadNotice: String?
+    public let unreadDetail: String?
     public let unreadNoticeAt: Date?
+    public let lastPatrolLabel: String?
 
     public init(
         platform: TokenPlatform = .antigravity,
@@ -68,7 +70,9 @@ public struct DesktopPinnedAssistant: Equatable, Sendable {
         startedAt: Date? = nil,
         activity: String? = nil,
         unreadNotice: String? = nil,
-        unreadNoticeAt: Date? = nil)
+        unreadDetail: String? = nil,
+        unreadNoticeAt: Date? = nil,
+        lastPatrolLabel: String? = nil)
     {
         self.platform = platform
         self.id = id
@@ -79,7 +83,9 @@ public struct DesktopPinnedAssistant: Equatable, Sendable {
         self.startedAt = startedAt
         self.activity = activity
         self.unreadNotice = unreadNotice
+        self.unreadDetail = unreadDetail
         self.unreadNoticeAt = unreadNoticeAt
+        self.lastPatrolLabel = lastPatrolLabel
     }
 }
 
@@ -310,6 +316,15 @@ public final class DesktopUnreadTaskMonitor {
         if isClaudeActive != self.isClaudeActive {
             self.isClaudeActive = isClaudeActive
             self.watcher?.setAppActive(isClaudeActive, for: .claude)
+            if isClaudeActive,
+               let assistant = self.pinnedAssistantsByPlatform[.claude],
+               let noticeAt = assistant.unreadNoticeAt,
+               now > noticeAt.addingTimeInterval(2),
+               self.reader.claudeShownSession() == .session(assistant.id)
+            {
+                self.openedAssistantAt[.claude] = max(now, noticeAt)
+                self.recomputePinnedAssistant()
+            }
         }
         let isAntigravityActive = matched == .antigravity
         if isAntigravityActive != self.isAntigravityActive {
@@ -509,7 +524,9 @@ public final class DesktopUnreadTaskMonitor {
                 startedAt: assistant.startedAt,
                 activity: assistant.activity,
                 unreadNotice: nil,
-                unreadNoticeAt: nil)
+                unreadDetail: nil,
+                unreadNoticeAt: nil,
+                lastPatrolLabel: assistant.lastPatrolLabel)
         }
         let nextTasks = activePlatform.flatMap { self.assistantTasksByPlatform[$0] } ?? []
         if self.pinnedAssistant != nextAssistant {

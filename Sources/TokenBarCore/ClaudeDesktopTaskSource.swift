@@ -655,13 +655,23 @@ final class ClaudeDesktopTaskSource: DesktopPlatformTaskSource, @unchecked Senda
             let lastFocusedDate = session.map {
                 Date(timeIntervalSince1970: TimeInterval($0.lastFocusedAt) / 1000.0)
             } ?? .distantPast
-            let currentlyShown = self.isAppActive && self.reader.claudeShownSession() == .session(id)
             let hasUnseenNotice = if let noticeAt = assistantState.pendingNoticeAt,
                                      assistantState.pendingNoticeTitle != nil
             {
-                noticeAt > lastFocusedDate && !currentlyShown
+                noticeAt > lastFocusedDate.addingTimeInterval(1)
             } else {
                 false
+            }
+            let noticeDetail: String? = if hasUnseenNotice {
+                assistantState.pendingNoticeDetail ?? session?.cliSessionID.flatMap {
+                    self.turns.claudeTurn(
+                        cliSessionID: $0,
+                        workspacePath: session?.workspacePath,
+                        activeAt: session?.lastActivityAt,
+                        projectsDirectory: self.reader.claudeProjectsDirectory).reply
+                }
+            } else {
+                nil
             }
             return DesktopPinnedAssistant(
                 platform: .claude,
@@ -673,7 +683,9 @@ final class ClaudeDesktopTaskSource: DesktopPlatformTaskSource, @unchecked Senda
                 startedAt: isLive ? runningTask?.startedAt : nil,
                 activity: isLive ? runningTask?.activity : nil,
                 unreadNotice: hasUnseenNotice ? assistantState.pendingNoticeTitle : nil,
-                unreadNoticeAt: hasUnseenNotice ? assistantState.pendingNoticeAt : nil)
+                unreadDetail: noticeDetail,
+                unreadNoticeAt: hasUnseenNotice ? assistantState.pendingNoticeAt : nil,
+                lastPatrolLabel: DesktopUnreadTaskReader.formatPatrolBadge(assistantState.lastPatrolAt, now: now))
         }
         let assistantTasks = assistantID != nil
             ? DesktopUnreadTaskReader.buildAssistantManagedTasks(
