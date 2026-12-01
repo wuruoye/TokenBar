@@ -672,7 +672,7 @@ public final class DesktopUnreadTaskMonitor {
             .map(\.id)
         let activeRunningIDs = Set(
             (self.running[platform] ?? [])
-                .filter { !$0.isInterrupted }
+                .filter(\.blocksTurnCompletion)
                 .map(\.id))
         let excluded = Set((self.reported[platform] ?? []).map(\.id) + foregroundRunningIDs)
         let held = (self.held[platform] ?? [:]).filter { !excluded.contains($0.key) && opened[$0.key] == nil }

@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const QUIET_LIMIT_MS: i64 = 30 * 60 * 1000;
+const AGY_BG_COMPLETION_HOLD_MS: i64 = 5 * 60 * 1000;
 const STATUS_CHECK_WINDOW_MS: i64 = 6 * 60 * 60 * 1000;
 const NO_ANNOTATION_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const OPEN_SWITCH_LAG_MS: i64 = 10_000;
@@ -99,6 +100,10 @@ pub struct DesktopAssistantTask {
     pub started_at_ms: i64,
 }
 
+fn default_blocks_completion() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopRunningTask {
@@ -113,6 +118,8 @@ pub struct DesktopRunningTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_step: Option<String>,
     pub is_background: bool,
+    #[serde(default = "default_blocks_completion", skip_serializing)]
+    pub blocks_completion: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +190,7 @@ struct AgySession {
     last_modified_ms: Option<i64>,
     last_modified_s: i64,
     last_user_input_ms: Option<i64>,
+    last_user_input_step_index: Option<i64>,
     last_user_view_ms: Option<i64>,
     last_user_view_s: Option<i64>,
     annotation_modified_ms: Option<i64>,
@@ -866,17 +874,26 @@ impl DesktopTaskMonitor {
         });
 
         active.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms).then_with(|| a.id.cmp(&b.id)));
-        let active_keys: HashSet<String> = active.iter().map(|t| task_key(&t.platform, &t.id)).collect();
+        let blocking_keys: HashSet<String> = active
+            .iter()
+            .filter(|t| !t.is_background || t.blocks_completion)
+            .map(|t| task_key(&t.platform, &t.id))
+            .collect();
         let running: Vec<DesktopRunningTask> = active.iter().filter(|t| !t.is_background).cloned().collect();
-        let background: Vec<DesktopRunningTask> = active.iter().filter(|t| t.is_background).cloned().collect();
         let assistant_key = pinned_assistant
             .as_ref()
             .map(|a| task_key(&a.platform, &a.id));
         unread.retain(|t| {
             let key = task_key(&t.platform, &t.id);
-            !active_keys.contains(&key) && assistant_key.as_deref() != Some(key.as_str())
+            !blocking_keys.contains(&key) && assistant_key.as_deref() != Some(key.as_str())
         });
         unread.sort_by(|a, b| b.completed_at_ms.cmp(&a.completed_at_ms).then_with(|| a.id.cmp(&b.id)));
+        let unread_keys: HashSet<String> = unread.iter().map(|t| task_key(&t.platform, &t.id)).collect();
+        let background: Vec<DesktopRunningTask> = active
+            .iter()
+            .filter(|t| t.is_background && !unread_keys.contains(&task_key(&t.platform, &t.id)))
+            .cloned()
+            .collect();
 
         // Drop dismissals that no longer match a reported or held task.
         let live: HashSet<String> = PLATFORMS
@@ -1384,6 +1401,7 @@ impl DesktopTaskMonitor {
         let mut foreground_ids = HashSet::new();
         let mut waiting = HashSet::new();
         let mut next_background_ids = HashSet::new();
+        let mut blocking_background_ids = HashSet::new();
 
         for session in sessions.values() {
             if session.archived || session.killed || !app.running {
@@ -1423,7 +1441,14 @@ impl DesktopTaskMonitor {
                 if session.active_status && turn.waiting {
                     waiting.insert(session.id.clone());
                     if let Some((ext_started, ext_step)) = external_task {
+                        let ext_blocks = !session
+                            .last_user_input_ms
+                            .is_some_and(|u| *ext_started + 1_000 < u)
+                            && now_ms.saturating_sub(*ext_started) < AGY_BG_COMPLETION_HOLD_MS;
                         next_background_ids.insert(session.id.clone());
+                        if ext_blocks {
+                            blocking_background_ids.insert(session.id.clone());
+                        }
                         running.push(DesktopRunningTask {
                             id: session.id.clone(),
                             platform: "antigravity".into(),
@@ -1433,6 +1458,7 @@ impl DesktopTaskMonitor {
                             started_at_ms: *ext_started,
                             current_step: (!ext_step.is_empty()).then(|| ext_step.clone()),
                             is_background: true,
+                            blocks_completion: ext_blocks,
                         });
                     }
                     continue;
@@ -1467,6 +1493,7 @@ impl DesktopTaskMonitor {
                         .unwrap_or(now_ms),
                     current_step,
                     is_background: false,
+                    blocks_completion: true,
                 });
                 continue;
             }
@@ -1486,25 +1513,42 @@ impl DesktopTaskMonitor {
                     &db_running_steps,
                     session.last_modified_ms,
                     app.launched_at_ms,
+                    session.last_user_input_ms,
+                    session.last_user_input_step_index,
+                    now_ms,
                 )
             };
             if external_task.is_some() || db_background.is_some() {
                 next_background_ids.insert(session.id.clone());
                 let mut started_candidates = Vec::new();
                 let mut parts: Vec<String> = Vec::new();
+                let mut blocks_completion = false;
                 if let Some((ext_started, ext_step)) = external_task {
                     started_candidates.push(*ext_started);
                     if !ext_step.is_empty() {
                         parts.push(ext_step.clone());
                     }
+                    if !session
+                        .last_user_input_ms
+                        .is_some_and(|u| *ext_started + 1_000 < u)
+                        && now_ms.saturating_sub(*ext_started) < AGY_BG_COMPLETION_HOLD_MS
+                    {
+                        blocks_completion = true;
+                    }
                 }
-                if let Some((bg_started, bg_step)) = db_background {
+                if let Some((bg_started, bg_step, bg_blocks)) = db_background {
                     started_candidates.push(bg_started);
                     if let Some(bg_step) = bg_step {
                         if !parts.contains(&bg_step) {
                             parts.push(bg_step);
                         }
                     }
+                    if bg_blocks {
+                        blocks_completion = true;
+                    }
+                }
+                if blocks_completion {
+                    blocking_background_ids.insert(session.id.clone());
                 }
                 running.push(DesktopRunningTask {
                     id: session.id.clone(),
@@ -1520,13 +1564,14 @@ impl DesktopTaskMonitor {
                         .unwrap_or(now_ms),
                     current_step: (!parts.is_empty()).then(|| parts.join(" · ")),
                     is_background: true,
+                    blocks_completion,
                 });
             }
         }
         self.agy_background_ids = next_background_ids;
 
         let active_running_ids: HashSet<String> = foreground_ids
-            .union(&self.agy_background_ids)
+            .union(&blocking_background_ids)
             .cloned()
             .collect();
         let active = self.was_active_since("antigravity", self.previous.generated_at_ms);
@@ -1695,6 +1740,7 @@ impl DesktopTaskMonitor {
         progress.turn
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn agy_background_for_steps(
         &mut self,
         path: &Path,
@@ -1702,7 +1748,10 @@ impl DesktopTaskMonitor {
         db_running_steps: &BTreeMap<i64, Option<i64>>,
         fallback_started_ms: Option<i64>,
         launched_at_ms: Option<i64>,
-    ) -> Option<(i64, Option<String>)> {
+        last_user_input_ms: Option<i64>,
+        last_user_input_step_index: Option<i64>,
+        now_ms: i64,
+    ) -> Option<(i64, Option<String>, bool)> {
         let progress = if len > 0 {
             let known = self
                 .agy_backgrounds
@@ -1724,8 +1773,12 @@ impl DesktopTaskMonitor {
             None
         };
 
+        let turn_start_step = last_user_input_step_index
+            .unwrap_or(0)
+            .max(progress.as_ref().and_then(|p| p.latest_user_step_index).unwrap_or(0));
         let mut min_started: Option<i64> = None;
         let mut activities: Vec<String> = Vec::new();
+        let mut blocks_completion = false;
         for (&step_idx, &db_started_ms) in db_running_steps {
             let step_info = progress.as_ref().and_then(|p| p.steps.get(&step_idx));
             let Some(started_ms) = step_info
@@ -1744,9 +1797,20 @@ impl DesktopTaskMonitor {
                     activities.push(act);
                 }
             }
+            let is_daemon = step_info.is_some_and(|s| s.is_daemon);
+            let from_previous_turn = step_idx < turn_start_step
+                || last_user_input_ms.is_some_and(|u| started_ms + 1_000 < u);
+            let within_hold = now_ms.saturating_sub(started_ms) < AGY_BG_COMPLETION_HOLD_MS;
+            if !is_daemon && !from_previous_turn && within_hold {
+                blocks_completion = true;
+            }
         }
         let started_ms = min_started?;
-        Some((started_ms, (!activities.is_empty()).then(|| activities.join(" · "))))
+        Some((
+            started_ms,
+            (!activities.is_empty()).then(|| activities.join(" · ")),
+            blocks_completion,
+        ))
     }
 
     fn read_agy_running_steps(&self, root: &Path, id: &str) -> BTreeMap<i64, Option<i64>> {
@@ -2134,6 +2198,7 @@ impl DesktopTaskMonitor {
             step_count: i64,
             last_modified_ms: Option<i64>,
             last_user_input_ms: Option<i64>,
+            last_user_input_step_index: Option<i64>,
             workspace_path: Option<String>,
             active_status: bool,
             agent_name: Option<String>,
@@ -2144,7 +2209,7 @@ impl DesktopTaskMonitor {
         }
 
         let sql = format!(
-            "SELECT conversation_id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM conversation_summaries",
+            "SELECT conversation_id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM conversation_summaries",
             col("title"),
             col("preview"),
             col("step_count"),
@@ -2157,6 +2222,7 @@ impl DesktopTaskMonitor {
             col("nesting_depth"),
             col("not_fully_idle"),
             col("killed"),
+            col("last_user_input_step_index"),
         );
         let mut stmt = conn.prepare(&sql).ok()?;
         let rows = stmt
@@ -2175,6 +2241,7 @@ impl DesktopTaskMonitor {
                         .unwrap_or(0)
                 };
                 let status = text(7).unwrap_or_default();
+                let raw_input_step = int(13);
                 Ok(Raw {
                     id: row.get(0)?,
                     title: text(1).as_deref().and_then(flattened),
@@ -2182,6 +2249,7 @@ impl DesktopTaskMonitor {
                     step_count: int(3),
                     last_modified_ms: text(4).as_deref().and_then(parse_timestamp_ms),
                     last_user_input_ms: text(5).as_deref().and_then(parse_timestamp_ms),
+                    last_user_input_step_index: (raw_input_step > 0).then_some(raw_input_step),
                     workspace_path: text(6).as_deref().and_then(parse_first_workspace_uri),
                     active_status: matches!(
                         status.trim(),
@@ -2485,6 +2553,7 @@ impl DesktopTaskMonitor {
                     last_modified_ms: row.last_modified_ms,
                     last_modified_s: row.last_modified_ms.map_or(0, |m| m.div_euclid(1000)),
                     last_user_input_ms: row.last_user_input_ms,
+                    last_user_input_step_index: row.last_user_input_step_index,
                     last_user_view_ms: annotation.as_ref().and_then(|a| a.last_user_view_ms),
                     last_user_view_s: annotation.as_ref().and_then(|a| a.last_user_view_s),
                     annotation_modified_ms: annotation_stamp.map(|s| s.modified_ms),
@@ -2571,6 +2640,7 @@ impl DesktopTaskMonitor {
                         started_at_ms: state.started_at_ms.unwrap_or(thread.updated_at_ms),
                         current_step: state.activity.clone(),
                         is_background: false,
+                        blocks_completion: true,
                     });
                     continue;
                 }
@@ -2930,6 +3000,7 @@ struct AgyBackgroundStep {
     started_ms: Option<i64>,
     call_activity: Option<String>,
     fallback_activity: Option<String>,
+    is_daemon: bool,
 }
 
 impl AgyBackgroundStep {
@@ -2946,6 +3017,7 @@ impl AgyBackgroundStep {
 struct AgyBackgroundProgress {
     offset: u64,
     steps: HashMap<i64, AgyBackgroundStep>,
+    latest_user_step_index: Option<i64>,
 }
 
 impl HasOffset for AgyBackgroundProgress {
@@ -2956,12 +3028,13 @@ impl HasOffset for AgyBackgroundProgress {
 
 impl AgyBackgroundProgress {
     fn apply(&mut self, line: &str) {
+        let is_user_input = line.contains("\"USER_INPUT\"") && line.contains("\"USER_EXPLICIT\"");
         let is_bg_generic = line.contains("Tool is running as a background task");
         let is_bg_call = line.contains("\"PLANNER_RESPONSE\"")
             && (line.contains("\"run_command\"")
                 || line.contains("\"schedule\"")
                 || line.contains("\"run_workflow\""));
-        if !(is_bg_generic || is_bg_call) {
+        if !(is_user_input || is_bg_generic || is_bg_call) {
             return;
         }
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
@@ -2972,6 +3045,14 @@ impl AgyBackgroundProgress {
             .and_then(Value::as_str)
             .and_then(parse_timestamp_ms);
         match entry.get("type").and_then(Value::as_str) {
+            Some("USER_INPUT") if entry.get("source").and_then(Value::as_str) == Some("USER_EXPLICIT") => {
+                if antigravity_human_text(entry.get("content").and_then(Value::as_str)).is_some() {
+                    if let Some(step_idx) = entry.get("step_index").and_then(Value::as_i64) {
+                        self.latest_user_step_index =
+                            Some(self.latest_user_step_index.map_or(step_idx, |cur| cur.max(step_idx)));
+                    }
+                }
+            }
             Some("PLANNER_RESPONSE") if entry.get("source").and_then(Value::as_str) == Some("MODEL") => {
                 let Some(resp_idx) = entry.get("step_index").and_then(Value::as_i64) else {
                     return;
@@ -2983,10 +3064,11 @@ impl AgyBackgroundProgress {
                     .flatten()
                     .enumerate()
                 {
-                    if let Some(activity) = agy_background_call_activity(call) {
+                    if let Some((activity, is_daemon)) = agy_background_call_info(call) {
                         let step_idx = resp_idx + (offset as i64) + 1;
                         let slot = self.steps.entry(step_idx).or_default();
                         slot.call_activity = Some(activity);
+                        slot.is_daemon = is_daemon;
                         if slot.started_ms.is_none() {
                             slot.started_ms = ts;
                         }
@@ -3029,7 +3111,7 @@ impl AgyBackgroundProgress {
     }
 }
 
-fn agy_background_call_activity(call: &Value) -> Option<String> {
+fn agy_background_call_info(call: &Value) -> Option<(String, bool)> {
     let name = call.get("name").and_then(Value::as_str)?;
     let args = call_args(call);
     match name {
@@ -3043,32 +3125,37 @@ fn agy_background_call_activity(call: &Value) -> Option<String> {
                     .and_then(|v| v.lines().next().and_then(flattened))
             };
             if is_daemon {
-                Some(match summary.or_else(command) {
+                let label = match summary.or_else(command) {
                     Some(label) => format!("Daemon · {label}"),
                     None => "Daemon".to_string(),
-                })
+                };
+                Some((label, true))
             } else {
-                summary.or_else(|| command().map(|cmd| format!("Run {cmd}")))
+                summary
+                    .or_else(|| command().map(|cmd| format!("Run {cmd}")))
+                    .map(|act| (act, false))
             }
         }
         "schedule" => {
+            let is_daemon = arg_bool(args.and_then(|a| a.get("IsDaemon")));
             let cron = arg_string(args, "CronExpression")
                 .as_deref()
                 .and_then(flattened);
             let prompt = arg_string(args, "Prompt").as_deref().and_then(flattened);
-            if cron.is_some() {
-                Some(match prompt.or(cron) {
+            let label = if cron.is_some() {
+                match prompt.or(cron) {
                     Some(detail) => format!("Cron · {detail}"),
                     None => "Cron".to_string(),
-                })
+                }
             } else {
-                Some(match prompt {
+                match prompt {
                     Some(detail) => format!("Timer · {detail}"),
                     None => "Timer".to_string(),
-                })
-            }
+                }
+            };
+            Some((label, is_daemon))
         }
-        "run_workflow" => antigravity_tool_activity(call),
+        "run_workflow" => antigravity_tool_activity(call).map(|act| (act, false)),
         _ => None,
     }
 }
@@ -5075,6 +5162,8 @@ mod tests {
         let mut monitor = DesktopTaskMonitor::new(None);
         monitor.set_app_state("antigravity", true, Some(1_794_480_000_000));
 
+        // At ~2m 38s (< 5 min): non-daemon steps (12, 13, 14) still block `unread` ("done"),
+        // keeping the session in `background`.
         let snap = monitor.poll(&codex_dir, &dir, now_ms);
         assert!(snap.running.is_empty());
         assert!(snap.unread.is_empty());
@@ -5085,28 +5174,91 @@ mod tests {
             Some("Daemon · Dev server startup · Build preview · Timer · Check preview · Cron · Sync status")
         );
 
-        // Non-daemon tasks finish (`status = 3`), leaving only the `IsDaemon: true` step (`not_fully_idle = 0`).
-        // Touch mtime via a step update and advance time past the 6h window to verify `agy_background_ids` retention.
+        // Once ordinary background steps run for >= 5 minutes (latest started at `12:29:54Z` = `1_794_486_594_000`),
+        // they stop blocking completion and let the session enter `unread` ("done") without duplicating in `background`.
+        let snap_timeout = monitor.poll(&codex_dir, &dir, 1_794_486_594_000 + AGY_BG_COMPLETION_HOLD_MS);
+        assert_eq!(
+            snap_timeout.unread.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["root-bg"]
+        );
+        assert!(snap_timeout.background.is_empty());
+
+        // Non-daemon tasks finish (`status = 3`), leaving only the `IsDaemon: true` step (`idx = 11`).
+        // Opening/reading the completed turn clears `unread`, while the live daemon remains visible in
+        // `background` even past the 6h `last_modified_time` window.
         conv_db
             .execute("UPDATE steps SET status = 3 WHERE idx IN (12, 13, 14)", [])
             .unwrap();
-        let snap_daemon = monitor.poll(&codex_dir, &dir, now_ms + 7 * 60 * 60 * 1000);
+        let late_ms = now_ms + 7 * 60 * 60 * 1000;
+        monitor.mark_opened("antigravity", "root-bg", late_ms);
+        let snap_daemon = monitor.poll(&codex_dir, &dir, late_ms + 1_000);
+        assert!(snap_daemon.unread.is_empty());
         assert_eq!(snap_daemon.background.len(), 1);
         assert_eq!(
             snap_daemon.background[0].current_step.as_deref(),
             Some("Daemon · Dev server startup")
         );
 
-        // Final background step finishes (`status = 3`) -> background clears and session now enters `unread` ("done").
+        // If a new turn runs and finishes with ONLY `IsDaemon: true` or a previous-turn step (`idx < last_user_input_step_index`)
+        // active in the background, it enters `unread` ("done") immediately (0s, without waiting 5 minutes).
         conv_db
-            .execute("UPDATE steps SET status = 3 WHERE idx = 11", [])
+            .execute("INSERT INTO steps (idx, status) VALUES (18, 2)", [])
             .unwrap();
-        let snap_cleared = monitor.poll(&codex_dir, &dir, now_ms + 7 * 60 * 60 * 1000 + 1_000);
-        assert!(snap_cleared.background.is_empty());
+        let mut extra_lines = String::new();
+        extra_lines.push_str(&format!(
+            "{}\n{}\n{}\n",
+            serde_json::json!({
+                "step_index": 17,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "created_at": "2026-11-12T19:40:00Z",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"python3 watch.py\"", "toolSummary": "\"Slot watcher\""}}]
+            }),
+            serde_json::json!({
+                "step_index": 18,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "RUNNING",
+                "created_at": "2026-11-12T19:40:01Z",
+                "content": "Tool is running as a background task with task id: root-bg/task-18\nTask Description: python3 watch.py"
+            }),
+            serde_json::json!({
+                "step_index": 20,
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "created_at": "2026-11-12T19:41:00Z",
+                "content": "<USER_REQUEST>改一下看板位置</USER_REQUEST>"
+            }),
+        ));
+        let mut tf = fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("brain/root-bg/.system_generated/logs/transcript.jsonl"))
+            .unwrap();
+        std::io::Write::write_all(&mut tf, extra_lines.as_bytes()).unwrap();
+        drop(tf);
+        let summary_conn = Connection::open(dir.join("conversation_summaries.db")).unwrap();
+        summary_conn
+            .execute(
+                "UPDATE conversation_summaries SET last_modified_time = '2026-11-12 19:41:30+00:00', last_user_input_time = '2026-11-12 19:41:00+00:00'",
+                [],
+            )
+            .unwrap();
+        drop(summary_conn);
+        // Only 90s after step 18 started (< 5 min), but step 18 < step 20 (`USER_EXPLICIT`), so Turn 20 enters `unread` immediately!
+        let snap_prev_turn = monitor.poll(&codex_dir, &dir, 1_794_512_491_000);
         assert_eq!(
-            snap_cleared.unread.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            snap_prev_turn.unread.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
             vec!["root-bg"]
         );
+
+        // Final background steps finish (`status = 3`) -> once opened/read, `background` is also empty.
+        conv_db
+            .execute("UPDATE steps SET status = 3 WHERE idx IN (11, 18)", [])
+            .unwrap();
+        monitor.mark_opened("antigravity", "root-bg", 1_794_512_500_000);
+        let snap_cleared = monitor.poll(&codex_dir, &dir, 1_794_512_501_000);
+        assert!(snap_cleared.background.is_empty());
+        assert!(snap_cleared.unread.is_empty());
 
         drop(conv_db);
         let _ = fs::remove_dir_all(&dir);

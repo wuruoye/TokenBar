@@ -15,6 +15,13 @@ public struct DesktopRunningTask: Equatable, Identifiable, Sendable {
     public let isInBackground: Bool
     /// A background process disappeared without reporting its result.
     public let isInterrupted: Bool
+    /// Whether this background task still suppresses the session from entering
+    /// `Done` (`unread`), such as a short mid-turn command under 5 minutes.
+    public let blocksCompletion: Bool
+
+    public var blocksTurnCompletion: Bool {
+        !self.isInterrupted && (!self.isInBackground || self.blocksCompletion)
+    }
 
     public init(
         platform: TokenPlatform,
@@ -23,7 +30,8 @@ public struct DesktopRunningTask: Equatable, Identifiable, Sendable {
         startedAt: Date?,
         activity: String? = nil,
         isInBackground: Bool = false,
-        isInterrupted: Bool = false)
+        isInterrupted: Bool = false,
+        blocksCompletion: Bool = true)
     {
         self.platform = platform
         self.id = id
@@ -32,6 +40,7 @@ public struct DesktopRunningTask: Equatable, Identifiable, Sendable {
         self.activity = activity
         self.isInBackground = isInBackground
         self.isInterrupted = isInterrupted
+        self.blocksCompletion = blocksCompletion
     }
 }
 
@@ -39,6 +48,10 @@ public struct DesktopRunningTask: Equatable, Identifiable, Sendable {
 /// most likely quit mid-turn.
 enum DesktopRunningTaskLiveness {
     static let quietLimit: TimeInterval = 30 * 60
+    /// Ordinary current-turn Antigravity background steps suppress `Done` for up
+    /// to 5 minutes while waiting for reactive wakeup, then let the session
+    /// surface as `Done`.
+    static let backgroundCompletionHoldLimit: TimeInterval = 5 * 60
 }
 
 /// Follows each Codex rollout's turn events and the progress notes a running
@@ -653,12 +666,14 @@ final class AntigravityActivityReader {
     private struct BackgroundStep {
         var startedAt: Date?
         var activity: String?
+        var isDaemon = false
     }
 
     private struct BackgroundProgress {
         var initialOffset: UInt64
         var offset: UInt64
         var steps: [Int: BackgroundStep] = [:]
+        var latestUserStepIndex: Int?
     }
 
     private enum Entry {
@@ -668,6 +683,7 @@ final class AntigravityActivityReader {
 
     private static let markers = ["\"USER_INPUT\"", "\"PLANNER_RESPONSE\""].map { Data($0.utf8) }
     private static let backgroundMarkers = [
+        "\"USER_INPUT\"",
         "\"PLANNER_RESPONSE\"",
         "Tool is running as a background task",
     ].map { Data($0.utf8) }
@@ -705,7 +721,15 @@ final class AntigravityActivityReader {
         in url: URL,
         size: UInt64,
         activeStepIndices: Set<Int>,
-        after cutoff: Date) -> (startedAt: Date, activity: String?)?
+        after cutoff: Date,
+        lastUserInputAt: Date? = nil,
+        lastUserInputStepIndex: Int? = nil,
+        now: Date = Date()) -> (
+            startedAt: Date,
+            activity: String?,
+            blocksCompletion: Bool,
+            nextReleaseAt: Date?
+        )?
     {
         guard !activeStepIndices.isEmpty else { return nil }
         let defaultStart = size > Self.maximumScannedBytes ? size - Self.maximumScannedBytes : 0
@@ -720,18 +744,36 @@ final class AntigravityActivityReader {
             known = self.advanceBackground(BackgroundProgress(initialOffset: 0, offset: 0), in: url, to: size)
         }
         self.backgroundProgress[url.path] = known
-        let running = activeStepIndices.sorted().compactMap { index -> BackgroundStep? in
+        let turnStartStep = max(lastUserInputStepIndex ?? 0, known.latestUserStepIndex ?? 0)
+        var earliestStartedAt: Date?
+        var activities: [String] = []
+        var blocksCompletion = false
+        var nextReleaseAt: Date?
+        for index in activeStepIndices.sorted() {
             guard let step = known.steps[index],
                   let startedAt = step.startedAt,
                   startedAt > cutoff
             else {
-                return nil
+                continue
             }
-            return step
+            earliestStartedAt = earliestStartedAt.map { min($0, startedAt) } ?? startedAt
+            if let act = step.activity, !activities.contains(act) {
+                activities.append(act)
+            }
+            let isPreviousTurn = index < turnStartStep
+                || (lastUserInputAt.map { startedAt.addingTimeInterval(1) < $0 } ?? false)
+            let releaseAt = startedAt.addingTimeInterval(DesktopRunningTaskLiveness.backgroundCompletionHoldLimit)
+            if !step.isDaemon, !isPreviousTurn, now < releaseAt {
+                blocksCompletion = true
+                nextReleaseAt = nextReleaseAt.map { min($0, releaseAt) } ?? releaseAt
+            }
         }
-        guard let startedAt = running.compactMap(\.startedAt).min() else { return nil }
-        let activities = running.compactMap(\.activity)
-        return (startedAt, activities.isEmpty ? nil : activities.joined(separator: " · "))
+        guard let startedAt = earliestStartedAt else { return nil }
+        return (
+            startedAt,
+            activities.isEmpty ? nil : activities.joined(separator: " · "),
+            blocksCompletion,
+            nextReleaseAt)
     }
 
     func forget(except paths: Set<String>) {
@@ -796,15 +838,23 @@ final class AntigravityActivityReader {
             return
         }
         switch object["type"] as? String {
+        case "USER_INPUT" where object["source"] as? String == "USER_EXPLICIT":
+            guard DesktopUnreadTurnReader.antigravityHumanText(object["content"] as? String) != nil,
+                  let stepIdx = Self.stepIndex(of: object)
+            else {
+                return
+            }
+            progress.latestUserStepIndex = max(progress.latestUserStepIndex ?? 0, stepIdx)
         case "PLANNER_RESPONSE" where object["source"] as? String == "MODEL":
             guard let baseIndex = Self.stepIndex(of: object) else { return }
             let responseAt = DesktopUnreadTurnReader.antigravityTimestamp(object)
             let calls = object["tool_calls"] as? [[String: Any]] ?? []
             for (offset, call) in calls.enumerated() {
-                guard let activity = Self.backgroundCallActivity(call) else { continue }
+                guard let info = Self.backgroundCallInfo(call) else { continue }
                 let stepIdx = baseIndex + offset + 1
                 var step = progress.steps[stepIdx] ?? BackgroundStep()
-                step.activity = activity
+                step.activity = info.activity
+                step.isDaemon = info.isDaemon
                 if step.startedAt == nil {
                     step.startedAt = responseAt
                 }
@@ -846,7 +896,7 @@ final class AntigravityActivityReader {
         return nil
     }
 
-    private static func backgroundCallActivity(_ call: [String: Any]) -> String? {
+    private static func backgroundCallInfo(_ call: [String: Any]) -> (activity: String, isDaemon: Bool)? {
         let name = call["name"] as? String ?? ""
         let args = (call["args"] as? [String: Any])
             ?? (call["arguments"] as? [String: Any])
@@ -864,26 +914,29 @@ final class AntigravityActivityReader {
                 .flatMap { DesktopUnreadTurnReader.flattened(String($0)) }
             if isDaemon {
                 if let label = summary ?? commandLine {
-                    return "Daemon · \(label)"
+                    return ("Daemon · \(label)", true)
                 }
-                return "Daemon"
+                return ("Daemon", true)
             }
             if let summary {
-                return summary
+                return (summary, false)
             }
             if let commandLine {
-                return "Run \(commandLine)"
+                return ("Run \(commandLine)", false)
             }
-            return "Run command"
+            return ("Run command", false)
         case "schedule":
+            let isDaemon = (DesktopUnreadTurnReader.antigravityArgumentValue(args["IsDaemon"]) as? Bool) == true
             let cron = DesktopUnreadTurnReader.antigravityArgumentString(args, "CronExpression")
                 .flatMap(DesktopUnreadTurnReader.flattened)
             let prompt = DesktopUnreadTurnReader.antigravityArgumentString(args, "Prompt")
                 .flatMap(DesktopUnreadTurnReader.flattened)
             if let cron {
-                return prompt.map { "Cron · \($0)" } ?? "Cron · \(cron)"
+                return (prompt.map { "Cron · \($0)" } ?? "Cron · \(cron)", isDaemon)
             }
-            return prompt.map { "Timer · \($0)" } ?? "Timer"
+            return (prompt.map { "Timer · \($0)" } ?? "Timer", isDaemon)
+        case "run_workflow":
+            return (DesktopUnreadTurnReader.antigravityToolActivity(call) ?? "Run workflow", false)
         default:
             return nil
         }

@@ -294,10 +294,9 @@ final class UnreadWidgetPublisher {
             .filter { "\($0.platform.rawValue)/\($0.id)" != assistantKey }
             .sorted { ($0.startedAt ?? .distantPast) > ($1.startedAt ?? .distantPast) }
         let running = active.filter { !$0.isInBackground }
-        let background = active.filter(\.isInBackground)
         let activeRunningIDs = Set(
             active
-                .filter { !$0.isInterrupted }
+                .filter(\.blocksTurnCompletion)
                 .map { "\($0.platform.rawValue)/\($0.id)" })
         let tasks = unread
             .filter { task in
@@ -306,6 +305,10 @@ final class UnreadWidgetPublisher {
                 return task.askQuestion != nil || !activeRunningIDs.contains(key)
             }
             .sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
+        let unreadKeys = Set(tasks.map { "\($0.platform.rawValue)/\($0.id)" })
+        let background = active.filter {
+            $0.isInBackground && !unreadKeys.contains("\($0.platform.rawValue)/\($0.id)")
+        }
         return UnreadWidgetSnapshot(
             platforms: platforms.map { platform in
                 UnreadWidgetSnapshot.Platform(

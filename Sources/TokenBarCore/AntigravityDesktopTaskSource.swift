@@ -65,6 +65,7 @@ struct AntigravitySessionSnapshot: Equatable, Sendable {
     let lastModifiedAt: Date?
     let lastModifiedSeconds: Int64
     let lastUserInputAt: Date?
+    var lastUserInputStepIndex: Int? = nil
     let lastUserViewAt: Date?
     let lastUserViewSeconds: Int64?
     var lastUserViewMillis: Int64? = nil
@@ -653,7 +654,8 @@ extension DesktopUnreadTaskReader {
                    \(column("last_user_input_time")), \(column("workspace_uris")),
                    \(column("status")), \(column("agent_name")),
                    \(column("parent_conversation_id")), \(column("nesting_depth")),
-                   \(column("not_fully_idle")), \(column("killed"))
+                   \(column("not_fully_idle")), \(column("killed")),
+                   \(column("last_user_input_step_index"))
             FROM conversation_summaries
             """
         var statement: OpaquePointer?
@@ -669,6 +671,7 @@ extension DesktopUnreadTaskReader {
             let stepCount: Int
             let lastModifiedAt: Date?
             let lastUserInputAt: Date?
+            let lastUserInputStepIndex: Int?
             let workspacePath: String?
             let hasActiveRunStatus: Bool
             let agentName: String?
@@ -688,6 +691,7 @@ extension DesktopUnreadTaskReader {
             default:
                 false
             }
+            let rawInputStep = Int(sqlite3_column_int64(statement, 13))
             rows[id] = RawSummary(
                 id: id,
                 title: Self.text(statement, 1).flatMap(DesktopUnreadTurnReader.flattened),
@@ -695,6 +699,7 @@ extension DesktopUnreadTaskReader {
                 stepCount: Int(sqlite3_column_int64(statement, 3)),
                 lastModifiedAt: Self.text(statement, 4).flatMap(Self.antigravitySQLiteDate),
                 lastUserInputAt: Self.text(statement, 5).flatMap(Self.antigravitySQLiteDate),
+                lastUserInputStepIndex: rawInputStep > 0 ? rawInputStep : nil,
                 workspacePath: Self.text(statement, 6).flatMap(Self.antigravityWorkspacePath),
                 hasActiveRunStatus: hasActiveRunStatus,
                 agentName: Self.text(statement, 8).flatMap(DesktopUnreadTurnReader.flattened),
@@ -967,6 +972,7 @@ extension DesktopUnreadTaskReader {
                 lastModifiedAt: row.lastModifiedAt,
                 lastModifiedSeconds: lastModifiedSeconds,
                 lastUserInputAt: row.lastUserInputAt,
+                lastUserInputStepIndex: row.lastUserInputStepIndex,
                 lastUserViewAt: annotation?.lastUserViewAt,
                 lastUserViewSeconds: annotation?.lastUserViewSeconds,
                 lastUserViewMillis: annotation?.lastUserViewMillis,
@@ -1662,6 +1668,7 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
     private var appendRecountScheduled = false
     private var stateRecountScheduled = false
     private var retryScheduled = false
+    private var backgroundReleaseWorkItem: DispatchWorkItem?
 
     private lazy var transcripts = AppendedFileWatcher(queue: self.queue) { [weak self] in
         self?.scheduleAppendRecount()
@@ -1712,6 +1719,8 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
         self.appendRecountScheduled = false
         self.stateRecountScheduled = false
         self.retryScheduled = false
+        self.backgroundReleaseWorkItem?.cancel()
+        self.backgroundReleaseWorkItem = nil
         self.transcripts.watch([])
         self.stateFiles.watch([])
         self.activities.forget(except: [])
@@ -1919,13 +1928,29 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
         }
     }
 
+    private func scheduleBackgroundRelease(at releaseAt: Date?, now: Date) {
+        self.backgroundReleaseWorkItem?.cancel()
+        self.backgroundReleaseWorkItem = nil
+        guard self.isEnabled, let releaseAt else { return }
+        let delay = max(0.1, releaseAt.timeIntervalSince(now) + 0.1)
+        let token = self.generation
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.isEnabled, self.generation == token else { return }
+            self.backgroundReleaseWorkItem = nil
+            self.recountFull()
+        }
+        self.backgroundReleaseWorkItem = item
+        self.queue.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
     private func recount(sessions: [String: AntigravitySessionSnapshot]) {
         let now = Date()
-        let (running, waiting, watchedTranscripts) = self.runningTasks(sessions, now: now)
-        let activeRunningIDs = Set(running.filter { !$0.isInterrupted }.map(\.id))
+        let (running, waiting, watchedTranscripts, nextReleaseAt) = self.runningTasks(sessions, now: now)
+        let blockingRunningIDs = Set(running.filter(\.blocksTurnCompletion).map(\.id))
+        let allActiveRunningIDs = Set(running.filter { !$0.isInterrupted }.map(\.id))
         var unreadIDs = self.tracker.update(
             sessions: sessions,
-            activeRunningIDs: activeRunningIDs,
+            activeRunningIDs: blockingRunningIDs,
             waiting: Set(waiting.keys),
             isAntigravityActive: self.isAppActive,
             now: now)
@@ -2003,11 +2028,12 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
             Set(sessions.filter { !$0.value.isArchived && !hiddenIDs.contains($0.key) }.keys),
             self.tracker.state.focusChanges)
         self.publishRunning(.antigravity, running.filter { !hiddenIDs.contains($0.id) })
+        self.scheduleBackgroundRelease(at: nextReleaseAt, now: now)
         self.saveTracker()
         if self.isCacheExpiryEnabled {
             let alerts = self.cacheExpiry.scanIfDue(
                 sessions: sessions,
-                activeRunningIDs: activeRunningIDs,
+                activeRunningIDs: allActiveRunningIDs,
                 unreadIDs: unreadIDs,
                 waitingIDs: Set(waiting.keys),
                 shownSessionID: self.tracker.state.shownSessionID,
@@ -2027,10 +2053,20 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
 
     private func runningTasks(
         _ sessions: [String: AntigravitySessionSnapshot],
-        now: Date) -> (tasks: [DesktopRunningTask], waiting: [String: String], transcripts: [String: URL])
+        now: Date) -> (
+            tasks: [DesktopRunningTask],
+            waiting: [String: String],
+            transcripts: [String: URL],
+            nextReleaseAt: Date?
+        )
     {
         var waiting: [String: String] = [:]
         var watchedTranscripts: [String: URL] = [:]
+        var nextReleaseAt: Date?
+        func recordRelease(_ candidate: Date?) {
+            guard let candidate else { return }
+            nextReleaseAt = nextReleaseAt.map { min($0, candidate) } ?? candidate
+        }
         let externalBackground = ExternalBackgroundTaskReader(directory: self.reader.backgroundTasksDirectory)
             .tasks(platform: TokenPlatform.antigravity.rawValue, now: now)
         self.launch = self.reader.antigravityLaunch(reusing: self.launch)
@@ -2039,17 +2075,27 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
 
         let tasks = sessions.compactMap { id, session -> DesktopRunningTask? in
             guard !session.isArchived else { return nil }
-            let externalTask = externalBackground[id].map { task in
-                DesktopRunningTask(
+            var externalReleaseAt: Date?
+            let externalTask = externalBackground[id].map { task -> DesktopRunningTask in
+                let isPreviousTurn = session.lastUserInputAt.map { task.startedAt.addingTimeInterval(1) < $0 } ?? false
+                let releaseAt = task.startedAt.addingTimeInterval(
+                    DesktopRunningTaskLiveness.backgroundCompletionHoldLimit)
+                let blocks = !task.isInterrupted && !isPreviousTurn && now < releaseAt
+                if blocks {
+                    externalReleaseAt = releaseAt
+                }
+                return DesktopRunningTask(
                     platform: .antigravity,
                     id: id,
                     title: session.title ?? task.name,
                     startedAt: task.startedAt,
                     activity: task.activity,
                     isInBackground: true,
-                    isInterrupted: task.isInterrupted)
+                    isInterrupted: task.isInterrupted,
+                    blocksCompletion: blocks)
             }
             guard isAppRunning, !session.isKilled else {
+                recordRelease(externalReleaseAt)
                 return externalTask
             }
             let wantsStatusCheck = session.hasActiveRunStatus
@@ -2059,6 +2105,7 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
                 || self.backgroundIDs.contains(id)
                 || session.lastModifiedAt.map({ now.timeIntervalSince($0) < 6 * 60 * 60 }) == true
             guard wantsStatusCheck else {
+                recordRelease(externalReleaseAt)
                 return externalTask
             }
 
@@ -2093,6 +2140,7 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
                        after: candidate.responseStepIndex)
                 {
                     waiting[id] = candidate.question
+                    recordRelease(externalReleaseAt)
                     return externalTask
                 }
                 if session.hasActiveRunStatus || session.notFullyIdle {
@@ -2141,7 +2189,12 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
             // root `conversations/<root>.db` `steps.status == 2` (NOT gated on
             // `session.notFullyIdle` so root `IsDaemon: true` tasks stay visible).
             let runningStepIndices = self.reader.antigravityRunningStepIndices(conversationID: id)
-            var rootBackgroundTask: (startedAt: Date, activity: String?)?
+            var rootBackgroundTask: (
+                startedAt: Date,
+                activity: String?,
+                blocksCompletion: Bool,
+                nextReleaseAt: Date?
+            )?
             if let activeStepIndices = runningStepIndices,
                !activeStepIndices.isEmpty,
                let antigravityLaunchedAt,
@@ -2153,13 +2206,20 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
                     in: rootTranscript,
                     size: rootTranscriptSize,
                     activeStepIndices: activeStepIndices,
-                    after: antigravityLaunchedAt)
+                    after: antigravityLaunchedAt,
+                    lastUserInputAt: session.lastUserInputAt,
+                    lastUserInputStepIndex: session.lastUserInputStepIndex,
+                    now: now)
             }
 
             if let rootBackgroundTask {
+                recordRelease(rootBackgroundTask.nextReleaseAt)
+                recordRelease(externalReleaseAt)
                 let combinedStartedAt = externalTask?.startedAt.map { min($0, rootBackgroundTask.startedAt) }
                     ?? rootBackgroundTask.startedAt
                 let activities = [rootBackgroundTask.activity, externalTask?.activity].compactMap { $0 }
+                let blocksCompletion = rootBackgroundTask.blocksCompletion
+                    || (externalTask?.blocksTurnCompletion == true)
                 return DesktopRunningTask(
                     platform: .antigravity,
                     id: id,
@@ -2167,30 +2227,40 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
                     startedAt: combinedStartedAt,
                     activity: activities.isEmpty ? nil : activities.joined(separator: " · "),
                     isInBackground: true,
-                    isInterrupted: false)
+                    isInterrupted: false,
+                    blocksCompletion: blocksCompletion)
             }
 
             if let externalTask {
+                recordRelease(externalReleaseAt)
                 return externalTask
             }
 
             // Fallback only when `conversations/<root>.db` could not be opened
             // and `notFullyIdle` comes from the root itself rather than a child.
             if runningStepIndices == nil, session.notFullyIdle, !session.hasAnyActiveChild {
+                let fallbackStart = session.lastUserInputAt ?? session.lastModifiedAt
+                let releaseAt = fallbackStart?.addingTimeInterval(
+                    DesktopRunningTaskLiveness.backgroundCompletionHoldLimit)
+                let blocks = releaseAt.map { now < $0 } ?? false
+                if blocks {
+                    recordRelease(releaseAt)
+                }
                 return DesktopRunningTask(
                     platform: .antigravity,
                     id: id,
                     title: session.title,
-                    startedAt: session.lastUserInputAt ?? session.lastModifiedAt,
+                    startedAt: fallbackStart,
                     activity: rootTranscriptActivity,
-                    isInBackground: true)
+                    isInBackground: true,
+                    blocksCompletion: blocks)
             }
 
             return nil
         }.sorted {
             ($0.startedAt ?? .distantPast, $0.id) > ($1.startedAt ?? .distantPast, $1.id)
         }
-        return (tasks, waiting, watchedTranscripts)
+        return (tasks, waiting, watchedTranscripts, nextReleaseAt)
     }
 
     private func resolveDelegationActivity(
