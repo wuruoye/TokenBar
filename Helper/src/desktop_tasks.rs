@@ -2579,7 +2579,7 @@ impl DesktopTaskMonitor {
         if !root.is_dir() {
             return None;
         }
-        let unread_ids = self.read_codex_unread_ids(root);
+        let legacy_unread_ids = self.read_codex_unread_ids(root);
         let db_path = newest_codex_state_db(root)?;
         let conn = Connection::open_with_flags(
             &db_path,
@@ -2587,6 +2587,7 @@ impl DesktopTaskMonitor {
         )
         .ok()?;
         let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
+        let unread_ids = codex_db_unread_ids(&conn).unwrap_or(legacy_unread_ids);
         let columns = column_names(&conn, "threads");
         if !columns.contains("id") {
             return None;
@@ -4141,6 +4142,28 @@ fn codex_activity_times(json: &Value) -> HashMap<String, i64> {
     times
 }
 
+fn codex_db_unread_ids(conn: &Connection) -> Option<HashSet<String>> {
+    let cols = column_names(conn, "thread_read_receipts");
+    if !cols.contains("thread_id") || !cols.contains("first_unread_turn") {
+        return None;
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT thread_id FROM thread_read_receipts \
+             WHERE first_unread_turn IS NOT NULL AND first_unread_turn != ''",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .ok()?;
+    let ids = rows
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    Some(ids)
+}
+
 /// Thread IDs Codex Desktop lists as unread for local hosts. With a known
 /// identity only that identity's list counts, as on macOS.
 fn codex_unread_ids(json: &Value, identity: Option<&str>) -> HashSet<String> {
@@ -4956,6 +4979,16 @@ mod tests {
         });
         let mine = codex_unread_ids(&json, Some("me"));
         assert!(mine.contains("t1") && !mine.contains("t2") && !mine.contains("r1"));
+
+        let conn = Connection::open_in_memory().unwrap();
+        assert!(codex_db_unread_ids(&conn).is_none());
+        conn.execute_batch(
+            "CREATE TABLE thread_read_receipts (thread_id TEXT PRIMARY KEY, first_unread_turn TEXT);
+             INSERT INTO thread_read_receipts VALUES ('u1', 'turn-1'), ('r1', NULL), ('r2', '');",
+        )
+        .unwrap();
+        let db_unread = codex_db_unread_ids(&conn).unwrap();
+        assert_eq!(db_unread, HashSet::from(["u1".to_string()]));
     }
 
     #[test]

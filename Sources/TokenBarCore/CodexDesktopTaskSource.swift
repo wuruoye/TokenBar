@@ -3,33 +3,37 @@ import Foundation
 import SQLite3
 
 extension DesktopUnreadTaskReader {
-    /// Codex Desktop stores unread thread IDs per signed-in identity and execution
-    /// host in `.codex-global-state.json`. The list also keeps subagent threads the
-    /// sidebar never shows, so IDs are checked against the local thread database.
-    /// Threads with an unanswered question (`waiting`) stay in the list even
-    /// while running or before `.codex-global-state.json` marks them unread.
+    /// Codex Desktop >= 0.173 stores local unread state in `state_*.sqlite`'s
+    /// `thread_read_receipts` (`first_unread_turn IS NOT NULL`), falling back
+    /// to `.codex-global-state.json` on older builds without that table.
+    /// The list is filtered against visible unarchived threads, and threads
+    /// with an unanswered question (`waiting`) stay included even while running.
     func codexUnreadTasks(
         turns: DesktopUnreadTurnReader,
         waiting: [String: (question: String, askedAt: Date?)] = [:]) -> [DesktopUnreadTask]
     {
         var threadIDs = Set(waiting.keys)
-        let stateURL = self.codexHome.appendingPathComponent(
-            ".codex-global-state.json",
-            isDirectory: false)
-        if let data = try? Data(contentsOf: stateURL),
-           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let readState = object["electron-thread-read-state-v1"] as? [String: Any],
-           let identities = readState["unreadByIdentity"] as? [String: Any]
-        {
-            let hostMaps: [Any] = if let identity = self.codexIdentityKey() {
-                identities[identity].map { [$0] } ?? []
-            } else {
-                Array(identities.values)
-            }
-            for case let hosts as [String: Any] in hostMaps {
-                for (hostKey, ids) in hosts where hostKey.hasPrefix("local:") {
-                    for case let id as String in ids as? [Any] ?? [] {
-                        threadIDs.insert(id)
+        if let dbUnreadIDs = self.codexDatabaseUnreadThreadIDs() {
+            threadIDs.formUnion(dbUnreadIDs)
+        } else {
+            let stateURL = self.codexHome.appendingPathComponent(
+                ".codex-global-state.json",
+                isDirectory: false)
+            if let data = try? Data(contentsOf: stateURL),
+               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let readState = object["electron-thread-read-state-v1"] as? [String: Any],
+               let identities = readState["unreadByIdentity"] as? [String: Any]
+            {
+                let hostMaps: [Any] = if let identity = self.codexIdentityKey() {
+                    identities[identity].map { [$0] } ?? []
+                } else {
+                    Array(identities.values)
+                }
+                for case let hosts as [String: Any] in hostMaps {
+                    for (hostKey, ids) in hosts where hostKey.hasPrefix("local:") {
+                        for case let id as String in ids as? [Any] ?? [] {
+                            threadIDs.insert(id)
+                        }
                     }
                 }
             }
@@ -227,6 +231,39 @@ extension DesktopUnreadTaskReader {
                 updatedAt: updatedAtMs.map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) }))
         }
         return threads
+    }
+
+    private func codexDatabaseUnreadThreadIDs() -> Set<String>? {
+        guard let databaseURL = self.codexStateDatabaseURL() else { return nil }
+        var database: OpaquePointer?
+        defer { sqlite3_close(database) }
+        guard Self.openReadonlySQLite(at: databaseURL, probeTable: "threads", into: &database) else {
+            return nil
+        }
+        let receiptColumns = Self.columnNames(of: "thread_read_receipts", in: database)
+        guard receiptColumns.contains("thread_id"),
+              receiptColumns.contains("first_unread_turn")
+        else {
+            return nil
+        }
+        let sql = """
+            SELECT thread_id
+            FROM thread_read_receipts
+            WHERE first_unread_turn IS NOT NULL
+              AND first_unread_turn != ''
+            """
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
+            return nil
+        }
+        var ids = Set<String>()
+        while sqlite3_step(statement) == SQLITE_ROW {
+            if let id = Self.text(statement, 0) {
+                ids.insert(id)
+            }
+        }
+        return ids
     }
 
     func codexStateDatabaseURL() -> URL? {
