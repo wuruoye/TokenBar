@@ -2594,9 +2594,14 @@ impl DesktopTaskMonitor {
         }
         let col = |name: &str| if columns.contains(name) { name.to_string() } else { "NULL".to_string() };
         let updated = format!("COALESCE({}, {} * 1000)", col("updated_at_ms"), col("updated_at"));
+        let subagent_thread_filter = if columns.contains("thread_source") {
+            " AND COALESCE(thread_source, '') != 'subagent'"
+        } else {
+            ""
+        };
         let select = format!(
             "SELECT id, {}, {}, {}, {}, {updated} FROM threads \
-             WHERE COALESCE(archived, 0) = 0 AND COALESCE(source, '') NOT LIKE '{{\"subagent\"%'",
+             WHERE COALESCE(archived, 0) = 0 AND COALESCE(source, '') NOT LIKE '{{\"subagent\"%'{subagent_thread_filter}",
             col("name"),
             col("title"),
             col("cwd"),
@@ -4989,6 +4994,66 @@ mod tests {
         .unwrap();
         let db_unread = codex_db_unread_ids(&conn).unwrap();
         assert_eq!(db_unread, HashSet::from(["u1".to_string()]));
+    }
+
+    #[test]
+    fn collect_codex_ignores_subagent_thread_source() {
+        let dir = std::env::temp_dir().join(format!(
+            "tokenbar-codex-subagent-filter-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let started = r#"{"timestamp":"2026-12-07T10:00:00.000Z","type":"event_msg","payload":{"type":"task_started"}}"#;
+        let sub_rollout = dir.join("sub.jsonl");
+        let user_rollout = dir.join("user.jsonl");
+        fs::write(&sub_rollout, format!("{started}\n")).unwrap();
+        fs::write(&user_rollout, format!("{started}\n")).unwrap();
+
+        let conn = Connection::open(dir.join("state_5.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                name TEXT,
+                title TEXT,
+                cwd TEXT,
+                rollout_path TEXT,
+                source TEXT,
+                thread_source TEXT,
+                archived INTEGER DEFAULT 0,
+                updated_at INTEGER,
+                updated_at_ms INTEGER
+             );
+             CREATE TABLE thread_read_receipts (
+                thread_id TEXT PRIMARY KEY,
+                first_unread_turn TEXT
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO threads VALUES (?1, 'sub', 'sub', '/tmp', ?2, 'exec', 'subagent', 0, 0, ?3)",
+            rusqlite::params!["t-sub", sub_rollout.to_string_lossy().as_ref(), now_ms],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO threads VALUES (?1, 'usr', 'usr', '/tmp', ?2, 'exec', 'user', 0, 0, ?3)",
+            rusqlite::params!["t-usr", user_rollout.to_string_lossy().as_ref(), now_ms],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO thread_read_receipts VALUES ('t-sub', 'turn-1'), ('t-usr', 'turn-2')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut monitor = DesktopTaskMonitor::new(None);
+        let (unread, running) = monitor.collect_codex(&dir, now_ms).unwrap();
+        assert!(unread.iter().all(|t| t.id != "t-sub"));
+        assert!(running.iter().all(|t| t.id != "t-sub"));
+        assert!(running.iter().any(|t| t.id == "t-usr"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -193,12 +193,16 @@ extension DesktopUnreadTaskReader {
         case .updatedSince:
             "\(updatedAt) >= ?"
         }
+        let subagentThreadFilter = columns.contains("thread_source")
+            ? "AND COALESCE(thread_source, '') != 'subagent'"
+            : ""
         let sql = """
             SELECT id, \(column("name")), \(column("title")), \(column("cwd")),
                    \(column("rollout_path")), \(updatedAt)
             FROM threads
             WHERE archived = 0
               AND COALESCE(source, '') NOT LIKE '{"subagent"%'
+              \(subagentThreadFilter)
               AND \(condition)
             ORDER BY 6 DESC
             """
@@ -290,11 +294,16 @@ extension DesktopUnreadTaskReader {
             return nil
         }
         sqlite3_busy_timeout(database, 1000)
+        let columns = Self.columnNames(of: "threads", in: database)
+        let subagentThreadFilter = columns.contains("thread_source")
+            ? "AND COALESCE(thread_source, '') != 'subagent'"
+            : ""
         let sql = """
             SELECT id
             FROM threads
             WHERE archived = 0
               AND COALESCE(source, '') NOT LIKE '{"subagent"%'
+              \(subagentThreadFilter)
             """
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }
