@@ -59,6 +59,8 @@ pub struct DesktopUnreadTask {
     pub last_user_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reply_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +186,7 @@ fn task_key(platform: &str, id: &str) -> String {
 #[derive(Debug, Clone, Default)]
 struct AgySession {
     id: String,
+    parent_conversation_id: Option<String>,
     title: Option<String>,
     preview: Option<String>,
     workspace_path: Option<String>,
@@ -312,7 +315,7 @@ impl AgyTracker {
     fn initial_shown(sessions: &HashMap<String, AgySession>) -> Option<(String, i64)> {
         sessions
             .values()
-            .filter(|s| !s.archived && s.focus_ms(true) > 0)
+            .filter(|s| !s.archived && s.parent_conversation_id.is_none() && s.focus_ms(true) > 0)
             .max_by_key(|s| {
                 (
                     s.focus_ms(true),
@@ -396,8 +399,28 @@ impl AgyTracker {
                 }
             }
         } else {
+            let progress = &self.state.progress;
+            let did_advance_in_background = |target_id: &str| -> bool {
+                if antigravity_active {
+                    return false;
+                }
+                let Some(target) = sessions.get(target_id) else {
+                    return false;
+                };
+                let target_working = active_running.contains(target_id);
+                progress.get(target_id).is_some_and(|p| {
+                    target.last_modified_s > p.last_modified_seconds
+                        || (p.is_working && !target_working)
+                })
+            };
             for (id, session) in sessions.iter().filter(|(_, s)| !s.archived) {
-                let previous_focus = self.previous_focus(id);
+                let previous_focus = self
+                    .state
+                    .progress
+                    .get(id)
+                    .and_then(|p| p.last_focus_millis)
+                    .or_else(|| self.sessions.get(id).map(|s| s.focus_ms(true)))
+                    .unwrap_or(0);
                 let previous_annotation_s = match self.state.unseen_view_millis.get(id) {
                     Some(&unseen) if previous_focus <= unseen => 0,
                     _ => previous_focus / 1000,
@@ -409,12 +432,13 @@ impl AgyTracker {
                 let current_view = session.focus_ms(false);
                 if current_view > previous_focus {
                     let is_working = active_running.contains(id);
-                    let advanced_in_background = !antigravity_active
-                        && self.state.progress.get(id).is_some_and(|p| {
-                            session.last_modified_s > p.last_modified_seconds
-                                || (p.is_working && !is_working)
-                        });
-                    if is_open_switch_side_effect(id, current_view) || advanced_in_background {
+                    let advanced_in_background = did_advance_in_background(id)
+                        || session
+                            .parent_conversation_id
+                            .as_deref()
+                            .is_some_and(did_advance_in_background);
+                    let switch_check_id = session.parent_conversation_id.as_deref().unwrap_or(id);
+                    if is_open_switch_side_effect(switch_check_id, current_view) || advanced_in_background {
                         if had_unread_turn {
                             let entry = self.state.unseen_view_millis.entry(id.clone()).or_insert(0);
                             *entry = (*entry).max(current_view);
@@ -436,7 +460,7 @@ impl AgyTracker {
             let pending_id = pending.as_ref().map(|p| p.id.clone());
             let mut advanced: Vec<((bool, i64, bool, i64), String, i64)> = sessions
                 .values()
-                .filter(|s| !s.archived)
+                .filter(|s| !s.archived && s.parent_conversation_id.is_none())
                 .filter_map(|s| {
                     let millis = s.focus_ms(antigravity_active);
                     if millis == 0 {
@@ -468,16 +492,23 @@ impl AgyTracker {
         } else {
             None
         };
+        let is_shown_in_foreground = |session: &AgySession| -> bool {
+            let Some(shown_id) = active_shown.as_deref() else {
+                return false;
+            };
+            session.id == shown_id || session.parent_conversation_id.as_deref() == Some(shown_id)
+        };
         for id in waiting.difference(&self.waiting) {
-            if active_shown.as_deref() != Some(id.as_str()) {
+            if sessions.get(id).is_some_and(|s| !is_shown_in_foreground(s)) {
                 self.state.waiting_unread_ids.insert(id.clone());
             }
         }
+        let unseen_for_waiting = self.state.unseen_view_millis.clone();
         self.state.waiting_unread_ids.retain(|id| {
             let Some(session) = sessions.get(id) else {
                 return false;
             };
-            if !waiting.contains(id) {
+            if !waiting.contains(id) || is_shown_in_foreground(session) {
                 return false;
             }
             if session.marked_as_unread {
@@ -485,23 +516,21 @@ impl AgyTracker {
             }
             let annotation_s = Self::effective_annotation_view_s(
                 session,
-                self.state.unseen_view_millis.get(id).copied(),
+                unseen_for_waiting.get(id).copied(),
             );
             let viewed = annotation_s.max(self.state.viewed_seconds.get(id).copied().unwrap_or(0));
             viewed < session.last_modified_s
         });
-        if let Some(shown) = &active_shown {
-            self.state.waiting_unread_ids.remove(shown);
-        }
 
-        if self.has_baseline && antigravity_active {
-            if let Some(shown_id) = &active_shown {
-                if let Some(shown) = sessions.get(shown_id) {
-                    if !active_running.contains(shown_id) && shown.last_modified_s > 0 {
-                        let viewed = self.state.viewed_seconds.entry(shown_id.clone()).or_insert(0);
-                        *viewed = (*viewed).max(shown.last_modified_s);
-                        self.state.unseen_view_millis.remove(shown_id);
-                    }
+        if self.has_baseline && antigravity_active && active_shown.is_some() {
+            for (id, session) in sessions.iter().filter(|(_, s)| !s.archived) {
+                if is_shown_in_foreground(session)
+                    && !active_running.contains(id)
+                    && session.last_modified_s > 0
+                {
+                    let viewed = self.state.viewed_seconds.entry(id.clone()).or_insert(0);
+                    *viewed = (*viewed).max(session.last_modified_s);
+                    self.state.unseen_view_millis.remove(id);
                 }
             }
         }
@@ -580,14 +609,19 @@ impl AgyTracker {
         self.state.unseen_view_millis.remove(id);
         self.state.waiting_unread_ids.remove(id);
         if open_switch {
-            let baseline = self.sessions.get(id).map_or(0, |s| s.focus_ms(false));
+            let focus_id = self
+                .sessions
+                .get(id)
+                .and_then(|s| s.parent_conversation_id.clone())
+                .unwrap_or_else(|| id.to_string());
+            let baseline = self.sessions.get(&focus_id).map_or(0, |s| s.focus_ms(false));
             self.pending_open = Some(PendingOpen {
-                id: id.to_string(),
+                id: focus_id.clone(),
                 at_ms: now_ms,
                 baseline_view_ms: baseline,
                 switched_at_ms: None,
             });
-            self.record_focus_change(id, now_ms, now_ms, true);
+            self.record_focus_change(&focus_id, now_ms, now_ms, true);
         }
     }
 }
@@ -638,6 +672,8 @@ struct PbtxtAnnotation {
     last_user_view_s: Option<i64>,
     marked_as_unread: bool,
     archived: bool,
+    side_question_cascade_ids: Vec<String>,
+    side_question_titles: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -789,13 +825,23 @@ impl DesktopTaskMonitor {
 
     /// A task opened from TokenBar is read once its app shows it, however briefly.
     pub fn mark_opened(&mut self, platform: &str, id: &str, now_ms: i64) {
-        let updated = self.known_task(platform, id).map(|t| t.completed_at_ms);
+        let known = self.known_task(platform, id);
+        let updated = known.as_ref().map(|t| t.completed_at_ms);
+        let focus_id = known
+            .as_ref()
+            .and_then(|t| t.parent_id.clone())
+            .or_else(|| {
+                (platform == "antigravity")
+                    .then(|| self.agy.sessions.get(id).and_then(|s| s.parent_conversation_id.clone()))
+                    .flatten()
+            })
+            .unwrap_or_else(|| id.to_string());
         let effective = now_ms.max(updated.unwrap_or(0));
         self.opened_at.entry(platform.to_string()).or_default().insert(id.to_string(), effective);
         if platform == "antigravity" {
             let opens = self.opens.entry(platform.to_string()).or_default();
             opens.retain(|(_, at)| now_ms - at < VISIT_HISTORY_MS);
-            opens.push((id.to_string(), now_ms));
+            opens.push((focus_id, now_ms));
             self.agy.mark_viewed(id, effective, now_ms, true);
         }
         if let Some(held) = self.held.get_mut(platform) {
@@ -1009,7 +1055,11 @@ impl DesktopTaskMonitor {
         let mut alerts = Vec::new();
 
         for (id, session) in &sessions {
-            if session.archived || session.killed || assistant_id == Some(id.as_str()) {
+            if session.archived
+                || session.killed
+                || session.parent_conversation_id.is_some()
+                || assistant_id == Some(id.as_str())
+            {
                 continue;
             }
             if fg_running.contains(id) || self.agy_background_ids.contains(id) {
@@ -1187,7 +1237,13 @@ impl DesktopTaskMonitor {
             }
             match focus {
                 None => end - visit.start_ms >= READ_DWELL_MS,
-                Some(focus) => self.visit_read(&task.id, platform, visit, focus, now_ms),
+                Some(focus) => self.visit_read(
+                    task.parent_id.as_deref().unwrap_or(&task.id),
+                    platform,
+                    visit,
+                    focus,
+                    now_ms,
+                ),
             }
         })
     }
@@ -1576,6 +1632,24 @@ impl DesktopTaskMonitor {
             .collect();
         let active = self.was_active_since("antigravity", self.previous.generated_at_ms);
         let mut unread_ids = self.agy.update(&sessions, &active_running_ids, &waiting, active, now_ms);
+        let cancelled_ids: Vec<String> = unread_ids
+            .iter()
+            .filter(|id| {
+                !waiting.contains(*id)
+                    && !sessions.get(*id).is_some_and(|s| s.marked_as_unread)
+                    && self
+                        .read_agy_step_summary(root, id)
+                        .is_some_and(|(_, last_status, _)| matches!(last_status, Some(6 | 12)))
+            })
+            .cloned()
+            .collect();
+        for id in cancelled_ids {
+            let last_ms = sessions.get(&id).and_then(|s| s.last_modified_ms).unwrap_or(0);
+            if last_ms > 0 {
+                self.agy.mark_viewed(&id, last_ms, now_ms, false);
+            }
+            unread_ids.remove(&id);
+        }
         let assistant_state = self.read_agy_assistant_state(root);
         let assistant_id = assistant_state.assistant.as_ref().map(|(id, _)| id.clone());
         self.active_agy_assistant_id = assistant_id.clone();
@@ -1689,6 +1763,7 @@ impl DesktopTaskMonitor {
                     .clone()
                     .or_else(|| turn.user_input.clone())
                     .or_else(|| session.preview.as_deref().and_then(|p| reply_summary(p))),
+                parent_id: session.parent_conversation_id.clone(),
             });
         }
         self.agy_turns.retain(|p, _| followed.contains(p));
@@ -1811,6 +1886,38 @@ impl DesktopTaskMonitor {
             (!activities.is_empty()).then(|| activities.join(" · ")),
             blocks_completion,
         ))
+    }
+
+    /// Returns `(has_running_steps, last_step_status, latest_db_mtime_ms)` for `conversations/<id>.db`.
+    fn read_agy_step_summary(&self, root: &Path, id: &str) -> Option<(bool, Option<i64>, Option<i64>)> {
+        if !is_safe_agy_id(id) {
+            return None;
+        }
+        let db_path = root.join("conversations").join(format!("{id}.db"));
+        let db_stamp = file_stamp(&db_path)?;
+        let wal_stamp = file_stamp(&PathBuf::from(format!("{}-wal", db_path.display())));
+        let latest_mtime_ms = Some(
+            db_stamp
+                .modified_ms
+                .max(wal_stamp.as_ref().map_or(0, |s| s.modified_ms)),
+        )
+        .filter(|&ms| ms > 0);
+        let conn = open_sqlite_readonly(&db_path)?;
+        let cols = column_names(&conn, "steps");
+        if !(cols.contains("idx") && cols.contains("status")) {
+            return Some((false, None, latest_mtime_ms));
+        }
+        let last_status = conn
+            .query_row("SELECT status FROM steps ORDER BY idx DESC LIMIT 1", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .ok();
+        let has_running = conn
+            .query_row("SELECT 1 FROM steps WHERE status = 2 LIMIT 1", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .is_ok();
+        Some((has_running, last_status, latest_mtime_ms))
     }
 
     fn read_agy_running_steps(&self, root: &Path, id: &str) -> BTreeMap<i64, Option<i64>> {
@@ -2265,6 +2372,144 @@ impl DesktopTaskMonitor {
             .ok()?;
         let raws: BTreeMap<String, Raw> = rows.flatten().map(|r| (r.id.clone(), r)).collect();
 
+        let annotations = root.join("annotations");
+        let mut root_annotations: HashMap<String, (Option<PbtxtAnnotation>, Option<FileStamp>)> = HashMap::new();
+        for row in raws.values() {
+            if row.parent_id.is_some() || extra_parents.contains_key(&row.id) || row.nesting_depth != 0 {
+                continue;
+            }
+            let pbtxt = annotations.join(format!("{}.pbtxt", row.id));
+            let (ann, stamp) = self.read_pbtxt_cached(&pbtxt);
+            if let Some(a) = &ann {
+                for side_id in &a.side_question_cascade_ids {
+                    extra_parents.entry(side_id.clone()).or_insert_with(|| row.id.clone());
+                }
+            }
+            root_annotations.insert(row.id.clone(), (ann, stamp));
+        }
+
+        let resolve_root_parent = |start_id: &str| -> Option<String> {
+            let mut visited = HashSet::new();
+            visited.insert(start_id.to_string());
+            let mut current = start_id.to_string();
+            for _ in 0..16 {
+                let next = raws
+                    .get(&current)
+                    .and_then(|r| r.parent_id.as_deref())
+                    .or_else(|| extra_parents.get(&current).map(String::as_str))
+                    .filter(|p| !p.is_empty());
+                let Some(parent) = next else {
+                    break;
+                };
+                if !visited.insert(parent.to_string()) {
+                    break;
+                }
+                current = parent.to_string();
+            }
+            (current != start_id).then_some(current)
+        };
+
+        struct SynthesizedSide {
+            id: String,
+            parent_id: String,
+            title: String,
+            workspace_path: Option<String>,
+            last_modified_ms: Option<i64>,
+            last_user_input_ms: Option<i64>,
+            last_user_input_step_index: Option<i64>,
+            parent_ann: Option<PbtxtAnnotation>,
+            parent_ann_stamp: Option<FileStamp>,
+            killed: bool,
+            active_status: bool,
+            not_fully_idle: bool,
+        }
+
+        let brain = root.join("brain");
+        let mut synthesized_sides: BTreeMap<String, SynthesizedSide> = BTreeMap::new();
+        let side_candidates: Vec<String> = extra_parents
+            .keys()
+            .filter(|id| !raws.contains_key(*id))
+            .cloned()
+            .collect();
+        for side_id in side_candidates {
+            let Some(parent_id) = resolve_root_parent(&side_id) else {
+                continue;
+            };
+            let Some(parent_row) = raws.get(&parent_id) else {
+                continue;
+            };
+            if parent_row.parent_id.is_some() || parent_row.nesting_depth != 0 {
+                continue;
+            }
+            let (parent_ann, parent_ann_stamp) = root_annotations
+                .get(&parent_id)
+                .cloned()
+                .unwrap_or((None, None));
+            let parent_archived = archived_ids.contains(&parent_id)
+                || parent_ann.as_ref().is_some_and(|a| a.archived);
+            let side_pbtxt = annotations.join(format!("{side_id}.pbtxt"));
+            let (side_ann, _) = self.read_pbtxt_cached(&side_pbtxt);
+            let side_archived = archived_ids.contains(&side_id)
+                || side_ann.as_ref().is_some_and(|a| a.archived);
+            if parent_archived || side_archived {
+                continue;
+            }
+
+            let transcript = agy_transcript(&brain, &side_id);
+            let transcript_stamp = file_stamp(&transcript).filter(|s| s.len > 0);
+            let step_summary = self.read_agy_step_summary(root, &side_id);
+            let (has_running_steps, last_step_status, db_mtime_ms) =
+                step_summary.unwrap_or((false, None, None));
+            let is_latest_step_active = matches!(last_step_status, Some(1 | 2 | 9));
+            let is_last_step_cancelled = matches!(last_step_status, Some(6 | 12));
+            if transcript_stamp.is_none() && !is_latest_step_active && !has_running_steps {
+                continue;
+            }
+
+            let turn = transcript_stamp.as_ref().map(|stamp| {
+                followed.insert(transcript.clone());
+                self.agy_turn(&transcript, stamp.len)
+            });
+            let raw_side_title = side_ann
+                .as_ref()
+                .and_then(|a| a.title.clone())
+                .or_else(|| {
+                    parent_ann
+                        .as_ref()
+                        .and_then(|a| a.side_question_titles.get(&side_id).cloned())
+                });
+            let parent_title = parent_ann
+                .as_ref()
+                .and_then(|a| a.title.clone())
+                .or_else(|| parent_row.title.clone());
+            let title = format_side_question_title(raw_side_title.as_deref(), parent_title.as_deref());
+            let last_modified_ms = turn
+                .as_ref()
+                .and_then(|t| t.last_ms)
+                .or_else(|| transcript_stamp.as_ref().map(|s| s.modified_ms).filter(|&m| m > 0))
+                .or(db_mtime_ms);
+            let has_pending_model_turn = turn.as_ref().is_some_and(|t| t.has_pending_model_turn);
+            let active_status = !is_last_step_cancelled && (is_latest_step_active || has_pending_model_turn);
+
+            synthesized_sides.insert(
+                side_id.clone(),
+                SynthesizedSide {
+                    id: side_id,
+                    parent_id,
+                    title,
+                    workspace_path: parent_row.workspace_path.clone(),
+                    last_modified_ms,
+                    last_user_input_ms: turn.as_ref().and_then(|t| t.prompt_ms),
+                    last_user_input_step_index: turn.as_ref().and_then(|t| t.prompt_step_index),
+                    parent_ann,
+                    parent_ann_stamp,
+                    killed: parent_row.killed,
+                    active_status,
+                    not_fully_idle: active_status || has_running_steps,
+                },
+            );
+        }
+
         let ancestors_of = |start_id: &str| -> Vec<String> {
             let mut chain = Vec::new();
             let mut visited = HashSet::new();
@@ -2283,12 +2528,14 @@ impl DesktopTaskMonitor {
                     break;
                 }
                 chain.push(parent.to_string());
+                if synthesized_sides.contains_key(parent) {
+                    break;
+                }
                 current = chain.last().map(String::as_str).unwrap_or("");
             }
             chain
         };
 
-        let brain = root.join("brain");
         let mut swarms: HashMap<String, (FileStamp, AgySwarmManifest)> = HashMap::new();
         for row in raws.values() {
             if row.parent_id.is_some()
@@ -2462,7 +2709,6 @@ impl DesktopTaskMonitor {
             }
         };
 
-        let annotations = root.join("annotations");
         let mut sessions = HashMap::new();
         for row in raws.values() {
             if row.parent_id.is_some()
@@ -2472,8 +2718,13 @@ impl DesktopTaskMonitor {
             {
                 continue;
             }
-            let pbtxt = annotations.join(format!("{}.pbtxt", row.id));
-            let (annotation, annotation_stamp) = self.read_pbtxt_cached(&pbtxt);
+            let (annotation, annotation_stamp) = root_annotations
+                .get(&row.id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    let pbtxt = annotations.join(format!("{}.pbtxt", row.id));
+                    self.read_pbtxt_cached(&pbtxt)
+                });
 
             let children = active_children.remove(&row.id).unwrap_or_default();
             let desc_ids = active_descendant_ids.remove(&row.id).unwrap_or_default();
@@ -2547,6 +2798,7 @@ impl DesktopTaskMonitor {
                 row.id.clone(),
                 AgySession {
                     id: row.id.clone(),
+                    parent_conversation_id: None,
                     title: annotation.as_ref().and_then(|a| a.title.clone()).or_else(|| row.title.clone()),
                     preview: row.preview.clone(),
                     workspace_path: row.workspace_path.clone(),
@@ -2567,6 +2819,48 @@ impl DesktopTaskMonitor {
                     delegation_activity: (!delegation_parts.is_empty())
                         .then(|| delegation_parts.join(" · ")),
                     delegation_started_ms: delegation_started.get(&row.id).copied(),
+                },
+            );
+        }
+        for side in synthesized_sides.into_values() {
+            let children = active_children.remove(&side.id).unwrap_or_default();
+            let mut delegation_parts: Vec<String> = Vec::new();
+            for child in &children {
+                let label = format_subagent(child);
+                if !delegation_parts.contains(&label) {
+                    delegation_parts.push(label);
+                }
+            }
+            let has_active_delegation = !children.is_empty();
+            let last_modified_s = side.last_modified_ms.map_or(0, |m| m.div_euclid(1000));
+            if !(last_modified_s > 0 || side.active_status || side.not_fully_idle || has_active_delegation) {
+                continue;
+            }
+            sessions.insert(
+                side.id.clone(),
+                AgySession {
+                    id: side.id.clone(),
+                    parent_conversation_id: Some(side.parent_id),
+                    title: Some(side.title),
+                    preview: None,
+                    workspace_path: side.workspace_path,
+                    last_modified_ms: side.last_modified_ms,
+                    last_modified_s,
+                    last_user_input_ms: side.last_user_input_ms,
+                    last_user_input_step_index: side.last_user_input_step_index,
+                    last_user_view_ms: side.parent_ann.as_ref().and_then(|a| a.last_user_view_ms),
+                    last_user_view_s: side.parent_ann.as_ref().and_then(|a| a.last_user_view_s),
+                    annotation_modified_ms: side.parent_ann_stamp.map(|s| s.modified_ms),
+                    has_annotation: side.parent_ann.is_some(),
+                    marked_as_unread: false,
+                    archived: false,
+                    killed: side.killed,
+                    active_status: side.active_status,
+                    not_fully_idle: side.not_fully_idle,
+                    has_active_delegation,
+                    delegation_activity: (!delegation_parts.is_empty())
+                        .then(|| delegation_parts.join(" · ")),
+                    delegation_started_ms: delegation_started.get(&side.id).copied(),
                 },
             );
         }
@@ -2663,6 +2957,7 @@ impl DesktopTaskMonitor {
                 turn_duration_ms: preview.duration_ms,
                 last_user_prompt: preview.prompt,
                 last_reply_preview: preview.reply,
+                parent_id: None,
             });
         }
         self.codex_turns.retain(|path, _| followed.contains(path));
@@ -2838,6 +3133,7 @@ struct AgyStep {
 struct AgyTurn {
     prompt: Option<String>,
     prompt_ms: Option<i64>,
+    prompt_step_index: Option<i64>,
     reply: Option<String>,
     user_input: Option<String>,
     steps: Vec<AgyStep>,
@@ -2847,6 +3143,7 @@ struct AgyTurn {
     waiting: bool,
     pending_pause_steps: Vec<i64>,
     remaining_calls: usize,
+    has_pending_model_turn: bool,
 }
 
 impl AgyTurn {
@@ -2880,12 +3177,21 @@ impl AgyTurn {
                     *self = AgyTurn {
                         prompt: Some(prompt),
                         prompt_ms: ts,
+                        prompt_step_index: entry
+                            .get("step_index")
+                            .and_then(Value::as_i64)
+                            .filter(|&s| s > 0),
                         last_ms: ts,
+                        has_pending_model_turn: true,
                         ..AgyTurn::default()
                     };
                 }
             }
             ("GENERIC", "MODEL") => {
+                if ts.is_some() {
+                    self.last_ms = ts;
+                }
+                self.has_pending_model_turn = true;
                 if !self.waiting || entry.get("status").and_then(Value::as_str) == Some("RUNNING") {
                     return;
                 }
@@ -2911,6 +3217,10 @@ impl AgyTurn {
                     self.reply = summary.clone();
                 }
                 let calls = entry.get("tool_calls").and_then(Value::as_array).cloned().unwrap_or_default();
+                let status = entry.get("status").and_then(Value::as_str).unwrap_or("");
+                self.has_pending_model_turn = status.eq_ignore_ascii_case("RUNNING")
+                    || status.eq_ignore_ascii_case("PENDING")
+                    || !calls.is_empty();
                 let pause_offsets: Vec<usize> = calls
                     .iter()
                     .enumerate()
@@ -4463,17 +4773,80 @@ fn parse_timestamp_ms(value: &str) -> Option<i64> {
     parsed.filter(|&ms| ms > 0)
 }
 
+/// Resolves a side-question conversation ID to its owning root conversation
+/// via `conversation_parents` so desktop navigation opens the parent session.
+pub fn resolve_antigravity_navigation_id(antigravity_root: &Path, conversation_id: &str) -> String {
+    let db_path = antigravity_root.join("conversation_summaries.db");
+    let Some(conn) = open_sqlite_readonly(&db_path) else {
+        return conversation_id.to_string();
+    };
+    let cols = column_names(&conn, "conversation_parents");
+    if !(cols.contains("conversation_id") && cols.contains("parent_id")) {
+        return conversation_id.to_string();
+    }
+    let mut current = conversation_id.to_string();
+    let mut visited = HashSet::new();
+    visited.insert(current.clone());
+    for _ in 0..16 {
+        let next = conn
+            .query_row(
+                "SELECT parent_id FROM conversation_parents WHERE conversation_id = ?1 LIMIT 1",
+                [&current],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let Some(parent) = next else {
+            break;
+        };
+        if !visited.insert(parent.clone()) {
+            break;
+        }
+        current = parent;
+    }
+    current
+}
+
+fn format_side_question_title(side_title: Option<&str>, parent_title: Option<&str>) -> String {
+    if let Some(side) = side_title.map(str::trim).filter(|s| !s.is_empty()) {
+        return if side.starts_with("Side · ") {
+            side.to_string()
+        } else {
+            format!("Side · {side}")
+        };
+    }
+    if let Some(parent) = parent_title.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("Side · {parent}");
+    }
+    "Side Question".to_string()
+}
+
 fn parse_pbtxt_annotation(text: &str) -> PbtxtAnnotation {
     let mut result = PbtxtAnnotation::default();
     for raw in text.lines() {
         let line = raw.trim();
         if line.starts_with("title:") && result.title.is_none() {
-            result.title = extract_pbtxt_string(line).as_deref().and_then(flattened);
+            result.title = parse_pbtxt_quoted_after(line, "title:")
+                .as_deref()
+                .and_then(flattened);
         } else if line.starts_with("marked_as_unread:") {
             result.marked_as_unread = line.ends_with("true");
         } else if line.starts_with("archived:") {
             result.archived = line.ends_with("true");
         }
+    }
+    if result.title.is_none() {
+        result.title = parse_pbtxt_quoted_after(text, "title:")
+            .as_deref()
+            .and_then(flattened);
+    }
+    if !result.marked_as_unread && text.contains("marked_as_unread:true") {
+        result.marked_as_unread = true;
+    }
+    if !result.archived && text.contains("archived:true") {
+        result.archived = true;
     }
     // `last_user_view_time { seconds: 1 nanos: 2 }`, on one line or several.
     let block = text
@@ -4500,45 +4873,93 @@ fn parse_pbtxt_annotation(text: &str) -> PbtxtAnnotation {
         result.last_user_view_s = Some(seconds);
         result.last_user_view_ms = Some(seconds * 1000 + nanos / 1_000_000);
     }
+
+    let mut seen_side_ids = HashSet::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find("side_question_cascade_ids") {
+        rest = &rest[pos + "side_question_cascade_ids".len()..];
+        if let Some((side_id, after)) = parse_pbtxt_first_quoted(rest) {
+            let trimmed = side_id.trim();
+            if !trimmed.is_empty() && seen_side_ids.insert(trimmed.to_string()) {
+                result.side_question_cascade_ids.push(trimmed.to_string());
+            }
+            rest = after;
+        } else {
+            break;
+        }
+    }
+
+    let mut title_rest = text;
+    while let Some(pos) = title_rest.find("side_question_titles") {
+        title_rest = &title_rest[pos + "side_question_titles".len()..];
+        let Some(open) = title_rest.find('{') else {
+            break;
+        };
+        let Some(close_rel) = title_rest[open..].find('}') else {
+            break;
+        };
+        let inner = &title_rest[open + 1..open + close_rel];
+        if let (Some(key), Some(val)) = (
+            parse_pbtxt_quoted_after(inner, "key"),
+            parse_pbtxt_quoted_after(inner, "value").as_deref().and_then(flattened),
+        ) {
+            let trimmed_key = key.trim();
+            if !trimmed_key.is_empty() {
+                result.side_question_titles.insert(trimmed_key.to_string(), val);
+            }
+        }
+        title_rest = &title_rest[open + close_rel + 1..];
+    }
     result
 }
 
-fn extract_pbtxt_string(line: &str) -> Option<String> {
-    let start = line.find('"')?;
-    let end = line.rfind('"')?;
-    if end <= start {
-        return None;
-    }
-    let raw = &line[start + 1..end];
-    let mut bytes = Vec::with_capacity(raw.len());
-    let mut chars = raw.bytes().peekable();
-    while let Some(b) = chars.next() {
+fn parse_pbtxt_quoted_after(text: &str, key: &str) -> Option<String> {
+    let pos = text.find(key)?;
+    parse_pbtxt_first_quoted(&text[pos + key.len()..]).map(|(s, _)| s)
+}
+
+fn parse_pbtxt_first_quoted(text: &str) -> Option<(String, &str)> {
+    let start = text.find('"')?;
+    let mut bytes = Vec::new();
+    let raw = &text[start + 1..];
+    let mut i = 0;
+    let raw_bytes = raw.as_bytes();
+    while i < raw_bytes.len() {
+        let b = raw_bytes[i];
+        i += 1;
+        if b == b'"' {
+            let decoded = String::from_utf8(bytes).ok()?;
+            return Some((decoded, &raw[i..]));
+        }
         if b != b'\\' {
             bytes.push(b);
             continue;
         }
-        match chars.next() {
-            Some(b'n') => bytes.push(b'\n'),
-            Some(b'r') => bytes.push(b'\r'),
-            Some(b't') => bytes.push(b'\t'),
-            Some(d @ b'0'..=b'7') => {
-                let mut value = (d - b'0') as u32;
+        if i >= raw_bytes.len() {
+            break;
+        }
+        let esc = raw_bytes[i];
+        i += 1;
+        match esc {
+            b'n' => bytes.push(b'\n'),
+            b'r' => bytes.push(b'\r'),
+            b't' => bytes.push(b'\t'),
+            b'0'..=b'7' => {
+                let mut value = (esc - b'0') as u32;
                 for _ in 0..2 {
-                    match chars.peek() {
-                        Some(&n @ b'0'..=b'7') => {
-                            value = value * 8 + (n - b'0') as u32;
-                            chars.next();
-                        }
-                        _ => break,
+                    if i < raw_bytes.len() && (b'0'..=b'7').contains(&raw_bytes[i]) {
+                        value = value * 8 + (raw_bytes[i] - b'0') as u32;
+                        i += 1;
+                    } else {
+                        break;
                     }
                 }
                 bytes.push(value as u8);
             }
-            Some(other) => bytes.push(other),
-            None => break,
+            other => bytes.push(other),
         }
     }
-    String::from_utf8(bytes).ok()
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -4717,6 +5138,7 @@ mod tests {
             turn_duration_ms: None,
             last_user_prompt: None,
             last_reply_preview: None,
+            parent_id: None,
         }
     }
 
@@ -5634,5 +6056,363 @@ mod tests {
 
         drop(conn);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn side_question_runs_lands_in_done_in_parallel_and_clears_via_open_or_parent_view() {
+        let dir = std::env::temp_dir().join(format!(
+            "tokenbar-agy-side-question-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("annotations")).unwrap();
+        fs::create_dir_all(dir.join("conversations")).unwrap();
+        fs::create_dir_all(dir.join("brain/parent-1/.system_generated/logs")).unwrap();
+        fs::create_dir_all(dir.join("brain/side-1/.system_generated/logs")).unwrap();
+        fs::create_dir_all(dir.join("brain/side-cancel/.system_generated/logs")).unwrap();
+
+        let db_path = dir.join("conversation_summaries.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                step_count INTEGER NOT NULL DEFAULT 0,
+                last_modified_time TEXT NOT NULL,
+                last_user_input_time TEXT NOT NULL,
+                workspace_uris TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT '',
+                agent_name TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0,
+                not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                killed INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE conversation_parents (
+                conversation_id TEXT PRIMARY KEY,
+                parent_id TEXT NOT NULL
+            ) WITHOUT ROWID;",
+        )
+        .unwrap();
+
+        // Parent is actively running a foreground turn; user already viewed parent at 12:00:00Z (1796644800).
+        let base_s: i64 = 1_796_644_800; // 2026-12-07T12:00:00Z
+        let now_ms = (base_s + 60) * 1_000;
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (
+                'parent-1', 'Parent Main Task', 'working', 20,
+                '2026-12-07 12:00:30+00:00', '2026-12-07 12:00:05+00:00',
+                '[\"file:///tmp/tokenbar\"]', 'CASCADE_RUN_STATUS_RUNNING',
+                '', '', 0, 1, 0
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_parents VALUES ('side-1', 'parent-1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_parents VALUES ('side-cancel', 'parent-1')",
+            [],
+        )
+        .unwrap();
+        fs::write(
+            dir.join("annotations/parent-1.pbtxt"),
+            format!(
+                "title:\"Parent Main Task\" last_user_view_time:{{seconds:{base_s} nanos:0}} \
+                 side_question_cascade_ids:\"side-1\" side_question_cascade_ids:\"side-cancel\" \
+                 side_question_titles:{{key:\"side-1\" value:\"Parallel Log Check\"}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("annotations/side-1.pbtxt"),
+            "title:\"排查客户端日志异常\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("annotations/side-cancel.pbtxt"),
+            "title:\"已取消的侧边提问\"\n",
+        )
+        .unwrap();
+
+        // Phase 1: `side-1` is running in parallel with `parent-1`, while `side-cancel` was cancelled (status=6).
+        let side_db = Connection::open(dir.join("conversations/side-1.db")).unwrap();
+        side_db
+            .execute_batch(
+                "CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER NOT NULL);
+                 INSERT INTO steps VALUES (10, 3), (11, 2);",
+            )
+            .unwrap();
+        let cancel_db = Connection::open(dir.join("conversations/side-cancel.db")).unwrap();
+        cancel_db
+            .execute_batch(
+                "CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER NOT NULL);
+                 INSERT INTO steps VALUES (10, 3), (11, 6);",
+            )
+            .unwrap();
+        drop(cancel_db);
+        fs::write(
+            dir.join("brain/side-1/.system_generated/logs/transcript.jsonl"),
+            "{\"step_index\":10,\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"status\":\"DONE\",\"created_at\":\"2026-12-07T12:00:10Z\",\"content\":\"<USER_REQUEST>帮我看下日志</USER_REQUEST>\"}\n\
+             {\"step_index\":11,\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"status\":\"DONE\",\"created_at\":\"2026-12-07T12:00:12Z\",\"tool_calls\":[{\"name\":\"update_focus\",\"args\":{\"focus\":\"\\\"检查 XLOG 报错\\\"\"}}]}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("brain/side-cancel/.system_generated/logs/transcript.jsonl"),
+            "{\"step_index\":10,\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"status\":\"DONE\",\"created_at\":\"2026-12-07T12:00:15Z\",\"content\":\"<USER_REQUEST>取消测试</USER_REQUEST>\"}\n",
+        )
+        .unwrap();
+
+        let codex_dir = dir.join("empty-codex");
+        let mut monitor = DesktopTaskMonitor::new(None);
+        monitor.set_app_state("antigravity", true, Some((base_s - 600) * 1_000));
+        monitor.record_foreground(None, now_ms - 10_000);
+
+        let snap_run = monitor.poll(&codex_dir, &dir, now_ms);
+        assert!(snap_run.unread.is_empty());
+        assert_eq!(snap_run.running.len(), 2);
+        let side_running = snap_run.running.iter().find(|t| t.id == "side-1").expect("side-1 running");
+        assert_eq!(side_running.title, "Side · 排查客户端日志异常");
+        assert_eq!(side_running.current_step.as_deref(), Some("检查 XLOG 报错"));
+        assert_eq!(resolve_antigravity_navigation_id(&dir, "side-1"), "parent-1");
+
+        // Phase 2: `side-1` finishes while `parent-1` is STILL running in foreground!
+        side_db
+            .execute_batch("UPDATE steps SET status = 3 WHERE idx = 11; INSERT INTO steps VALUES (12, 3), (13, 3);")
+            .unwrap();
+        let phase1_lines = "{\"step_index\":10,\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"status\":\"DONE\",\"created_at\":\"2026-12-07T12:00:10Z\",\"content\":\"<USER_REQUEST>帮我看下日志</USER_REQUEST>\"}\n\
+             {\"step_index\":11,\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"status\":\"DONE\",\"created_at\":\"2026-12-07T12:00:12Z\",\"tool_calls\":[{\"name\":\"update_focus\",\"args\":{\"focus\":\"\\\"检查 XLOG 报错\\\"\"}}]}\n";
+        let phase2_lines = format!(
+            "{phase1_lines}\
+             {{\"step_index\":12,\"type\":\"GENERIC\",\"source\":\"MODEL\",\"status\":\"DONE\",\"created_at\":\"2026-12-07T12:00:35Z\",\"content\":\"ok\"}}\n\
+             {{\"step_index\":13,\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"status\":\"DONE\",\"created_at\":\"2026-12-07T12:00:40Z\",\"content\":\"定位到服务端未下发中间进度\"}}\n"
+        );
+        fs::write(
+            dir.join("brain/side-1/.system_generated/logs/transcript.jsonl"),
+            &phase2_lines,
+        )
+        .unwrap();
+
+        let snap_done = monitor.poll(&codex_dir, &dir, now_ms + 5_000);
+        assert_eq!(snap_done.running.len(), 1);
+        assert_eq!(snap_done.running[0].id, "parent-1");
+        assert_eq!(snap_done.unread.len(), 1);
+        assert_eq!(snap_done.unread[0].id, "side-1");
+        assert_eq!(snap_done.unread[0].parent_id.as_deref(), Some("parent-1"));
+        assert_eq!(snap_done.unread[0].title, "Side · 排查客户端日志异常");
+        assert_eq!(snap_done.unread[0].last_user_prompt.as_deref(), Some("帮我看下日志"));
+        assert_eq!(
+            snap_done.unread[0].last_reply_preview.as_deref(),
+            Some("定位到服务端未下发中间进度")
+        );
+
+        // Phase 3: Clicking `side-1` in TokenBar clears it from Done.
+        monitor.mark_opened("antigravity", "side-1", now_ms + 6_000);
+        let snap_opened = monitor.poll(&codex_dir, &dir, now_ms + 7_000);
+        assert!(snap_opened.unread.is_empty());
+
+        // Phase 4: A second turn in the same `side-1` spawns a subagent while `side-1` waits;
+        // `side-1` stays Running (not prematurely Done) until subagent finishes and `side-1` replies.
+        let turn2_s = base_s + 120;
+        conn.execute(
+            "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = 'parent-1'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (
+                'side-sub-1', '', '', 5,
+                '2026-12-07 12:01:55+00:00', '0001-01-01 00:00:00+00:00',
+                '[\"file:///tmp/tokenbar\"]', 'CASCADE_RUN_STATUS_RUNNING',
+                'research', 'side-1', 2, 1, 0
+            )",
+            [],
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("brain/side-1/.system_generated/subagents")).unwrap();
+        fs::write(
+            dir.join("brain/side-1/.system_generated/subagents/side-sub-1.json"),
+            r#"{"conversationId":"side-sub-1","subagentDescriptor":{"typeName":"research","role":"Whitelist Auditor"},"state":"SUBAGENT_STATE_ALIVE"}"#,
+        )
+        .unwrap();
+        let phase4_running = format!(
+            "{phase2_lines}\
+             {{\"step_index\":14,\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"status\":\"DONE\",\"created_at\":\"2026-12-07T12:01:50Z\",\"content\":\"<USER_REQUEST>顺便查下实验白名单</USER_REQUEST>\"}}\n\
+             {{\"step_index\":15,\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"status\":\"DONE\",\"created_at\":\"2026-12-07T12:01:52Z\",\"content\":\"正在拉起调研子代理\"}}\n"
+        );
+        side_db
+            .execute_batch("INSERT INTO steps VALUES (14, 3), (15, 3);")
+            .unwrap();
+        fs::write(
+            dir.join("brain/side-1/.system_generated/logs/transcript.jsonl"),
+            &phase4_running,
+        )
+        .unwrap();
+        let snap_delegated = monitor.poll(&codex_dir, &dir, (turn2_s - 2) * 1_000);
+        assert!(snap_delegated.unread.iter().all(|t| t.id != "side-1"));
+        let side_delegated = snap_delegated
+            .running
+            .iter()
+            .find(|t| t.id == "side-1")
+            .expect("side-1 kept running by its subagent");
+        assert_eq!(
+            side_delegated.current_step.as_deref(),
+            Some("Subagent · Whitelist Auditor")
+        );
+
+        // Subagent finishes and `side-1` emits its final reply -> lands in Done again.
+        conn.execute(
+            "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = 'side-sub-1'",
+            [],
+        )
+        .unwrap();
+        side_db
+            .execute_batch("INSERT INTO steps VALUES (16, 3);")
+            .unwrap();
+        fs::write(
+            dir.join("brain/side-1/.system_generated/logs/transcript.jsonl"),
+            format!(
+                "{phase4_running}\
+                 {{\"step_index\":16,\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"status\":\"DONE\",\"created_at\":\"2026-12-07T12:02:00Z\",\"content\":\"实验白名单配置正常\"}}\n"
+            ),
+        )
+        .unwrap();
+        let snap_turn2 = monitor.poll(&codex_dir, &dir, (turn2_s + 10) * 1_000);
+        let side_unread = snap_turn2.unread.iter().find(|t| t.id == "side-1").expect("side-1 turn2 unread");
+        assert_eq!(side_unread.last_reply_preview.as_deref(), Some("实验白名单配置正常"));
+
+        // User views `parent-1` in Antigravity -> parent annotation `last_user_view_time` advances past turn 2.
+        let view_after_s = turn2_s + 15;
+        fs::write(
+            dir.join("annotations/parent-1.pbtxt"),
+            format!(
+                "title:\"Parent Main Task\" last_user_view_time:{{seconds:{view_after_s} nanos:0}} \
+                 side_question_cascade_ids:\"side-1\" side_question_cascade_ids:\"side-cancel\"\n"
+            ),
+        )
+        .unwrap();
+        monitor.record_foreground(Some("antigravity"), view_after_s * 1_000);
+        let snap_cleared = monitor.poll(&codex_dir, &dir, (view_after_s + 5) * 1_000);
+        assert!(snap_cleared.unread.iter().all(|t| t.id != "side-1"));
+
+        drop(side_db);
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parent_unseen_view_does_not_resurrect_already_read_side_question() {
+        let base_s: i64 = 1_796_886_720; // 2026-12-10T07:12:00Z
+        let old_side_s: i64 = base_s - 21 * 3_600;
+        let mut tracker = AgyTracker::restore(None);
+
+        let make_sessions = |parent_view_ms: i64,
+                             parent_mod_s: i64,
+                             parent_working: bool,
+                             other_view_ms: i64|
+         -> HashMap<String, AgySession> {
+            let mut map = HashMap::new();
+            map.insert(
+                "parent-1".to_string(),
+                AgySession {
+                    id: "parent-1".to_string(),
+                    title: Some("Parent Main Task".to_string()),
+                    last_modified_ms: Some(parent_mod_s * 1_000),
+                    last_modified_s: parent_mod_s,
+                    last_user_input_ms: Some((base_s - 90) * 1_000),
+                    last_user_view_ms: Some(parent_view_ms),
+                    last_user_view_s: Some(parent_view_ms / 1_000),
+                    has_annotation: true,
+                    active_status: parent_working,
+                    not_fully_idle: parent_working,
+                    ..Default::default()
+                },
+            );
+            map.insert(
+                "side-old".to_string(),
+                AgySession {
+                    id: "side-old".to_string(),
+                    parent_conversation_id: Some("parent-1".to_string()),
+                    title: Some("Side · Old Read Question".to_string()),
+                    last_modified_ms: Some(old_side_s * 1_000),
+                    last_modified_s: old_side_s,
+                    last_user_input_ms: Some((old_side_s - 15) * 1_000),
+                    last_user_view_ms: Some(parent_view_ms),
+                    last_user_view_s: Some(parent_view_ms / 1_000),
+                    has_annotation: true,
+                    ..Default::default()
+                },
+            );
+            map.insert(
+                "side-unread".to_string(),
+                AgySession {
+                    id: "side-unread".to_string(),
+                    parent_conversation_id: Some("parent-1".to_string()),
+                    title: Some("Side · Fresh Unread Question".to_string()),
+                    last_modified_ms: Some((base_s + 5) * 1_000),
+                    last_modified_s: base_s + 5,
+                    last_user_input_ms: Some((base_s + 1) * 1_000),
+                    last_user_view_ms: Some(parent_view_ms),
+                    last_user_view_s: Some(parent_view_ms / 1_000),
+                    has_annotation: true,
+                    ..Default::default()
+                },
+            );
+            map.insert(
+                "other-1".to_string(),
+                AgySession {
+                    id: "other-1".to_string(),
+                    title: Some("Other Task".to_string()),
+                    last_modified_ms: Some((base_s - 60) * 1_000),
+                    last_modified_s: base_s - 60,
+                    last_user_view_ms: Some(other_view_ms),
+                    last_user_view_s: Some(other_view_ms / 1_000),
+                    has_annotation: true,
+                    ..Default::default()
+                },
+            );
+            map
+        };
+
+        // 1. Baseline: `parent-1` is running, `side-old` was read 21h ago, `side-unread` just finished.
+        let running = HashSet::from(["parent-1".to_string()]);
+        let empty = HashSet::new();
+        let s1 = make_sessions(base_s * 1_000, base_s + 10, true, (base_s - 30) * 1_000);
+        let u1 = tracker.update(&s1, &running, &empty, false, (base_s + 10) * 1_000);
+        assert!(u1.contains("side-unread"));
+        assert!(!u1.contains("side-old"));
+
+        // 2. User opens `other-1` via TokenBar; Antigravity rewrites outgoing `parent-1` view time.
+        //    `parent-1` gets `unseen_view_millis`, which must NOT resurrect `side-old` while keeping `side-unread`.
+        let switch_ms = (base_s + 15) * 1_000;
+        tracker.mark_viewed("other-1", switch_ms, switch_ms, true);
+        let s2 = make_sessions(switch_ms + 200, base_s + 14, true, switch_ms + 300);
+        let u2 = tracker.update(&s2, &running, &empty, true, switch_ms + 500);
+        assert!(tracker.state.unseen_view_millis.contains_key("parent-1"));
+        assert!(!u2.contains("side-old"), "read side question must not resurrect on parent unseenViewMillis");
+        assert!(u2.contains("side-unread"), "genuinely unread side question must stay unread");
+
+        // 3. `parent-1` finishes in background and rewrites `last_user_view_time` again.
+        //    `parent-1` and `side-unread` both stay unread; `side-old` stays read.
+        let bg_view_ms = (base_s + 25) * 1_000;
+        let s3 = make_sessions(bg_view_ms, base_s + 24, false, switch_ms + 300);
+        let u3 = tracker.update(&s3, &empty, &empty, false, bg_view_ms + 500);
+        assert!(u3.contains("parent-1"));
+        assert!(u3.contains("side-unread"));
+        assert!(!u3.contains("side-old"));
+
+        // 4. User genuinely views `parent-1` -> both `parent-1` and `side-unread` clear.
+        let real_view_ms = (base_s + 30) * 1_000;
+        let s4 = make_sessions(real_view_ms, base_s + 24, false, switch_ms + 300);
+        let u4 = tracker.update(&s4, &empty, &empty, true, real_view_ms + 500);
+        assert!(u4.is_empty());
     }
 }

@@ -34,6 +34,7 @@ struct SessionLauncher {
     private let resolveClaudeDesktopSessionID: (String) -> String?
     private let resolveAntigravitySession: (String) -> AntigravitySessionTarget?
     private let launchGrokSession: (SessionSummary) -> Bool
+    private let launchPiSession: (SessionSummary) -> Bool
     private let launchAntigravityApplication: () -> Bool
     private let navigateAntigravityConversation: @MainActor (String, String?, String?) -> Void
 
@@ -48,6 +49,9 @@ struct SessionLauncher {
         launchGrokSession: @escaping (SessionSummary) -> Bool = {
             GrokTerminalSessionLauncher().open($0)
         },
+        launchPiSession: @escaping (SessionSummary) -> Bool = {
+            PiTerminalSessionLauncher().open($0)
+        },
         launchAntigravityApplication: @escaping () -> Bool = {
             AntigravityWorkspaceLauncher().openApplication()
         },
@@ -60,6 +64,7 @@ struct SessionLauncher {
         self.resolveClaudeDesktopSessionID = resolveClaudeDesktopSessionID
         self.resolveAntigravitySession = resolveAntigravitySession
         self.launchGrokSession = launchGrokSession
+        self.launchPiSession = launchPiSession
         self.launchAntigravityApplication = launchAntigravityApplication
         self.navigateAntigravityConversation = navigateAntigravityConversation
     }
@@ -99,6 +104,12 @@ struct SessionLauncher {
         if session.platformID == .grok {
             guard self.launchGrokSession(session) else {
                 throw SessionLauncherError.applicationUnavailable(.grok)
+            }
+            return
+        }
+        if session.platformID == .pi {
+            guard self.launchPiSession(session) else {
+                throw SessionLauncherError.applicationUnavailable(.pi)
             }
             return
         }
@@ -432,6 +443,88 @@ private struct GrokTerminalSessionLauncher {
     }
 }
 
+@MainActor
+private struct PiTerminalSessionLauncher {
+    private let environment: [String: String]
+
+    init(environment: [String: String] = ProcessInfo.processInfo.environment) {
+        self.environment = environment
+    }
+
+    func open(_ session: SessionSummary) -> Bool {
+        guard let executable = self.executableURL() else {
+            return false
+        }
+        let sessionTarget = session.requests
+            .flatMap(\.physicalRequests)
+            .compactMap(\.sessionPath)
+            .first(where: { FileManager.default.fileExists(atPath: $0) })
+            ?? session.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sessionTarget.isEmpty,
+              !sessionTarget.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+        else {
+            return false
+        }
+        let workspace = session.workspacePath.flatMap { value -> String? in
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        } ?? FileManager.default.homeDirectoryForCurrentUser.path
+        let command = "cd -- \(Self.shellQuote(workspace))"
+            + " && exec \(Self.shellQuote(executable.path))"
+            + " --session \(Self.shellQuote(sessionTarget))"
+        let script = """
+        #!/bin/zsh
+        command rm -f -- "$0"
+        \(command)
+        """
+        let scriptURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TokenBar-Pi-\(UUID().uuidString).command")
+        do {
+            try Data(script.utf8).write(to: scriptURL, options: .atomic)
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0o700],
+                ofItemAtPath: scriptURL.path)
+            guard NSWorkspace.shared.open(scriptURL) else {
+                try? FileManager.default.removeItem(at: scriptURL)
+                return false
+            }
+            return true
+        } catch {
+            try? FileManager.default.removeItem(at: scriptURL)
+            return false
+        }
+    }
+
+    private func executableURL() -> URL? {
+        var candidates: [URL] = []
+        if let configured = self.environment["PI_BIN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !configured.isEmpty
+        {
+            candidates.append(URL(fileURLWithPath: configured))
+        }
+        let home = self.environment["HOME"].flatMap { value -> String? in
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        } ?? FileManager.default.homeDirectoryForCurrentUser.path
+        let piAgentDir = self.environment["PI_CODING_AGENT_DIR"].flatMap { value -> String? in
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        } ?? URL(fileURLWithPath: home).appendingPathComponent(".pi/agent").path
+        candidates.append(URL(fileURLWithPath: piAgentDir).appendingPathComponent("bin/pi"))
+        candidates.append(URL(fileURLWithPath: home).appendingPathComponent(".local/bin/pi"))
+        candidates.append(URL(fileURLWithPath: "/opt/homebrew/bin/pi"))
+        candidates.append(URL(fileURLWithPath: "/usr/local/bin/pi"))
+        return candidates.first(where: {
+            FileManager.default.isExecutableFile(atPath: $0.path)
+        })
+    }
+
+    private static func shellQuote(_ value: String) -> String {
+        "'\(value.replacingOccurrences(of: "'", with: "'\\\"'\\\"'"))'"
+    }
+}
+
 struct ClaudeDesktopSessionResolver {
     private struct Record: Decodable {
         let sessionId: String
@@ -571,6 +664,79 @@ struct AntigravitySessionResolver {
         self.antigravityHome = nil
         self.configDirectory = nil
         self.databaseURL = databaseURL
+    }
+
+    /// Resolves a side-question conversation ID to its owning root conversation
+    /// via `conversation_parents` so sidebar navigation opens the parent session.
+    func navigationConversationID(for conversationID: String) -> String {
+        var database: OpaquePointer?
+        defer { sqlite3_close(database) }
+        guard self.openReadonlyDatabase(into: &database) else {
+            return conversationID
+        }
+        var current = conversationID
+        var visited: Set<String> = [conversationID]
+        for _ in 0 ..< 16 {
+            var statement: OpaquePointer?
+            let sql = "SELECT parent_id FROM conversation_parents WHERE conversation_id = ? LIMIT 1"
+            guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
+                break
+            }
+            defer { sqlite3_finalize(statement) }
+            sqlite3_bind_text(
+                statement,
+                1,
+                current,
+                -1,
+                unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            guard sqlite3_step(statement) == SQLITE_ROW,
+                  let parent = Self.text(statement, 0),
+                  visited.insert(parent).inserted
+            else {
+                break
+            }
+            current = parent
+        }
+        return current
+    }
+
+    private func openReadonlyDatabase(into database: inout OpaquePointer?) -> Bool {
+        var shouldTryImmutable = false
+        let openResult = sqlite3_open_v2(self.databaseURL.path, &database, SQLITE_OPEN_READONLY, nil)
+        if openResult == SQLITE_OK {
+            sqlite3_busy_timeout(database, 1000)
+            var probe: OpaquePointer?
+            let probeResult = sqlite3_prepare_v2(
+                database,
+                "SELECT 1 FROM sqlite_master LIMIT 1",
+                -1,
+                &probe,
+                nil)
+            sqlite3_finalize(probe)
+            if probeResult == SQLITE_OK {
+                return true
+            }
+            shouldTryImmutable = probeResult == SQLITE_CANTOPEN || probeResult == SQLITE_READONLY
+            sqlite3_close(database)
+            database = nil
+        } else {
+            shouldTryImmutable = openResult == SQLITE_CANTOPEN || openResult == SQLITE_READONLY
+            sqlite3_close(database)
+            database = nil
+        }
+        guard shouldTryImmutable else { return false }
+        let immutableURI = self.databaseURL.absoluteString + "?immutable=1"
+        guard sqlite3_open_v2(
+            immutableURI,
+            &database,
+            SQLITE_OPEN_READONLY | SQLITE_OPEN_URI,
+            nil) == SQLITE_OK
+        else {
+            sqlite3_close(database)
+            database = nil
+            return false
+        }
+        return true
     }
 
     func target(for conversationID: String) -> AntigravitySessionTarget? {
@@ -804,8 +970,15 @@ final class AntigravityConversationNavigator: @unchecked Sendable {
                 return
             }
 
-            let resolvedTarget = AntigravitySessionResolver().target(for: conversationID)
-            let resolvedTitle = expectedTitle ?? resolvedTarget?.title
+            let resolver = AntigravitySessionResolver()
+            let navigationID = resolver.navigationConversationID(for: conversationID)
+            let isSideQuestion = navigationID != conversationID
+            if isSideQuestion {
+                Self.logger.info(
+                    "Resolved Antigravity side question \(conversationID, privacy: .public) to parent \(navigationID, privacy: .public)")
+            }
+            let resolvedTarget = resolver.target(for: navigationID)
+            let resolvedTitle = (isSideQuestion ? nil : expectedTitle) ?? resolvedTarget?.title
             let resolvedProjectID = resolvedTarget?.projectID
             let resolvedWorkspaceName = Self.workspaceFolderName(from: workspacePath)
                 ?? Self.workspaceFolderName(from: resolvedTarget?.workspacePath)
@@ -820,7 +993,7 @@ final class AntigravityConversationNavigator: @unchecked Sendable {
 
                 let justExpandedUI = didToggleSidebar || didExpandSection
                 let outcome = self.tryPressConversationLink(
-                    conversationID: conversationID,
+                    conversationID: navigationID,
                     expectedTitle: resolvedTitle,
                     expectedProjectID: resolvedProjectID,
                     expectedWorkspaceName: resolvedWorkspaceName,
@@ -830,12 +1003,12 @@ final class AntigravityConversationNavigator: @unchecked Sendable {
                 switch outcome {
                 case let .pressed(pid, root, window):
                     Self.logger.info(
-                        "Navigated to Antigravity session \(conversationID, privacy: .public) on attempt \(attempt)")
+                        "Navigated to Antigravity session \(navigationID, privacy: .public) on attempt \(attempt)")
                     self.ensureMessageInputFocused(
                         pid: pid,
                         root: root,
                         window: window,
-                        conversationID: conversationID,
+                        conversationID: navigationID,
                         generation: currentGeneration)
                     return
                 case let .retry(sawLoadedSidebar, sawLocalHub):

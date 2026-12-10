@@ -105,7 +105,11 @@ pub fn open_task_session(
                 .map_err(|_| "无法打开 Claude，请确认已安装并注册应用链接。".into())
         }
         "antigravity" => {
-            let conv_id = task_id.to_string();
+            let nav_id = tokenbar_helper::desktop_tasks::resolve_antigravity_navigation_id(
+                antigravity_root,
+                task_id,
+            );
+            let conv_id = nav_id.clone();
             let agy_root = antigravity_root.to_path_buf();
             std::thread::spawn(move || {
                 sync_antigravity_read_annotation(&agy_root, &conv_id);
@@ -136,13 +140,16 @@ pub fn open_task_session(
                 }
             }
             #[cfg(windows)]
-            win::navigate_antigravity(
-                task_id.to_string(),
-                title.map(str::to_string),
-                workspace_path
-                    .and_then(|p| Path::new(p).file_name())
-                    .map(|n| n.to_string_lossy().into_owned()),
-            );
+            {
+                let nav_title = (nav_id == task_id).then(|| title.map(str::to_string)).flatten();
+                win::navigate_antigravity(
+                    nav_id,
+                    nav_title,
+                    workspace_path
+                        .and_then(|p| Path::new(p).file_name())
+                        .map(|n| n.to_string_lossy().into_owned()),
+                );
+            }
             Ok(())
         }
         _ => Err("暂不支持直接打开该平台会话。".into()),

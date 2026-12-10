@@ -9,6 +9,8 @@ struct AntigravityAnnotation: Equatable, Sendable {
     let lastUserViewAt: Date?
     let markedAsUnread: Bool
     let isArchived: Bool
+    let sideQuestionCascadeIDs: [String]
+    let sideQuestionTitles: [String: String]
 }
 
 struct AntigravitySubagentInfo: Equatable, Sendable {
@@ -59,6 +61,7 @@ struct AntigravityDelegationSummary: Equatable, Sendable {
 
 struct AntigravitySessionSnapshot: Equatable, Sendable {
     let id: String
+    var parentConversationID: String? = nil
     let title: String?
     let preview: String?
     let workspacePath: String?
@@ -160,8 +163,152 @@ private final class AntigravityStepDatabaseCache: @unchecked Sendable {
     }
 }
 
+private struct AntigravitySideQuestionTranscriptSnapshot: Equatable {
+    let modifiedAt: Date
+    let size: UInt64
+    let hasUserTurn: Bool
+    let lastUserInputAt: Date?
+    let lastUserInputStepIndex: Int?
+    let lastTurnAt: Date?
+    let hasPendingModelTurn: Bool
+}
+
+private final class AntigravitySideQuestionTranscriptCache: @unchecked Sendable {
+    private static let maxTailBytes: UInt64 = 4 * 1024 * 1024
+    private let lock = NSLock()
+    private var entries: [String: AntigravitySideQuestionTranscriptSnapshot] = [:]
+
+    func snapshot(at transcriptURL: URL) -> AntigravitySideQuestionTranscriptSnapshot? {
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: transcriptURL.path),
+              let modifiedAt = attrs[.modificationDate] as? Date,
+              let size = (attrs[.size] as? NSNumber)?.uint64Value,
+              size > 0
+        else {
+            self.remove(path: transcriptURL.path)
+            return nil
+        }
+
+        self.lock.lock()
+        if let cached = self.entries[transcriptURL.path],
+           cached.modifiedAt == modifiedAt,
+           cached.size == size
+        {
+            self.lock.unlock()
+            return cached
+        }
+        self.lock.unlock()
+
+        let loaded = Self.parse(at: transcriptURL, modifiedAt: modifiedAt, size: size)
+        self.lock.lock()
+        if self.entries.count > 256 {
+            self.entries.removeAll(keepingCapacity: true)
+        }
+        self.entries[transcriptURL.path] = loaded
+        self.lock.unlock()
+        return loaded
+    }
+
+    private static func parse(
+        at url: URL,
+        modifiedAt: Date,
+        size: UInt64) -> AntigravitySideQuestionTranscriptSnapshot
+    {
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return AntigravitySideQuestionTranscriptSnapshot(
+                modifiedAt: modifiedAt,
+                size: size,
+                hasUserTurn: false,
+                lastUserInputAt: nil,
+                lastUserInputStepIndex: nil,
+                lastTurnAt: modifiedAt,
+                hasPendingModelTurn: false)
+        }
+        defer { try? handle.close() }
+        var skipFirstPartialLine = false
+        if size > Self.maxTailBytes {
+            try? handle.seek(toOffset: size - Self.maxTailBytes)
+            skipFirstPartialLine = true
+        }
+        let data = (try? handle.readToEnd()) ?? Data()
+        let text = String(decoding: data, as: UTF8.self)
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: true)[...]
+        if skipFirstPartialLine, !lines.isEmpty {
+            lines = lines.dropFirst()
+        }
+
+        var hasUserTurn = false
+        var lastUserInputAt: Date?
+        var lastUserInputStepIndex: Int?
+        var lastTurnAt: Date?
+        var hasPendingModelTurn = false
+
+        for line in lines {
+            guard line.contains("\"USER_INPUT\"")
+                || line.contains("\"PLANNER_RESPONSE\"")
+                || line.contains("\"GENERIC\"")
+            else {
+                continue
+            }
+            guard let lineData = line.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any]
+            else {
+                continue
+            }
+            let type = object["type"] as? String ?? ""
+            let source = object["source"] as? String ?? ""
+            let ts = DesktopUnreadTurnReader.antigravityTimestamp(object)
+            switch (type, source) {
+            case ("USER_INPUT", "USER_EXPLICIT"):
+                guard DesktopUnreadTurnReader.antigravityHumanText(object["content"] as? String) != nil else {
+                    continue
+                }
+                hasUserTurn = true
+                lastUserInputAt = ts ?? lastUserInputAt
+                if let step = (object["step_index"] as? NSNumber)?.intValue, step > 0 {
+                    lastUserInputStepIndex = step
+                }
+                if let ts {
+                    lastTurnAt = ts
+                }
+                hasPendingModelTurn = true
+            case ("GENERIC", "MODEL"):
+                if let ts {
+                    lastTurnAt = ts
+                }
+                hasPendingModelTurn = true
+            case ("PLANNER_RESPONSE", "MODEL"):
+                if let ts {
+                    lastTurnAt = ts
+                }
+                let status = (object["status"] as? String)?.uppercased() ?? ""
+                let calls = object["tool_calls"] as? [[String: Any]] ?? []
+                hasPendingModelTurn = status == "RUNNING" || status == "PENDING" || !calls.isEmpty
+            default:
+                continue
+            }
+        }
+
+        return AntigravitySideQuestionTranscriptSnapshot(
+            modifiedAt: modifiedAt,
+            size: size,
+            hasUserTurn: hasUserTurn,
+            lastUserInputAt: lastUserInputAt,
+            lastUserInputStepIndex: lastUserInputStepIndex,
+            lastTurnAt: lastTurnAt ?? modifiedAt,
+            hasPendingModelTurn: hasPendingModelTurn)
+    }
+
+    private func remove(path: String) {
+        self.lock.lock()
+        self.entries.removeValue(forKey: path)
+        self.lock.unlock()
+    }
+}
+
 extension DesktopUnreadTaskReader {
     private static let antigravityStepCache = AntigravityStepDatabaseCache()
+    private static let antigravitySideTranscriptCache = AntigravitySideQuestionTranscriptCache()
 
     func antigravityTranscriptURL(conversationID: String) -> URL? {
         guard !conversationID.isEmpty,
@@ -684,7 +831,12 @@ extension DesktopUnreadTaskReader {
         }
 
         let archivedFromFTS = Self.antigravityArchivedIDs(in: database)
-        let conversationParents = Self.antigravityConversationParents(in: database)
+        var conversationParents = Self.antigravityConversationParents(in: database)
+        for (parentID, annotation) in annotations where !annotation.sideQuestionCascadeIDs.isEmpty {
+            for sideID in annotation.sideQuestionCascadeIDs where conversationParents[sideID] == nil {
+                conversationParents[sideID] = parentID
+            }
+        }
         let sql = """
             SELECT conversation_id, \(column("title")), \(column("preview")),
                    \(column("step_count")), \(column("last_modified_time")),
@@ -756,7 +908,7 @@ extension DesktopUnreadTaskReader {
             return nil
         }
 
-        func rootConversationID(for id: String) -> String? {
+        func resolveRootParent(for id: String) -> String? {
             var current = id
             var visited: Set<String> = [id]
             var hops = 0
@@ -768,13 +920,96 @@ extension DesktopUnreadTaskReader {
             return current != id ? current : nil
         }
 
+        struct SynthesizedSideQuestion {
+            let id: String
+            let parentID: String
+            let title: String?
+            let workspacePath: String?
+            let lastModifiedAt: Date?
+            let lastUserInputAt: Date?
+            let lastUserInputStepIndex: Int?
+            let parentAnnotation: AntigravityAnnotation?
+            let isArchived: Bool
+            let isKilled: Bool
+            let hasActiveRunStatus: Bool
+            let notFullyIdle: Bool
+        }
+
+        var synthesizedSides: [String: SynthesizedSideQuestion] = [:]
+        for (sideID, _) in conversationParents where rows[sideID] == nil {
+            guard let parentID = resolveRootParent(for: sideID),
+                  let parentRow = rows[parentID],
+                  parentRow.parentID == nil || parentRow.parentID?.isEmpty == true
+            else {
+                continue
+            }
+            let parentAnnotation = annotations[parentID]
+            let parentArchived = archivedFromFTS.contains(parentID) || parentAnnotation?.isArchived == true
+            let sideArchived = archivedFromFTS.contains(sideID) || annotations[sideID]?.isArchived == true
+            if parentArchived || sideArchived {
+                continue
+            }
+            let transcriptSnapshot = self.antigravityTranscriptURL(conversationID: sideID)
+                .flatMap { Self.antigravitySideTranscriptCache.snapshot(at: $0) }
+            let stepSnapshot = self.antigravityStepSnapshot(conversationID: sideID)
+            let lastStepStatus = stepSnapshot?.lastStatus
+            let isLatestStepActive = lastStepStatus == 1 || lastStepStatus == 2 || lastStepStatus == 9
+            let isLastStepCancelled = lastStepStatus == 6 || lastStepStatus == 12
+            let hasRunningSteps = stepSnapshot.map { !$0.runningIndices.isEmpty } ?? false
+            guard transcriptSnapshot != nil || isLatestStepActive || hasRunningSteps else {
+                continue
+            }
+
+            let rawSideTitle = annotations[sideID]?.title ?? parentAnnotation?.sideQuestionTitles[sideID]
+            let parentTitle = parentAnnotation?.title ?? parentRow.title
+            let title = Self.formatSideQuestionTitle(sideTitle: rawSideTitle, parentTitle: parentTitle)
+            let lastModifiedAt = transcriptSnapshot?.lastTurnAt
+                ?? stepSnapshot?.signature.walModifiedAt
+                ?? stepSnapshot?.signature.dbModifiedAt
+            let hasPendingModelTurn = transcriptSnapshot?.hasPendingModelTurn == true
+            let hasActiveRunStatus = !isLastStepCancelled && (isLatestStepActive || hasPendingModelTurn)
+
+            synthesizedSides[sideID] = SynthesizedSideQuestion(
+                id: sideID,
+                parentID: parentID,
+                title: title,
+                workspacePath: parentRow.workspacePath,
+                lastModifiedAt: lastModifiedAt,
+                lastUserInputAt: transcriptSnapshot?.lastUserInputAt,
+                lastUserInputStepIndex: transcriptSnapshot?.lastUserInputStepIndex,
+                parentAnnotation: parentAnnotation,
+                isArchived: false,
+                isKilled: parentRow.isKilled,
+                hasActiveRunStatus: hasActiveRunStatus,
+                notFullyIdle: hasActiveRunStatus || hasRunningSteps)
+        }
+
+        func delegationOwnerID(for id: String) -> String? {
+            var current = id
+            var visited: Set<String> = [id]
+            var hops = 0
+            while let parent = directParent(of: current), hops < 16 {
+                guard visited.insert(parent).inserted else { break }
+                if synthesizedSides[parent] != nil {
+                    return parent
+                }
+                current = parent
+                hops += 1
+            }
+            return current != id ? current : nil
+        }
+
         var descendantsByRoot: [String: [RawSummary]] = [:]
         var rootsWithAnyActiveChild = Set<String>()
         for row in rows.values {
-            guard let rootID = rootConversationID(for: row.id), rows[rootID] != nil else { continue }
-            descendantsByRoot[rootID, default: []].append(row)
+            guard let ownerID = delegationOwnerID(for: row.id),
+                  rows[ownerID] != nil || synthesizedSides[ownerID] != nil
+            else {
+                continue
+            }
+            descendantsByRoot[ownerID, default: []].append(row)
             if !row.isKilled && (row.hasActiveRunStatus || row.notFullyIdle) {
-                rootsWithAnyActiveChild.insert(rootID)
+                rootsWithAnyActiveChild.insert(ownerID)
             }
         }
 
@@ -1023,7 +1258,45 @@ extension DesktopUnreadTaskReader {
                 delegation: delegations[row.id],
                 hasAnyActiveChild: rootsWithAnyActiveChild.contains(row.id))
         }
+        for side in synthesizedSides.values {
+            let lastModifiedSeconds = side.lastModifiedAt.map { Int64(floor($0.timeIntervalSince1970)) } ?? 0
+            guard lastModifiedSeconds > 0 || side.hasActiveRunStatus || side.notFullyIdle || delegations[side.id] != nil else {
+                continue
+            }
+            sessions[side.id] = AntigravitySessionSnapshot(
+                id: side.id,
+                parentConversationID: side.parentID,
+                title: side.title,
+                preview: nil,
+                workspacePath: side.workspacePath,
+                lastModifiedAt: side.lastModifiedAt,
+                lastModifiedSeconds: lastModifiedSeconds,
+                lastUserInputAt: side.lastUserInputAt,
+                lastUserInputStepIndex: side.lastUserInputStepIndex,
+                lastUserViewAt: side.parentAnnotation?.lastUserViewAt,
+                lastUserViewSeconds: side.parentAnnotation?.lastUserViewSeconds,
+                lastUserViewMillis: side.parentAnnotation?.lastUserViewMillis,
+                annotationModifiedAt: side.parentAnnotation?.modifiedAt,
+                hasAnnotation: side.parentAnnotation != nil,
+                markedAsUnread: false,
+                isArchived: side.isArchived,
+                isKilled: side.isKilled,
+                hasActiveRunStatus: side.hasActiveRunStatus,
+                notFullyIdle: side.notFullyIdle,
+                delegation: delegations[side.id],
+                hasAnyActiveChild: rootsWithAnyActiveChild.contains(side.id))
+        }
         return (sessions, annotations, updatedSubagents, updatedSwarms, false)
+    }
+
+    static func formatSideQuestionTitle(sideTitle: String?, parentTitle: String?) -> String {
+        if let sideTitle, !sideTitle.isEmpty {
+            return sideTitle.hasPrefix("Side · ") ? sideTitle : "Side · \(sideTitle)"
+        }
+        if let parentTitle, !parentTitle.isEmpty {
+            return "Side · \(parentTitle)"
+        }
+        return "Side Question"
     }
 
     private func antigravitySubagentMetadataURL(ownerID: String, childID: String) -> URL? {
@@ -1144,6 +1417,29 @@ extension DesktopUnreadTaskReader {
         }
         let markedAsUnread = text.contains(#/marked_as_unread\s*:\s*true\b/#)
         let isArchived = text.contains(#/\barchived\s*:\s*true\b/#)
+        var sideQuestionCascadeIDs: [String] = []
+        var seenSideIDs = Set<String>()
+        for match in text.matches(of: #/side_question_cascade_ids\s*:\s*"((?:\\.|[^"\\])*)"/#) {
+            if let sideID = Self.unescapePbtxtString(String(match.output.1))?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !sideID.isEmpty,
+               seenSideIDs.insert(sideID).inserted
+            {
+                sideQuestionCascadeIDs.append(sideID)
+            }
+        }
+        var sideQuestionTitles: [String: String] = [:]
+        for match in text.matches(
+            of: #/side_question_titles\s*:\s*\{[^}]*\bkey\s*:\s*"((?:\\.|[^"\\])*)"[^}]*\bvalue\s*:\s*"((?:\\.|[^"\\])*)"[^}]*\}/#)
+        {
+            if let key = Self.unescapePbtxtString(String(match.output.1))?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !key.isEmpty,
+               let value = Self.unescapePbtxtString(String(match.output.2)).flatMap(DesktopUnreadTurnReader.flattened)
+            {
+                sideQuestionTitles[key] = value
+            }
+        }
         return AntigravityAnnotation(
             modifiedAt: modifiedAt,
             title: title,
@@ -1151,7 +1447,9 @@ extension DesktopUnreadTaskReader {
             lastUserViewMillis: lastUserViewMillis,
             lastUserViewAt: lastUserViewAt,
             markedAsUnread: markedAsUnread,
-            isArchived: isArchived)
+            isArchived: isArchived,
+            sideQuestionCascadeIDs: sideQuestionCascadeIDs,
+            sideQuestionTitles: sideQuestionTitles)
     }
 
     private static func unescapePbtxtString(_ escaped: String) -> String? {
@@ -1393,6 +1691,18 @@ struct AntigravityUnreadTracker {
                 }
             }
         } else {
+            func didAdvanceInBackground(_ targetID: String) -> Bool {
+                guard !isAntigravityActive,
+                      let target = sessions[targetID],
+                      let previous = self.state.progress[targetID]
+                else {
+                    return false
+                }
+                let targetWorking = activeRunningIDs.contains(targetID)
+                return target.lastModifiedSeconds > previous.lastModifiedSeconds
+                    || (previous.isWorking && !targetWorking)
+            }
+
             for (id, session) in sessions where !session.isArchived {
                 let previousFocusMillis = self.state.progress[id]?.lastFocusMillis
                     ?? self.sessions[id]?.focusMillis(includingInput: true)
@@ -1411,13 +1721,10 @@ struct AntigravityUnreadTracker {
                     || session.lastModifiedSeconds > previousEffectiveViewed
                 let currentViewMillis = session.focusMillis(includingInput: false)
                 if hadUnreadTurn, currentViewMillis > previousFocusMillis {
-                    let isWorking = activeRunningIDs.contains(id)
-                    let turnAdvancedInBackground = !isAntigravityActive
-                        && (self.state.progress[id].map { previous in
-                            session.lastModifiedSeconds > previous.lastModifiedSeconds
-                                || (previous.isWorking && !isWorking)
-                        } ?? false)
-                    if isOpenSwitchSideEffect(id: id, viewMillis: currentViewMillis) || turnAdvancedInBackground {
+                    let turnAdvancedInBackground = didAdvanceInBackground(id)
+                        || (session.parentConversationID.map(didAdvanceInBackground) ?? false)
+                    let switchCheckID = session.parentConversationID ?? id
+                    if isOpenSwitchSideEffect(id: switchCheckID, viewMillis: currentViewMillis) || turnAdvancedInBackground {
                         self.state.unseenViewMillis[id] = max(
                             self.state.unseenViewMillis[id] ?? 0,
                             currentViewMillis)
@@ -1430,6 +1737,7 @@ struct AntigravityUnreadTracker {
             let advancedCandidates = sessions.values.compactMap { session
                 -> (id: String, at: Date, millis: Int64, previousMillis: Int64)? in
                 guard !session.isArchived,
+                      session.parentConversationID == nil,
                       let at = session.focusAt(includingInput: isAntigravityActive)
                 else {
                     return nil
@@ -1468,6 +1776,10 @@ struct AntigravityUnreadTracker {
         let activeShownID = isAntigravityActive
             ? (self.state.shownSessionID ?? Self.initialShownSession(in: sessions)?.id)
             : nil
+        func isShownInForeground(_ session: AntigravitySessionSnapshot) -> Bool {
+            guard let activeShownID else { return false }
+            return session.id == activeShownID || session.parentConversationID == activeShownID
+        }
         for id in self.waiting.subtracting(waiting) where !activeRunningIDs.contains(id) {
             if let session = sessions[id], session.lastModifiedSeconds > 0 {
                 self.state.viewedSeconds[id] = max(
@@ -1476,25 +1788,33 @@ struct AntigravityUnreadTracker {
                 self.state.unseenViewMillis.removeValue(forKey: id)
             }
         }
-        for id in waiting.subtracting(self.waiting) where id != activeShownID {
+        for id in waiting.subtracting(self.waiting) {
+            guard let session = sessions[id], !isShownInForeground(session) else { continue }
             self.state.waitingUnreadIDs.insert(id)
         }
         self.state.waitingUnreadIDs.formIntersection(waiting)
-        if let activeShownID {
-            self.state.waitingUnreadIDs.remove(activeShownID)
+        if activeShownID != nil {
+            self.state.waitingUnreadIDs = self.state.waitingUnreadIDs.filter { id in
+                guard let session = sessions[id] else { return false }
+                return !isShownInForeground(session)
+            }
         }
 
         if self.hasBaseline,
            isAntigravityActive,
-           let shownID = activeShownID,
-           let shown = sessions[shownID],
-           !activeRunningIDs.contains(shownID),
-           shown.lastModifiedSeconds > 0
+           activeShownID != nil
         {
-            self.state.viewedSeconds[shownID] = max(
-                self.state.viewedSeconds[shownID] ?? 0,
-                shown.lastModifiedSeconds)
-            self.state.unseenViewMillis.removeValue(forKey: shownID)
+            for (id, session) in sessions
+                where !session.isArchived
+                    && isShownInForeground(session)
+                    && !activeRunningIDs.contains(id)
+                    && session.lastModifiedSeconds > 0
+            {
+                self.state.viewedSeconds[id] = max(
+                    self.state.viewedSeconds[id] ?? 0,
+                    session.lastModifiedSeconds)
+                self.state.unseenViewMillis.removeValue(forKey: id)
+            }
         }
 
         self.sessions = sessions
@@ -1558,15 +1878,16 @@ struct AntigravityUnreadTracker {
             max(sessionModified, effectiveSeconds))
         self.state.unseenViewMillis.removeValue(forKey: id)
         self.state.waitingUnreadIDs.remove(id)
+        let focusID = self.sessions[id]?.parentConversationID ?? id
         let nowMillis = Int64((now.timeIntervalSince1970 * 1_000).rounded())
-        let baselineViewMillis = self.sessions[id]?.focusMillis(includingInput: false) ?? 0
+        let baselineViewMillis = self.sessions[focusID]?.focusMillis(includingInput: false) ?? 0
         self.pendingOpen = PendingOpen(
-            id: id,
+            id: focusID,
             at: now,
             atMillis: nowMillis,
             baselineViewMillis: baselineViewMillis,
             switchedAtMillis: nil)
-        self.recordFocusChange(to: id, at: now, now: now, forceAppend: true)
+        self.recordFocusChange(to: focusID, at: now, now: now, forceAppend: true)
     }
 
     mutating func markCancelledViewed(id: String, lastModifiedSeconds: Int64) {
@@ -1604,7 +1925,7 @@ struct AntigravityUnreadTracker {
         in sessions: [String: AntigravitySessionSnapshot]) -> (id: String, at: Date, millis: Int64)?
     {
         sessions.values
-            .filter { !$0.isArchived }
+            .filter { !$0.isArchived && $0.parentConversationID == nil }
             .compactMap { session -> (id: String, at: Date, millis: Int64, inputAt: Date, modifiedAt: Date)? in
                 guard let at = session.focusAt(includingInput: true) else { return nil }
                 return (
@@ -2405,7 +2726,8 @@ final class AntigravityDesktopTaskSource: DesktopPlatformTaskSource, @unchecked 
                 askQuestion: waiting[id],
                 turnDuration: turn?.duration,
                 workspacePath: session.workspacePath,
-                updatedAt: session.lastModifiedAt)
+                updatedAt: session.lastModifiedAt,
+                parentID: session.parentConversationID)
         }.sorted {
             ($0.updatedAt ?? .distantPast, $0.id) > ($1.updatedAt ?? .distantPast, $1.id)
         }

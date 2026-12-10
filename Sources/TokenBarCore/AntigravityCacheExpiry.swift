@@ -227,6 +227,7 @@ final class AntigravityCacheExpiryScanner {
         now: Date) -> Bool
     {
         guard !session.isArchived, !session.isKilled else { return false }
+        guard session.parentConversationID == nil else { return false }
         guard id != assistantID else { return false }
         guard !activeRunningIDs.contains(id) else { return false }
         guard !runningBgOrigins.contains(id), !archiveOnStopIDs.contains(id) else { return false }

@@ -21,6 +21,8 @@ public struct DesktopUnreadTask: Equatable, Identifiable, Sendable {
     public let turnDuration: TimeInterval?
     public let workspacePath: String?
     public let updatedAt: Date?
+    /// Parent root conversation ID when this task is an Antigravity side question.
+    public let parentID: String?
 
     public init(
         platform: TokenPlatform,
@@ -31,7 +33,8 @@ public struct DesktopUnreadTask: Equatable, Identifiable, Sendable {
         askQuestion: String? = nil,
         turnDuration: TimeInterval?,
         workspacePath: String?,
-        updatedAt: Date?)
+        updatedAt: Date?,
+        parentID: String? = nil)
     {
         self.platform = platform
         self.id = id
@@ -42,6 +45,7 @@ public struct DesktopUnreadTask: Equatable, Identifiable, Sendable {
         self.turnDuration = turnDuration
         self.workspacePath = workspacePath
         self.updatedAt = updatedAt
+        self.parentID = parentID
     }
 }
 
@@ -338,8 +342,10 @@ public final class DesktopUnreadTaskMonitor {
     public func markOpened(platform: TokenPlatform, id: String) {
         guard self.enabledPlatforms.contains(platform) else { return }
         let now = Date()
-        let currentUpdatedAt = self.reported[platform]?.first(where: { $0.id == id })?.updatedAt
-            ?? self.held[platform]?[id]?.task.updatedAt
+        let reportedTask = self.reported[platform]?.first(where: { $0.id == id })
+        let heldTask = self.held[platform]?[id]?.task
+        let currentUpdatedAt = reportedTask?.updatedAt ?? heldTask?.updatedAt
+        let focusID = reportedTask?.parentID ?? heldTask?.parentID ?? id
         let effectiveOpenedAt = max(now, currentUpdatedAt ?? .distantPast)
         self.openedAt[platform, default: [:]][id] = effectiveOpenedAt
         if self.pinnedAssistantsByPlatform[platform]?.id == id {
@@ -350,12 +356,12 @@ public final class DesktopUnreadTaskMonitor {
         if platform == .claude || platform == .antigravity {
             self.opens[platform] = (self.opens[platform] ?? []).filter {
                 now.timeIntervalSince($0.at) < Self.visitHistoryLimit
-            } + [(id, now)]
+            } + [(focusID, now)]
         }
         if platform == .antigravity {
             self.antigravityFocus = self.antigravityFocus.filter {
                 now.timeIntervalSince($0.at) < Self.visitHistoryLimit
-            } + [DesktopFocusChange(sessionID: id, at: now)]
+            } + [DesktopFocusChange(sessionID: focusID, at: now)]
             self.watcher?.markViewed(platform: .antigravity, id: id, at: effectiveOpenedAt)
         }
         _ = self.held[platform]?.removeValue(forKey: id)
@@ -585,7 +591,7 @@ public final class DesktopUnreadTaskMonitor {
             guard let focus else {
                 return (visit.end ?? now).timeIntervalSince(visit.start) >= Self.readDwell
             }
-            return self.claudeVisitRead(task.id, on: platform, visit: visit, focus: focus, now: now)
+            return self.claudeVisitRead(task.parentID ?? task.id, on: platform, visit: visit, focus: focus, now: now)
         }
     }
 
