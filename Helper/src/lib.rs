@@ -18,6 +18,7 @@ pub mod memory;
 pub mod pricing;
 pub mod openrouter;
 pub mod opencode;
+pub mod pi;
 pub mod usage;
 pub mod desktop_tasks;
 pub mod workbench;
@@ -896,7 +897,7 @@ pub fn build_snapshot_with_context_windows(
         .iter()
         .map(|message| message.client.clone())
         .collect::<BTreeSet<_>>();
-    let known_platforms = ["codex", "claude", "grok", "antigravity", "workbuddy", "with", "opencode"];
+    let known_platforms = ["codex", "claude", "grok", "antigravity", "workbuddy", "with", "opencode", "pi"];
     let mut platforms = known_platforms
         .iter()
         .map(|platform| (*platform).to_string())

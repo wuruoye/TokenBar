@@ -2102,6 +2102,7 @@ enum PlatformStatusIcon {
         case .codex: "ProviderIcon-codex"
         case .claude: "ProviderIcon-claude"
         case .antigravity: "ProviderIcon-antigravity"
+        case .pi: "ProviderIcon-pi"
         default: nil
         }
     }

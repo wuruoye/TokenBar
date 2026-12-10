@@ -707,6 +707,7 @@ enum DemoPreviewRenderer {
             environment["TOKENBAR_DEMO_SHOWS_WORKBUDDY"] != "0" ? .workbuddy : nil,
             environment["TOKENBAR_DEMO_SHOWS_WITH"] != "0" ? .with : nil,
             environment["TOKENBAR_DEMO_SHOWS_OPENCODE"] != "0" ? .opencode : nil,
+            environment["TOKENBAR_DEMO_SHOWS_PI"] != "0" ? .pi : nil,
         ].compactMap { $0 }
         _ = model.updateEnabledPlatforms(demoPlatforms)
         if let rawScope = environment["TOKENBAR_DEMO_SCOPE"] {
@@ -823,6 +824,7 @@ enum DemoPreviewRenderer {
             environment["TOKENBAR_DEMO_SHOWS_WORKBUDDY"] == "1" ? .workbuddy : nil,
             environment["TOKENBAR_DEMO_SHOWS_WITH"] == "1" ? .with : nil,
             environment["TOKENBAR_DEMO_SHOWS_OPENCODE"] == "1" ? .opencode : nil,
+            environment["TOKENBAR_DEMO_SHOWS_PI"] == "1" ? .pi : nil,
         ].compactMap { $0 }
         _ = model.updateEnabledPlatforms(demoPlatforms)
         if let rawScope = environment["TOKENBAR_DEMO_SCOPE"] {

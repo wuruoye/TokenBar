@@ -107,6 +107,7 @@ public final class TokenBarSettings {
     public static let defaultShowsWorkBuddy = true
     public static let defaultShowsWith = true
     public static let defaultShowsOpenCode = true
+    public static let defaultShowsPi = true
     public static let defaultUsesWeekdayWeeklyPacing = false
     public static let defaultShowsFullRequestContentOnHover = true
     public static let defaultShowsDesktopCard = false
@@ -193,6 +194,11 @@ public final class TokenBarSettings {
     public var showsOpenCode: Bool {
         get { self.isPlatformEnabled(.opencode) }
         set { self.setPlatformEnabled(newValue, for: .opencode) }
+    }
+
+    public var showsPi: Bool {
+        get { self.isPlatformEnabled(.pi) }
+        set { self.setPlatformEnabled(newValue, for: .pi) }
     }
 
     public var usesWeekdayWeeklyPacing: Bool {

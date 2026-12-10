@@ -121,6 +121,15 @@ public enum TokenProviderRegistry {
             appBundleIdentifier: "ai.opencode.desktop",
             showsStatusWeeklyQuota: false,
             supportsDesktopTasks: true),
+        TokenProviderDescriptor(
+            platform: .pi,
+            displayName: "Pi",
+            settingsTitle: "Show Pi",
+            statusAccessibilityName: "Pi",
+            shortLabel: "Pi",
+            settingsKeySuffix: "showsPi",
+            showsStatusWeeklyQuota: false,
+            supportsDesktopTasks: false),
     ]
 
     public static let platforms: [TokenPlatform] = Self.all.map(\.platform)

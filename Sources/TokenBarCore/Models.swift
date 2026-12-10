@@ -33,6 +33,7 @@ public struct TokenPlatform: RawRepresentable, Codable, Equatable, Hashable, Ide
     public static let workbuddy = TokenPlatform(rawValue: "workbuddy")
     public static let with = TokenPlatform(rawValue: "with")
     public static let opencode = TokenPlatform(rawValue: "opencode")
+    public static let pi = TokenPlatform(rawValue: "pi")
 }
 
 public struct TokenBreakdown: Codable, Equatable, Sendable {

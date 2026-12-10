@@ -30,6 +30,11 @@ use tokenbar_helper::opencode::{
     extract_request_detail as extract_opencode_request_detail, load_opencode_session_titles,
     parse_local_opencode_messages, LocalParseOptions as OpenCodeParseOptions,
 };
+use tokenbar_helper::pi::{
+    extract_request_detail as extract_pi_request_detail, load_pi_session_titles,
+    parse_local_pi_messages, price_message as price_pi_message,
+    LocalParseOptions as PiParseOptions,
+};
 use tokenbar_helper::workbuddy::{
     extract_request_detail as extract_workbuddy_request_detail, load_workbuddy_session_titles,
     parse_local_workbuddy_messages, LocalParseOptions as WorkBuddyParseOptions,
@@ -45,7 +50,7 @@ use tokenbar_helper::{
 };
 
 const DEFAULT_DAYS: usize = 30;
-const USAGE: &str = "usage: tokenbar-helper [--days COUNT] [--end-date YYYY-MM-DD] [--home-dir PATH] [--statistics-timezone utc|local] [--weekly-reset-ms MS] [--claude-weekly-reset-ms MS] [--grok-weekly-reset-ms MS] [--antigravity-weekly-reset-ms MS] [--openai-pricing-markdown PATH] [--codex-speed-markdown PATH] [--anthropic-pricing-markdown PATH] [--openrouter-pricing-json PATH] [--memory-database PATH] [--offline-pricing]\n       tokenbar-helper request-detail [--platform codex|claude|grok|antigravity|workbuddy|with] --session-path PATH --start-ms MS --end-ms MS\n       tokenbar-helper context-workbench list\n       tokenbar-helper context-workbench show --platform dsh|grok --session-id ID\n       tokenbar-helper memory-receiver --database PATH [--status-file PATH] [--port PORT] [--parent-pid PID]\n       tokenbar-helper decompress-zstd --path PATH --offset BYTES --length BYTES";
+const USAGE: &str = "usage: tokenbar-helper [--days COUNT] [--end-date YYYY-MM-DD] [--home-dir PATH] [--statistics-timezone utc|local] [--weekly-reset-ms MS] [--claude-weekly-reset-ms MS] [--grok-weekly-reset-ms MS] [--antigravity-weekly-reset-ms MS] [--openai-pricing-markdown PATH] [--codex-speed-markdown PATH] [--anthropic-pricing-markdown PATH] [--openrouter-pricing-json PATH] [--memory-database PATH] [--offline-pricing]\n       tokenbar-helper request-detail [--platform codex|claude|grok|antigravity|workbuddy|with|opencode|pi] --session-path PATH --start-ms MS --end-ms MS\n       tokenbar-helper context-workbench list\n       tokenbar-helper context-workbench show --platform dsh|grok --session-id ID\n       tokenbar-helper memory-receiver --database PATH [--status-file PATH] [--port PORT] [--parent-pid PID]\n       tokenbar-helper decompress-zstd --path PATH --offset BYTES --length BYTES";
 
 #[derive(Debug, PartialEq, Eq)]
 struct SnapshotConfig {
@@ -156,6 +161,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                     config.end_ms,
                 ),
                 "opencode" => extract_opencode_request_detail(
+                    &config.session_path,
+                    config.start_ms,
+                    config.end_ms,
+                ),
+                "pi" => extract_pi_request_detail(
                     &config.session_path,
                     config.start_ms,
                     config.end_ms,
@@ -300,6 +310,19 @@ fn run_snapshot(config: SnapshotConfig) -> Result<(), Box<dyn Error>> {
     )
     .map_err(io::Error::other)?;
     session_titles.extend(load_antigravity_session_titles(&antigravity_options));
+    let mut pi_messages = parse_local_pi_messages(
+        PiParseOptions {
+            home_dir: antigravity_options.home_dir.clone(),
+            use_env_roots,
+            since: antigravity_options.since.clone(),
+            until: antigravity_options.until.clone(),
+        },
+        &pricing,
+        &anthropic_pricing,
+        &google_pricing,
+    )
+    .unwrap_or_default();
+    session_titles.extend(load_pi_session_titles(&pi_messages));
 
     if config.openrouter_pricing_json.is_none()
         && !config.offline_pricing
@@ -309,6 +332,7 @@ fn run_snapshot(config: SnapshotConfig) -> Result<(), Box<dyn Error>> {
             &codex_messages,
             &claude_messages,
             &antigravity_messages,
+            &pi_messages,
         ]);
         if !unpriced_models.is_empty() {
             if let Some(dir) = tokenbar_helper::openrouter::default_cache_dir() {
@@ -327,6 +351,7 @@ fn run_snapshot(config: SnapshotConfig) -> Result<(), Box<dyn Error>> {
                         &mut codex_messages,
                         &mut claude_messages,
                         &mut antigravity_messages,
+                        &mut pi_messages,
                         &pricing,
                         &anthropic_pricing,
                         &google_pricing,
@@ -367,6 +392,7 @@ fn run_snapshot(config: SnapshotConfig) -> Result<(), Box<dyn Error>> {
     messages.extend(workbuddy_messages);
     messages.extend(with_messages);
     messages.extend(opencode_messages);
+    messages.extend(pi_messages);
     config
         .statistics_time_zone
         .normalize_message_dates(&mut messages);
@@ -455,6 +481,7 @@ fn reprice_unpriced_messages(
     codex_messages: &mut [UnifiedMessage],
     claude_messages: &mut [UnifiedMessage],
     antigravity_messages: &mut [UnifiedMessage],
+    pi_messages: &mut [UnifiedMessage],
     codex_pricing: &CodexPricing,
     anthropic_pricing: &AnthropicPricing,
     google_pricing: &GooglePricing,
@@ -502,6 +529,9 @@ fn reprice_unpriced_messages(
             message.token_costs = Some(costs);
             message.cost_source = CostSource::Estimated;
         }
+    }
+    for message in pi_messages {
+        price_pi_message(message, codex_pricing, anthropic_pricing, google_pricing);
     }
 }
 
@@ -813,9 +843,9 @@ fn parse_request_detail_args(
             Some("--platform") => {
                 let value = args.next().ok_or("--platform requires a value")?;
                 let value = value.to_str().ok_or("--platform must be valid UTF-8")?;
-                if !matches!(value, "codex" | "claude" | "grok" | "antigravity" | "workbuddy" | "with" | "opencode") {
+                if !matches!(value, "codex" | "claude" | "grok" | "antigravity" | "workbuddy" | "with" | "opencode" | "pi") {
                     return Err(
-                        "--platform must be codex, claude, grok, antigravity, workbuddy, with, or opencode".to_string()
+                        "--platform must be codex, claude, grok, antigravity, workbuddy, with, opencode, or pi".to_string()
                     );
                 }
                 platform = value.to_string();
