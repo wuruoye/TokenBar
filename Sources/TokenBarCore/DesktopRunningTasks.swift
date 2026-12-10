@@ -67,6 +67,7 @@ final class CodexTurnStateReader {
 
     struct TurnState: Equatable {
         var isRunning = false
+        var isHeadlessExec = false
         var startedAt: Date?
         /// The turn's latest progress note.
         var activity: String?
@@ -84,11 +85,12 @@ final class CodexTurnStateReader {
 
     private struct Progress {
         var offset: UInt64
+        var defaultIsHeadlessExec: Bool
         var state: TurnState
     }
 
     private enum Event {
-        case started(at: Date?)
+        case started(at: Date?, turnTrigger: String?)
         case ended
         case aborted
         case note(String)
@@ -112,8 +114,11 @@ final class CodexTurnStateReader {
 
     private var progress: [String: Progress] = [:]
 
-    func state(of url: URL, size: UInt64) -> TurnState {
-        if var known = self.progress[url.path], known.offset <= size {
+    func state(of url: URL, size: UInt64, defaultIsHeadlessExec: Bool = false) -> TurnState {
+        if var known = self.progress[url.path],
+           known.offset <= size,
+           known.defaultIsHeadlessExec == defaultIsHeadlessExec
+        {
             if known.offset < size {
                 known = self.advance(known, in: url, to: size)
                 self.progress[url.path] = known
@@ -123,24 +128,33 @@ final class CodexTurnStateReader {
         var events: [Event] = []
         var sawTurnBoundary = false
         var sawHumanPrompt = false
+        var needsTurnStart = false
         DesktopUnreadTurnReader.scanBackward(in: url, markers: Self.markers) { line in
             guard let event = Self.event(line) else { return false }
             events.append(event)
             switch event {
-            case .started, .ended, .aborted:
+            case .started:
                 sawTurnBoundary = true
+                needsTurnStart = false
+            case .ended, .aborted:
+                sawTurnBoundary = true
+            case .question:
+                needsTurnStart = true
             case .humanPrompt:
                 sawHumanPrompt = true
             default:
                 break
             }
-            return sawTurnBoundary && sawHumanPrompt
+            return sawTurnBoundary && sawHumanPrompt && !needsTurnStart
         }
-        var state = TurnState()
+        var state = TurnState(isHeadlessExec: defaultIsHeadlessExec)
         for event in events.reversed() {
-            Self.apply(event, to: &state)
+            Self.apply(event, to: &state, defaultIsHeadlessExec: defaultIsHeadlessExec)
         }
-        self.progress[url.path] = Progress(offset: size, state: state)
+        self.progress[url.path] = Progress(
+            offset: size,
+            defaultIsHeadlessExec: defaultIsHeadlessExec,
+            state: state)
         return state
     }
 
@@ -162,7 +176,10 @@ final class CodexTurnStateReader {
             where Self.markers.contains(where: { line.range(of: $0) != nil })
         {
             if let event = Self.event(Data(line)) {
-                Self.apply(event, to: &next.state)
+                Self.apply(
+                    event,
+                    to: &next.state,
+                    defaultIsHeadlessExec: next.defaultIsHeadlessExec)
             }
         }
         // A line still being written is read again once it ends.
@@ -170,12 +187,17 @@ final class CodexTurnStateReader {
         return next
     }
 
-    private static func apply(_ event: Event, to state: inout TurnState) {
+    private static func apply(
+        _ event: Event,
+        to state: inout TurnState,
+        defaultIsHeadlessExec: Bool)
+    {
         switch event {
-        case let .started(startedAt):
+        case let .started(startedAt, turnTrigger):
             state.isRunning = true
             state.startedAt = startedAt
             state.activity = nil
+            state.isHeadlessExec = turnTrigger.map { $0 == "exec" } ?? defaultIsHeadlessExec
         case .ended:
             state.isRunning = false
             state.startedAt = nil
@@ -191,6 +213,10 @@ final class CodexTurnStateReader {
                 state.activity = text
             }
         case let .question(question):
+            // Headless `codex exec` runs hold the thread writer lock and have no
+            // interactive UI to answer prompts, so tracking them leaves an Ask
+            // card that Codex Desktop cannot open or clear.
+            guard !state.isHeadlessExec else { return }
             state.pendingQuestions.removeAll { $0.id == question.id }
             state.pendingQuestions.append(question)
         case let .questionToolOutput(callID, isAcceptedPlaceholder):
@@ -255,7 +281,8 @@ final class CodexTurnStateReader {
             guard let payload = object["payload"] as? [String: Any] else { return nil }
             switch payload["type"] as? String {
             case "task_started":
-                return .started(at: timestamp)
+                let trigger = (payload["turn_attribution"] as? [String: Any])?["turn_trigger"] as? String
+                return .started(at: timestamp, turnTrigger: trigger)
             case "task_complete":
                 return .ended
             case "turn_aborted":
@@ -297,6 +324,12 @@ final class CodexTurnStateReader {
         }
     }
 
+    private static let codexPromptWrapperPrefixes = [
+        "# Context from my IDE setup:",
+        "# Files mentioned by the user:",
+        "# AGENTS.md",
+    ]
+
     private static func isCodexHumanPrompt(_ raw: String) -> Bool {
         var text = raw
         if let request = text.range(of: "## My request:") {
@@ -305,8 +338,8 @@ final class CodexTurnStateReader {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               !trimmed.hasPrefix("<"),
-              !trimmed.hasPrefix("#"),
-              !trimmed.hasPrefix("【后台完成】")
+              !trimmed.hasPrefix("【后台完成】"),
+              !Self.codexPromptWrapperPrefixes.contains(where: { trimmed.hasPrefix($0) })
         else {
             return false
         }

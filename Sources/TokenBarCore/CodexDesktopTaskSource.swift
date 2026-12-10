@@ -109,6 +109,7 @@ extension DesktopUnreadTaskReader {
         let workspacePath: String?
         let rolloutPath: String?
         let updatedAt: Date?
+        let isHeadlessExec: Bool
     }
 
     /// Codex threads that ran a turn since a moment, which includes every
@@ -151,7 +152,10 @@ extension DesktopUnreadTaskReader {
             guard isRecent || waitingIDs.contains(thread.id) else {
                 return backgroundTask
             }
-            let state = states.state(of: URL(fileURLWithPath: path), size: size)
+            let state = states.state(
+                of: URL(fileURLWithPath: path),
+                size: size,
+                defaultIsHeadlessExec: thread.isHeadlessExec)
             if let question = state.askQuestion {
                 waiting[thread.id] = (question, state.askedAt ?? modifiedAt)
             }
@@ -195,7 +199,7 @@ extension DesktopUnreadTaskReader {
         }
         let sql = """
             SELECT id, \(column("name")), \(column("title")), \(column("cwd")),
-                   \(column("rollout_path")), \(updatedAt)
+                   \(column("rollout_path")), \(updatedAt), \(column("source")), \(column("originator"))
             FROM threads
             WHERE archived = 0
               AND COALESCE(source, '') NOT LIKE '{"subagent"%'
@@ -228,9 +232,16 @@ extension DesktopUnreadTaskReader {
                 firstPrompt: firstPrompt,
                 workspacePath: Self.text(statement, 3),
                 rolloutPath: Self.text(statement, 4),
-                updatedAt: updatedAtMs.map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) }))
+                updatedAt: updatedAtMs.map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) },
+                isHeadlessExec: Self.isHeadlessExecThread(
+                    source: Self.text(statement, 6),
+                    originator: Self.text(statement, 7))))
         }
         return threads
+    }
+
+    private static func isHeadlessExecThread(source: String?, originator: String?) -> Bool {
+        source == "exec" || originator == "codex_exec"
     }
 
     private func codexDatabaseUnreadThreadIDs() -> Set<String>? {
