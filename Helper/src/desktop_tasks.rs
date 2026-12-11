@@ -40,7 +40,13 @@ const READ_HISTORY_LIMIT: usize = 10;
 const MAX_SCAN_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_TEXT_CHARS: usize = 160;
 
-const PLATFORMS: [&str; 2] = ["antigravity", "codex"];
+const PLATFORMS: [&str; 3] = ["antigravity", "codex", "claude"];
+const CLAUDE_STORE_COMMIT_MARGIN_MS: i64 = 2_000;
+const CLAUDE_OVERRIDE_LIFETIME_MS: i64 = 600_000;
+const LEVELDB_TABLE_MAGIC: u64 = 0xDB47_7524_8B80_FB57;
+const LEVELDB_LOG_BLOCK_SIZE: usize = 32_768;
+const LEVELDB_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const CLAUDE_LOG_TAIL_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -627,6 +633,229 @@ impl AgyTracker {
 }
 
 // ---------------------------------------------------------------------------
+// Claude Desktop unread tracker (port of the macOS ClaudeUnreadTracker)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+struct ClaudeSession {
+    id: String,
+    completed_turns: i64,
+    last_focused_at: i64,
+    archived: bool,
+    modified_ms: i64,
+    title: Option<String>,
+    workspace_path: Option<String>,
+    cli_session_id: Option<String>,
+    last_activity_ms: Option<i64>,
+    last_turn_edge_ms: Option<i64>,
+    starting_since_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ClaudeProgress {
+    completed_turns: i64,
+    last_focused_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ClaudeOverride {
+    is_unread: bool,
+    since_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recorded_turns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    until_seen: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ClaudeTrackerState {
+    progress: BTreeMap<String, ClaudeProgress>,
+    overrides: BTreeMap<String, ClaudeOverride>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClaudeShownSession {
+    Unknown,
+    None,
+    Session(String),
+}
+
+#[derive(Debug, Default)]
+struct ClaudeTracker {
+    state: ClaudeTrackerState,
+    has_baseline: bool,
+    waiting: HashSet<String>,
+    sessions: HashMap<String, ClaudeSession>,
+    session_cache: HashMap<PathBuf, (FileStamp, ClaudeSession)>,
+}
+
+impl ClaudeTracker {
+    fn restore(state: Option<ClaudeTrackerState>) -> Self {
+        Self {
+            has_baseline: state.is_some(),
+            state: state.unwrap_or_default(),
+            ..Self::default()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update<F>(
+        &mut self,
+        store: &HashSet<String>,
+        store_committed_at_ms: i64,
+        sessions: &HashMap<String, ClaudeSession>,
+        finished_turns: &HashSet<String>,
+        waiting: &HashSet<String>,
+        is_claude_active: bool,
+        mut shown_session: F,
+        now_ms: i64,
+    ) -> HashSet<String>
+    where
+        F: FnMut() -> ClaudeShownSession,
+    {
+        if self.has_baseline {
+            let mut all_finished = finished_turns.clone();
+            all_finished.extend(waiting.difference(&self.waiting).cloned());
+            self.record_events(sessions, &all_finished, is_claude_active, &mut shown_session, now_ms);
+        }
+
+        if is_claude_active && self.state.overrides.values().any(|o| o.until_seen == Some(true)) {
+            if let ClaudeShownSession::Session(id) = shown_session() {
+                if self.state.overrides.get(&id).is_some_and(|o| o.until_seen == Some(true)) {
+                    self.state.overrides.insert(
+                        id,
+                        ClaudeOverride {
+                            is_unread: false,
+                            since_ms: now_ms,
+                            recorded_turns: None,
+                            until_seen: None,
+                        },
+                    );
+                }
+            }
+        }
+
+        self.sessions = sessions.clone();
+        self.state.progress = sessions
+            .iter()
+            .map(|(id, s)| {
+                (
+                    id.clone(),
+                    ClaudeProgress {
+                        completed_turns: s.completed_turns,
+                        last_focused_at: s.last_focused_at,
+                    },
+                )
+            })
+            .collect();
+        self.has_baseline = true;
+        self.waiting = waiting.clone();
+
+        self.state.overrides.retain(|id, o| {
+            if o.until_seen == Some(true) {
+                return sessions.contains_key(id);
+            }
+            if o.is_unread == store.contains(id) {
+                return false;
+            }
+            if waiting.contains(id) {
+                return true;
+            }
+            if now_ms >= o.since_ms + CLAUDE_OVERRIDE_LIFETIME_MS {
+                return false;
+            }
+            if let Some(recorded) = o.recorded_turns {
+                if sessions.get(id).map_or(i64::MAX, |s| s.completed_turns) <= recorded {
+                    return true;
+                }
+            }
+            store_committed_at_ms <= o.since_ms + CLAUDE_STORE_COMMIT_MARGIN_MS
+        });
+
+        store
+            .iter()
+            .chain(self.state.overrides.keys())
+            .filter(|id| sessions.get(*id).is_some_and(|s| !s.archived))
+            .filter(|id| self.state.overrides.get(*id).map_or_else(|| store.contains(*id), |o| o.is_unread))
+            .cloned()
+            .collect()
+    }
+
+    fn record_events<F>(
+        &mut self,
+        sessions: &HashMap<String, ClaudeSession>,
+        finished_turns: &HashSet<String>,
+        is_claude_active: bool,
+        shown_session: &mut F,
+        now_ms: i64,
+    ) where
+        F: FnMut() -> ClaudeShownSession,
+    {
+        let completed_turn = sessions.iter().any(|(id, s)| {
+            self.state
+                .progress
+                .get(id)
+                .is_some_and(|prev| s.completed_turns > prev.completed_turns)
+        });
+        let shown_id = if completed_turn || !finished_turns.is_empty() {
+            match shown_session() {
+                ClaudeShownSession::Session(id) => Some(id),
+                ClaudeShownSession::None => None,
+                ClaudeShownSession::Unknown => sessions
+                    .values()
+                    .filter(|s| !s.archived)
+                    .max_by_key(|s| s.last_focused_at)
+                    .map(|s| s.id.clone()),
+            }
+        } else {
+            None
+        };
+
+        for (id, session) in sessions {
+            let Some(previous) = self.state.progress.get(id) else {
+                continue;
+            };
+            if session.last_focused_at > previous.last_focused_at {
+                self.state.overrides.insert(
+                    id.clone(),
+                    ClaudeOverride {
+                        is_unread: false,
+                        since_ms: session.last_focused_at,
+                        recorded_turns: None,
+                        until_seen: None,
+                    },
+                );
+            }
+            let is_unseen = shown_id.as_deref() == Some(id.as_str()) && !is_claude_active;
+            if session.completed_turns > previous.completed_turns {
+                self.state.overrides.insert(
+                    id.clone(),
+                    ClaudeOverride {
+                        is_unread: shown_id.as_deref() != Some(id.as_str()) || is_unseen,
+                        since_ms: session.modified_ms,
+                        recorded_turns: None,
+                        until_seen: is_unseen.then_some(true),
+                    },
+                );
+            } else if finished_turns.contains(id) {
+                self.state.overrides.insert(
+                    id.clone(),
+                    ClaudeOverride {
+                        is_unread: shown_id.as_deref() != Some(id.as_str()) || is_unseen,
+                        since_ms: now_ms,
+                        recorded_turns: Some(session.completed_turns),
+                        until_seen: is_unseen.then_some(true),
+                    },
+                );
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Hold / read-lag layer (port of the macOS DesktopUnreadTaskMonitor)
 // ---------------------------------------------------------------------------
 
@@ -650,6 +879,7 @@ struct HeldTask {
 #[serde(rename_all = "camelCase", default)]
 struct PersistedState {
     antigravity: Option<AgyTrackerState>,
+    claude: Option<ClaudeTrackerState>,
     /// Tasks dismissed in TokenBar ("全部已读" / ×), keyed by `platform/id`, with the
     /// completion time they were dismissed at. A newer turn shows the task again.
     dismissed: BTreeMap<String, i64>,
@@ -685,15 +915,120 @@ struct CodexThread {
     updated_at_ms: i64,
 }
 
+#[derive(Debug, Clone)]
+struct AgyDbRow {
+    id: String,
+    title: Option<String>,
+    preview: Option<String>,
+    step_count: i64,
+    last_modified_ms: Option<i64>,
+    last_user_input_ms: Option<i64>,
+    last_user_input_step_index: Option<i64>,
+    workspace_path: Option<String>,
+    active_status: bool,
+    agent_name: Option<String>,
+    parent_id: Option<String>,
+    nesting_depth: i64,
+    not_fully_idle: bool,
+    killed: bool,
+}
+
+#[derive(Debug, Clone)]
+struct AgyDbCache {
+    db_path: PathBuf,
+    db_stamp: FileStamp,
+    wal_stamp: Option<FileStamp>,
+    archived_ids: HashSet<String>,
+    extra_parents: HashMap<String, String>,
+    raws: BTreeMap<String, AgyDbRow>,
+}
+
+#[derive(Debug, Clone)]
+struct CodexDbCache {
+    db_path: PathBuf,
+    db_stamp: FileStamp,
+    wal_stamp: Option<FileStamp>,
+    legacy_unread_ids: HashSet<String>,
+    unread_ids: HashSet<String>,
+    threads: Vec<CodexThread>,
+}
+
+#[derive(Debug, Clone)]
+struct ClaudeLevelDbCache {
+    dir: PathBuf,
+    stamp: BTreeMap<PathBuf, FileStamp>,
+    unread_ids: HashSet<String>,
+    committed_at_ms: i64,
+}
+
 #[derive(Debug, Clone, Default)]
 struct AppState {
     running: bool,
     launched_at_ms: Option<i64>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct AssistantGateMeta {
+    enabled: bool,
+    provider: Option<String>,
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct AssistantGateEntry {
+    platform: String,
+    session_id: String,
+    status: String,
+    activity: Option<String>,
+    turn_completed_at_ms: Option<i64>,
+    updated_at_ms: i64,
+    expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct AssistantGateSnapshot {
+    assistant: AssistantGateMeta,
+    gates: HashMap<String, AssistantGateEntry>,
+}
+
+fn default_assistant_gate_path() -> Option<PathBuf> {
+    if let Some(override_path) = std::env::var_os("TOKENBAR_ASSISTANT_GATE_PATH").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(override_path));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return std::env::var_os("HOME").map(|h| {
+            PathBuf::from(h).join("Library/Application Support/TokenBar/assistant-gate.json")
+        });
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(local).join("TokenBar").join("assistant-gate.json"));
+        }
+        return std::env::var_os("USERPROFILE").map(|h| {
+            PathBuf::from(h).join("AppData").join("Local").join("TokenBar").join("assistant-gate.json")
+        });
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(xdg).join("TokenBar/assistant-gate.json"));
+        }
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/TokenBar/assistant-gate.json"))
+    }
+}
+
 pub struct DesktopTaskMonitor {
     state_path: Option<PathBuf>,
+    assistant_gate_path_override: Option<PathBuf>,
+    assistant_gate_cache: Option<(PathBuf, Option<FileStamp>, AssistantGateSnapshot)>,
     agy: AgyTracker,
+    claude: ClaudeTracker,
+    claude_support_dirs_override: Option<Vec<PathBuf>>,
     dismissed: BTreeMap<String, i64>,
     read_history: Vec<DesktopRecentTask>,
     last_saved: Vec<u8>,
@@ -711,6 +1046,7 @@ pub struct DesktopTaskMonitor {
     finished_turns: HashMap<String, (DesktopRecentTask, i64)>,
 
     pbtxt_cache: HashMap<PathBuf, (FileStamp, PbtxtAnnotation)>,
+    agy_db_cache: Option<AgyDbCache>,
     agy_turns: HashMap<PathBuf, AgyTurnProgress>,
     agy_backgrounds: HashMap<PathBuf, AgyBackgroundProgress>,
     agy_background_ids: HashSet<String>,
@@ -722,11 +1058,23 @@ pub struct DesktopTaskMonitor {
     agy_cache_in_flight: HashMap<String, (i64, i64)>,
     agy_cache_signals: HashMap<PathBuf, (FileStamp, AgyCacheSignals)>,
     last_agy_cache_scan_ms: Option<i64>,
+    codex_db_cache: Option<CodexDbCache>,
     codex_turns: HashMap<PathBuf, CodexTurnProgress>,
     codex_previews: HashMap<PathBuf, (FileStamp, CodexPreview)>,
     codex_unread_cache: Option<(PathBuf, FileStamp, HashSet<String>)>,
     codex_activity_ms: HashMap<String, i64>,
     codex_identity_cache: Option<(PathBuf, Option<FileStamp>, Option<String>)>,
+
+    claude_turns: HashMap<PathBuf, (FileStamp, ClaudeTurnStatus)>,
+    claude_activities: HashMap<PathBuf, ClaudeActivityProgress>,
+    claude_backgrounds: HashMap<PathBuf, ClaudeBackgroundProgress>,
+    claude_previews: HashMap<PathBuf, (FileStamp, ClaudePreview)>,
+    claude_transcripts: HashMap<String, (String, PathBuf, i64)>,
+    claude_waiting_ids: HashSet<String>,
+    claude_background_ids: HashSet<String>,
+    claude_leveldb_cache: Option<ClaudeLevelDbCache>,
+    claude_log_cache: Option<(PathBuf, FileStamp, ClaudeShownSession, Vec<FocusChange>)>,
+    enabled_platforms: Option<HashSet<String>>,
 }
 
 impl Default for DesktopTaskMonitor {
@@ -748,7 +1096,11 @@ impl DesktopTaskMonitor {
         let persisted = persisted.unwrap_or_default();
         Self {
             state_path,
+            assistant_gate_path_override: None,
+            assistant_gate_cache: None,
             agy: AgyTracker::restore(persisted.antigravity),
+            claude: ClaudeTracker::restore(persisted.claude),
+            claude_support_dirs_override: None,
             dismissed: persisted.dismissed,
             read_history: persisted.read_history,
             last_saved,
@@ -764,6 +1116,7 @@ impl DesktopTaskMonitor {
             previous: DesktopTaskSnapshot::default(),
             finished_turns: HashMap::new(),
             pbtxt_cache: HashMap::new(),
+            agy_db_cache: None,
             agy_turns: HashMap::new(),
             agy_backgrounds: HashMap::new(),
             agy_background_ids: HashSet::new(),
@@ -775,11 +1128,90 @@ impl DesktopTaskMonitor {
             agy_cache_in_flight: HashMap::new(),
             agy_cache_signals: HashMap::new(),
             last_agy_cache_scan_ms: None,
+            codex_db_cache: None,
             codex_turns: HashMap::new(),
             codex_previews: HashMap::new(),
             codex_unread_cache: None,
             codex_activity_ms: HashMap::new(),
             codex_identity_cache: None,
+            claude_turns: HashMap::new(),
+            claude_activities: HashMap::new(),
+            claude_backgrounds: HashMap::new(),
+            claude_previews: HashMap::new(),
+            claude_transcripts: HashMap::new(),
+            claude_waiting_ids: HashSet::new(),
+            claude_background_ids: HashSet::new(),
+            claude_leveldb_cache: None,
+            claude_log_cache: None,
+            enabled_platforms: None,
+        }
+    }
+
+    pub fn set_enabled_platforms<I, S>(&mut self, platforms: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let enabled: HashSet<String> = platforms.into_iter().map(Into::into).collect();
+        for platform in PLATFORMS {
+            if !enabled.contains(platform) {
+                self.running_ids.remove(platform);
+                self.reported.remove(platform);
+                self.held.remove(platform);
+                self.existing.remove(platform);
+            }
+        }
+        self.enabled_platforms = Some(enabled);
+    }
+
+    fn is_platform_enabled(&self, platform: &str) -> bool {
+        self.enabled_platforms
+            .as_ref()
+            .is_none_or(|enabled| enabled.contains(platform))
+    }
+
+    #[cfg(test)]
+    fn set_claude_support_dirs(&mut self, dirs: Vec<PathBuf>) {
+        self.claude_support_dirs_override = Some(dirs);
+    }
+
+    #[cfg(test)]
+    fn set_assistant_gate_path(&mut self, path: PathBuf) {
+        self.assistant_gate_path_override = Some(path);
+        self.assistant_gate_cache = None;
+    }
+
+    fn load_assistant_gate(&mut self) -> AssistantGateSnapshot {
+        let Some(path) = self
+            .assistant_gate_path_override
+            .clone()
+            .or_else(default_assistant_gate_path)
+        else {
+            return AssistantGateSnapshot::default();
+        };
+        let stamp = file_stamp(&path);
+        if let Some((cached_path, cached_stamp, cached_doc)) = &self.assistant_gate_cache {
+            if cached_path == &path && cached_stamp == &stamp {
+                return cached_doc.clone();
+            }
+        }
+        let doc = if stamp.is_some() {
+            fs::read(&path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<AssistantGateSnapshot>(&b).ok())
+                .unwrap_or_default()
+        } else {
+            AssistantGateSnapshot::default()
+        };
+        self.assistant_gate_cache = Some((path, stamp, doc.clone()));
+        doc
+    }
+
+    fn is_task_waiting_for_user(&self, platform: &str, id: &str) -> bool {
+        match platform {
+            "antigravity" => self.agy.waiting.contains(id),
+            "claude" => self.claude_waiting_ids.contains(id),
+            _ => false,
         }
     }
 
@@ -838,10 +1270,12 @@ impl DesktopTaskMonitor {
             .unwrap_or_else(|| id.to_string());
         let effective = now_ms.max(updated.unwrap_or(0));
         self.opened_at.entry(platform.to_string()).or_default().insert(id.to_string(), effective);
-        if platform == "antigravity" {
+        if platform == "antigravity" || platform == "claude" {
             let opens = self.opens.entry(platform.to_string()).or_default();
             opens.retain(|(_, at)| now_ms - at < VISIT_HISTORY_MS);
             opens.push((focus_id, now_ms));
+        }
+        if platform == "antigravity" {
             self.agy.mark_viewed(id, effective, now_ms, true);
         }
         if let Some(held) = self.held.get_mut(platform) {
@@ -882,35 +1316,61 @@ impl DesktopTaskMonitor {
             .or_else(|| self.held.get(platform).and_then(|h| h.get(id)).map(|h| h.task.clone()))
     }
 
-    pub fn poll(&mut self, codex_root: &Path, antigravity_root: &Path, now_ms: i64) -> DesktopTaskSnapshot {
+    pub fn poll(
+        &mut self,
+        codex_root: &Path,
+        antigravity_root: &Path,
+        claude_root: &Path,
+        now_ms: i64,
+    ) -> DesktopTaskSnapshot {
         let mut active: Vec<DesktopRunningTask> = Vec::new();
         let mut pinned_assistant: Option<DesktopPinnedAssistant> = None;
         let mut assistant_tasks: Vec<DesktopAssistantTask> = Vec::new();
 
-        if let Some((unread, existing, running, assistant, managed_tasks)) =
-            self.collect_antigravity(antigravity_root, now_ms)
-        {
-            self.running_ids.insert(
-                "antigravity".into(),
-                running.iter().filter(|t| !t.is_background).map(|t| t.id.clone()).collect(),
-            );
-            pinned_assistant = assistant;
-            assistant_tasks = managed_tasks;
-            active.extend(running);
-            self.accept("antigravity", unread, Some(existing), now_ms);
+        if self.is_platform_enabled("antigravity") {
+            if let Some((unread, existing, running, assistant, managed_tasks)) =
+                self.collect_antigravity(antigravity_root, now_ms)
+            {
+                self.running_ids.insert(
+                    "antigravity".into(),
+                    running.iter().filter(|t| !t.is_background).map(|t| t.id.clone()).collect(),
+                );
+                pinned_assistant = assistant;
+                assistant_tasks = managed_tasks;
+                active.extend(running);
+                self.accept("antigravity", unread, Some(existing), now_ms);
+            }
         }
-        if let Some((unread, running)) = self.collect_codex(codex_root, now_ms) {
-            self.running_ids.insert(
-                "codex".into(),
-                running.iter().filter(|t| !t.is_background).map(|t| t.id.clone()).collect(),
-            );
-            active.extend(running);
-            self.accept("codex", unread, None, now_ms);
+        if self.is_platform_enabled("codex") {
+            if let Some((unread, running)) = self.collect_codex(codex_root, now_ms) {
+                self.running_ids.insert(
+                    "codex".into(),
+                    running.iter().filter(|t| !t.is_background).map(|t| t.id.clone()).collect(),
+                );
+                active.extend(running);
+                self.accept("codex", unread, None, now_ms);
+            }
+        }
+        if self.is_platform_enabled("claude") {
+            if let Some((unread, existing, running)) = self.collect_claude(claude_root, now_ms) {
+                self.running_ids.insert(
+                    "claude".into(),
+                    running.iter().filter(|t| !t.is_background).map(|t| t.id.clone()).collect(),
+                );
+                active.extend(running);
+                self.accept("claude", unread, Some(existing), now_ms);
+            }
         }
 
         let mut unread: Vec<DesktopUnreadTask> = PLATFORMS
             .iter()
-            .flat_map(|p| self.publish(p, now_ms))
+            .flat_map(|p| {
+                if self.is_platform_enabled(p) {
+                    self.publish(p, now_ms)
+                } else {
+                    Vec::new()
+                }
+            })
             .collect();
         let dismissed = &self.dismissed;
         unread.retain(|t| {
@@ -919,13 +1379,11 @@ impl DesktopTaskMonitor {
                 .is_none_or(|&at| t.completed_at_ms > at)
         });
 
-        active.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms).then_with(|| a.id.cmp(&b.id)));
         let blocking_keys: HashSet<String> = active
             .iter()
             .filter(|t| !t.is_background || t.blocks_completion)
             .map(|t| task_key(&t.platform, &t.id))
             .collect();
-        let running: Vec<DesktopRunningTask> = active.iter().filter(|t| !t.is_background).cloned().collect();
         let assistant_key = pinned_assistant
             .as_ref()
             .map(|a| task_key(&a.platform, &a.id));
@@ -933,11 +1391,64 @@ impl DesktopTaskMonitor {
             let key = task_key(&t.platform, &t.id);
             !blocking_keys.contains(&key) && assistant_key.as_deref() != Some(key.as_str())
         });
+
+        let gate_doc = self.load_assistant_gate();
+        if gate_doc.assistant.enabled {
+            let mut gated_unread = Vec::with_capacity(unread.len());
+            for task in unread {
+                let key = task_key(&task.platform, &task.id);
+                let Some(entry) = gate_doc.gates.get(&key) else {
+                    gated_unread.push(task);
+                    continue;
+                };
+                if entry.status == "silent" && task.completed_at_ms <= entry.updated_at_ms.saturating_add(30_000) {
+                    continue;
+                }
+                let is_reviewing = entry.status == "reviewing"
+                    && now_ms < entry.expires_at_ms
+                    && task.completed_at_ms <= entry.updated_at_ms.saturating_add(30_000)
+                    && !self.is_task_waiting_for_user(&task.platform, &task.id);
+                if !is_reviewing {
+                    gated_unread.push(task);
+                    continue;
+                }
+                let already_fg = active
+                    .iter()
+                    .any(|r| !r.is_background && r.platform == task.platform && r.id == task.id);
+                if !already_fg {
+                    active.push(DesktopRunningTask {
+                        id: task.id.clone(),
+                        platform: task.platform.clone(),
+                        title: task.title.clone(),
+                        workspace_path: task.workspace_path.clone(),
+                        workspace_label: task.workspace_label.clone(),
+                        started_at_ms: entry.turn_completed_at_ms.unwrap_or(task.completed_at_ms),
+                        current_step: Some(
+                            entry
+                                .activity
+                                .clone()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| "助手审阅中…".to_string()),
+                        ),
+                        is_background: false,
+                        blocks_completion: true,
+                    });
+                }
+            }
+            unread = gated_unread;
+        }
+
+        active.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms).then_with(|| a.id.cmp(&b.id)));
+        let running: Vec<DesktopRunningTask> = active.iter().filter(|t| !t.is_background).cloned().collect();
+        let running_keys: HashSet<String> = running.iter().map(|t| task_key(&t.platform, &t.id)).collect();
         unread.sort_by(|a, b| b.completed_at_ms.cmp(&a.completed_at_ms).then_with(|| a.id.cmp(&b.id)));
         let unread_keys: HashSet<String> = unread.iter().map(|t| task_key(&t.platform, &t.id)).collect();
         let background: Vec<DesktopRunningTask> = active
             .iter()
-            .filter(|t| t.is_background && !unread_keys.contains(&task_key(&t.platform, &t.id)))
+            .filter(|t| {
+                let key = task_key(&t.platform, &t.id);
+                t.is_background && !unread_keys.contains(&key) && !running_keys.contains(&key)
+            })
             .cloned()
             .collect();
 
@@ -954,7 +1465,9 @@ impl DesktopTaskMonitor {
 
         let mut by_platform = BTreeMap::new();
         for platform in PLATFORMS {
-            by_platform.insert(platform.to_string(), DesktopPlatformCounts::default());
+            if self.is_platform_enabled(platform) {
+                by_platform.insert(platform.to_string(), DesktopPlatformCounts::default());
+            }
         }
         for task in &running {
             by_platform.entry(task.platform.clone()).or_default().running += 1;
@@ -976,7 +1489,11 @@ impl DesktopTaskMonitor {
             recent: Vec::new(),
             by_platform,
         };
-        snapshot.recent = self.recording_reads(&snapshot, now_ms);
+        snapshot.recent = self
+            .recording_reads(&snapshot, now_ms)
+            .into_iter()
+            .filter(|task| self.is_platform_enabled(&task.platform))
+            .collect();
         self.previous = snapshot.clone();
         self.save_if_changed();
         snapshot
@@ -1199,9 +1716,18 @@ impl DesktopTaskMonitor {
         if held.is_empty() {
             return;
         }
-        let focus: Option<Vec<FocusChange>> = (platform == "antigravity"
-            && !self.agy.state.focus_changes.is_empty())
-        .then(|| self.agy.state.focus_changes.clone());
+        let focus: Option<Vec<FocusChange>> = if platform == "antigravity"
+            && !self.agy.state.focus_changes.is_empty()
+        {
+            Some(self.agy.state.focus_changes.clone())
+        } else if platform == "claude" {
+            self.claude_log_cache
+                .as_ref()
+                .filter(|(_, _, _, changes)| !changes.is_empty())
+                .map(|(_, _, _, changes)| changes.clone())
+        } else {
+            None
+        };
         let existing = self.existing.get(platform).cloned().flatten();
         let keep: HashMap<String, HeldTask> = held
             .iter()
@@ -1410,6 +1936,7 @@ impl DesktopTaskMonitor {
         };
         let persisted = PersistedState {
             antigravity: Some(self.agy.state.clone()),
+            claude: Some(self.claude.state.clone()),
             dismissed: self.dismissed.clone(),
             read_history: self.read_history.clone(),
             agy_cache_notified: self.agy_cache_notified.clone(),
@@ -1962,6 +2489,9 @@ impl DesktopTaskMonitor {
         if local.is_file() {
             return Some(local);
         }
+        if let Some(override_path) = self.assistant_gate_path_override.as_ref().filter(|p| p.is_file()) {
+            return Some(override_path.clone());
+        }
         let state_path = self.state_path.as_ref()?;
         if let Some(dir) = std::env::var_os("AGENT_ASSISTANT_HOME").filter(|s| !s.is_empty()) {
             let path = PathBuf::from(dir).join("state.json");
@@ -2254,123 +2784,37 @@ impl DesktopTaskMonitor {
         followed: &mut HashSet<PathBuf>,
     ) -> Option<HashMap<String, AgySession>> {
         let db_path = root.join("conversation_summaries.db");
-        if !db_path.is_file() {
-            return None;
-        }
-        let conn = open_sqlite_readonly(&db_path)?;
-        let columns = column_names(&conn, "conversation_summaries");
-        if !columns.contains("conversation_id") {
-            return None;
-        }
-        let col = |name: &str| if columns.contains(name) { name.to_string() } else { "NULL".to_string() };
+        let db_stamp = file_stamp(&db_path)?;
+        let wal_path = root.join("conversation_summaries.db-wal");
+        let wal_stamp = file_stamp(&wal_path);
 
-        let mut archived_ids = HashSet::new();
-        if let Ok(mut stmt) =
-            conn.prepare("SELECT DISTINCT conversation_id FROM conversations_fts WHERE archived != 0")
-        {
-            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
-                archived_ids.extend(rows.flatten());
+        let (archived_ids, mut extra_parents, raws) = if let Some(cached) = &self.agy_db_cache {
+            if cached.db_path == db_path && cached.db_stamp == db_stamp && cached.wal_stamp == wal_stamp {
+                (cached.archived_ids.clone(), cached.extra_parents.clone(), cached.raws.clone())
+            } else {
+                let loaded = Self::query_antigravity_db(&db_path)?;
+                self.agy_db_cache = Some(AgyDbCache {
+                    db_path,
+                    db_stamp,
+                    wal_stamp,
+                    archived_ids: loaded.0.clone(),
+                    extra_parents: loaded.1.clone(),
+                    raws: loaded.2.clone(),
+                });
+                loaded
             }
-        }
-
-        let mut extra_parents: HashMap<String, String> = HashMap::new();
-        let parent_cols = column_names(&conn, "conversation_parents");
-        if parent_cols.contains("conversation_id") && parent_cols.contains("parent_id") {
-            if let Ok(mut stmt) =
-                conn.prepare("SELECT conversation_id, parent_id FROM conversation_parents")
-            {
-                if let Ok(rows) = stmt.query_map([], |row| {
-                    Ok((
-                        row.get::<_, Option<String>>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                    ))
-                }) {
-                    for (child_id, parent_id) in rows.flatten() {
-                        let Some(child_id) = child_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
-                            continue;
-                        };
-                        let Some(parent_id) = parent_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
-                            continue;
-                        };
-                        extra_parents.insert(child_id, parent_id);
-                    }
-                }
-            }
-        }
-
-        struct Raw {
-            id: String,
-            title: Option<String>,
-            preview: Option<String>,
-            step_count: i64,
-            last_modified_ms: Option<i64>,
-            last_user_input_ms: Option<i64>,
-            last_user_input_step_index: Option<i64>,
-            workspace_path: Option<String>,
-            active_status: bool,
-            agent_name: Option<String>,
-            parent_id: Option<String>,
-            nesting_depth: i64,
-            not_fully_idle: bool,
-            killed: bool,
-        }
-
-        let sql = format!(
-            "SELECT conversation_id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM conversation_summaries",
-            col("title"),
-            col("preview"),
-            col("step_count"),
-            col("last_modified_time"),
-            col("last_user_input_time"),
-            col("workspace_uris"),
-            col("status"),
-            col("agent_name"),
-            col("parent_conversation_id"),
-            col("nesting_depth"),
-            col("not_fully_idle"),
-            col("killed"),
-            col("last_user_input_step_index"),
-        );
-        let mut stmt = conn.prepare(&sql).ok()?;
-        let rows = stmt
-            .query_map([], |row| {
-                let text = |i: usize| -> Option<String> {
-                    row.get::<_, Option<String>>(i)
-                        .ok()
-                        .flatten()
-                        .or_else(|| row.get::<_, Option<i64>>(i).ok().flatten().map(|v| v.to_string()))
-                };
-                let int = |i: usize| -> i64 {
-                    row.get::<_, Option<i64>>(i)
-                        .ok()
-                        .flatten()
-                        .or_else(|| text(i).and_then(|t| t.trim().parse().ok()))
-                        .unwrap_or(0)
-                };
-                let status = text(7).unwrap_or_default();
-                let raw_input_step = int(13);
-                Ok(Raw {
-                    id: row.get(0)?,
-                    title: text(1).as_deref().and_then(flattened),
-                    preview: text(2),
-                    step_count: int(3),
-                    last_modified_ms: text(4).as_deref().and_then(parse_timestamp_ms),
-                    last_user_input_ms: text(5).as_deref().and_then(parse_timestamp_ms),
-                    last_user_input_step_index: (raw_input_step > 0).then_some(raw_input_step),
-                    workspace_path: text(6).as_deref().and_then(parse_first_workspace_uri),
-                    active_status: matches!(
-                        status.trim(),
-                        "CASCADE_RUN_STATUS_RUNNING" | "CASCADE_RUN_STATUS_BUSY" | "CASCADE_RUN_STATUS_CANCELING"
-                    ),
-                    agent_name: text(8).as_deref().and_then(flattened),
-                    parent_id: text(9).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-                    nesting_depth: int(10),
-                    not_fully_idle: int(11) != 0,
-                    killed: int(12) != 0,
-                })
-            })
-            .ok()?;
-        let raws: BTreeMap<String, Raw> = rows.flatten().map(|r| (r.id.clone(), r)).collect();
+        } else {
+            let loaded = Self::query_antigravity_db(&db_path)?;
+            self.agy_db_cache = Some(AgyDbCache {
+                db_path,
+                db_stamp,
+                wal_stamp,
+                archived_ids: loaded.0.clone(),
+                extra_parents: loaded.1.clone(),
+                raws: loaded.2.clone(),
+            });
+            loaded
+        };
 
         let annotations = root.join("annotations");
         let mut root_annotations: HashMap<String, (Option<PbtxtAnnotation>, Option<FileStamp>)> = HashMap::new();
@@ -2867,6 +3311,109 @@ impl DesktopTaskMonitor {
         Some(sessions)
     }
 
+    fn query_antigravity_db(
+        db_path: &Path,
+    ) -> Option<(HashSet<String>, HashMap<String, String>, BTreeMap<String, AgyDbRow>)> {
+        let conn = open_sqlite_readonly(db_path)?;
+        let columns = column_names(&conn, "conversation_summaries");
+        if !columns.contains("conversation_id") {
+            return None;
+        }
+        let col = |name: &str| if columns.contains(name) { name.to_string() } else { "NULL".to_string() };
+
+        let mut archived_ids = HashSet::new();
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT DISTINCT conversation_id FROM conversations_fts WHERE archived != 0")
+        {
+            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+                archived_ids.extend(rows.flatten());
+            }
+        }
+
+        let mut extra_parents: HashMap<String, String> = HashMap::new();
+        let parent_cols = column_names(&conn, "conversation_parents");
+        if parent_cols.contains("conversation_id") && parent_cols.contains("parent_id") {
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT conversation_id, parent_id FROM conversation_parents")
+            {
+                if let Ok(rows) = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                }) {
+                    for (child_id, parent_id) in rows.flatten() {
+                        let Some(child_id) = child_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+                            continue;
+                        };
+                        let Some(parent_id) = parent_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+                            continue;
+                        };
+                        extra_parents.insert(child_id, parent_id);
+                    }
+                }
+            }
+        }
+
+        let sql = format!(
+            "SELECT conversation_id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM conversation_summaries",
+            col("title"),
+            col("preview"),
+            col("step_count"),
+            col("last_modified_time"),
+            col("last_user_input_time"),
+            col("workspace_uris"),
+            col("status"),
+            col("agent_name"),
+            col("parent_conversation_id"),
+            col("nesting_depth"),
+            col("not_fully_idle"),
+            col("killed"),
+            col("last_user_input_step_index"),
+        );
+        let mut stmt = conn.prepare(&sql).ok()?;
+        let rows = stmt
+            .query_map([], |row| {
+                let text = |i: usize| -> Option<String> {
+                    row.get::<_, Option<String>>(i)
+                        .ok()
+                        .flatten()
+                        .or_else(|| row.get::<_, Option<i64>>(i).ok().flatten().map(|v| v.to_string()))
+                };
+                let int = |i: usize| -> i64 {
+                    row.get::<_, Option<i64>>(i)
+                        .ok()
+                        .flatten()
+                        .or_else(|| text(i).and_then(|t| t.trim().parse().ok()))
+                        .unwrap_or(0)
+                };
+                let status = text(7).unwrap_or_default();
+                let raw_input_step = int(13);
+                Ok(AgyDbRow {
+                    id: row.get(0)?,
+                    title: text(1).as_deref().and_then(flattened),
+                    preview: text(2),
+                    step_count: int(3),
+                    last_modified_ms: text(4).as_deref().and_then(parse_timestamp_ms),
+                    last_user_input_ms: text(5).as_deref().and_then(parse_timestamp_ms),
+                    last_user_input_step_index: (raw_input_step > 0).then_some(raw_input_step),
+                    workspace_path: text(6).as_deref().and_then(parse_first_workspace_uri),
+                    active_status: matches!(
+                        status.trim(),
+                        "CASCADE_RUN_STATUS_RUNNING" | "CASCADE_RUN_STATUS_BUSY" | "CASCADE_RUN_STATUS_CANCELING"
+                    ),
+                    agent_name: text(8).as_deref().and_then(flattened),
+                    parent_id: text(9).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                    nesting_depth: int(10),
+                    not_fully_idle: int(11) != 0,
+                    killed: int(12) != 0,
+                })
+            })
+            .ok()?;
+        let raws: BTreeMap<String, AgyDbRow> = rows.flatten().map(|r| (r.id.clone(), r)).collect();
+        Some((archived_ids, extra_parents, raws))
+    }
+
     // -- Codex ---------------------------------------------------------------
 
     fn collect_codex(&mut self, root: &Path, now_ms: i64) -> Option<(Vec<DesktopUnreadTask>, Vec<DesktopRunningTask>)> {
@@ -2875,43 +3422,41 @@ impl DesktopTaskMonitor {
         }
         let legacy_unread_ids = self.read_codex_unread_ids(root);
         let db_path = newest_codex_state_db(root)?;
-        let conn = Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .ok()?;
-        let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
-        let unread_ids = codex_db_unread_ids(&conn).unwrap_or(legacy_unread_ids);
-        let columns = column_names(&conn, "threads");
-        if !columns.contains("id") {
-            return None;
-        }
-        let col = |name: &str| if columns.contains(name) { name.to_string() } else { "NULL".to_string() };
-        let updated = format!("COALESCE({}, {} * 1000)", col("updated_at_ms"), col("updated_at"));
-        let select = format!(
-            "SELECT id, {}, {}, {}, {}, {updated} FROM threads \
-             WHERE COALESCE(archived, 0) = 0 AND COALESCE(source, '') NOT LIKE '{{\"subagent\"%'",
-            col("name"),
-            col("title"),
-            col("cwd"),
-            col("rollout_path"),
-        );
-        let mut threads: Vec<CodexThread> = Vec::new();
-        if let Ok(mut stmt) = conn.prepare(&format!("{select} AND {updated} >= ?1 ORDER BY 6 DESC")) {
-            if let Ok(rows) = stmt.query_map([now_ms - CODEX_RECENT_WINDOW_MS], codex_thread_from_row) {
-                threads.extend(rows.flatten());
+        let db_stamp = file_stamp(&db_path)?;
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+        let wal_stamp = file_stamp(&wal_path);
+
+        let (unread_ids, threads) = if let Some(cached) = &self.codex_db_cache {
+            if cached.db_path == db_path
+                && cached.db_stamp == db_stamp
+                && cached.wal_stamp == wal_stamp
+                && cached.legacy_unread_ids == legacy_unread_ids
+            {
+                (cached.unread_ids.clone(), cached.threads.clone())
+            } else {
+                let loaded = Self::query_codex_db(&db_path, &legacy_unread_ids, now_ms)?;
+                self.codex_db_cache = Some(CodexDbCache {
+                    db_path,
+                    db_stamp,
+                    wal_stamp,
+                    legacy_unread_ids,
+                    unread_ids: loaded.0.clone(),
+                    threads: loaded.1.clone(),
+                });
+                loaded
             }
-        }
-        let known: HashSet<String> = threads.iter().map(|t| t.id.clone()).collect();
-        let older: Vec<&String> = unread_ids.iter().filter(|id| !known.contains(*id)).collect();
-        if !older.is_empty() {
-            let placeholders = vec!["?"; older.len()].join(",");
-            if let Ok(mut stmt) = conn.prepare(&format!("{select} AND id IN ({placeholders})")) {
-                if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(older.iter()), codex_thread_from_row) {
-                    threads.extend(rows.flatten());
-                }
-            }
-        }
+        } else {
+            let loaded = Self::query_codex_db(&db_path, &legacy_unread_ids, now_ms)?;
+            self.codex_db_cache = Some(CodexDbCache {
+                db_path,
+                db_stamp,
+                wal_stamp,
+                legacy_unread_ids,
+                unread_ids: loaded.0.clone(),
+                threads: loaded.1.clone(),
+            });
+            loaded
+        };
 
         let mut running = Vec::new();
         let mut unread = Vec::new();
@@ -2963,6 +3508,51 @@ impl DesktopTaskMonitor {
         self.codex_turns.retain(|path, _| followed.contains(path));
         self.codex_previews.retain(|path, _| followed.contains(path));
         Some((unread, running))
+    }
+
+    fn query_codex_db(
+        db_path: &Path,
+        legacy_unread_ids: &HashSet<String>,
+        now_ms: i64,
+    ) -> Option<(HashSet<String>, Vec<CodexThread>)> {
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
+        let unread_ids = codex_db_unread_ids(&conn).unwrap_or_else(|| legacy_unread_ids.clone());
+        let columns = column_names(&conn, "threads");
+        if !columns.contains("id") {
+            return None;
+        }
+        let col = |name: &str| if columns.contains(name) { name.to_string() } else { "NULL".to_string() };
+        let updated = format!("COALESCE({}, {} * 1000)", col("updated_at_ms"), col("updated_at"));
+        let select = format!(
+            "SELECT id, {}, {}, {}, {}, {updated} FROM threads \
+             WHERE COALESCE(archived, 0) = 0 AND COALESCE(source, '') NOT LIKE '{{\"subagent\"%'",
+            col("name"),
+            col("title"),
+            col("cwd"),
+            col("rollout_path"),
+        );
+        let mut threads: Vec<CodexThread> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(&format!("{select} AND {updated} >= ?1 ORDER BY 6 DESC")) {
+            if let Ok(rows) = stmt.query_map([now_ms - CODEX_RECENT_WINDOW_MS], codex_thread_from_row) {
+                threads.extend(rows.flatten());
+            }
+        }
+        let known: HashSet<String> = threads.iter().map(|t| t.id.clone()).collect();
+        let older: Vec<&String> = unread_ids.iter().filter(|id| !known.contains(*id)).collect();
+        if !older.is_empty() {
+            let placeholders = vec!["?"; older.len()].join(",");
+            if let Ok(mut stmt) = conn.prepare(&format!("{select} AND id IN ({placeholders})")) {
+                if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(older.iter()), codex_thread_from_row) {
+                    threads.extend(rows.flatten());
+                }
+            }
+        }
+        Some((unread_ids, threads))
     }
 
     fn read_codex_unread_ids(&mut self, root: &Path) -> HashSet<String> {
@@ -3087,6 +3677,474 @@ impl DesktopTaskMonitor {
             preview.apply(line);
         }
         self.codex_previews.insert(path.to_path_buf(), (stamp.clone(), preview.clone()));
+        preview
+    }
+
+    // -- Claude Desktop ------------------------------------------------------
+
+    /// Unread tasks, unarchived session ids, and running/background tasks for Claude Desktop.
+    #[allow(clippy::type_complexity)]
+    fn collect_claude(
+        &mut self,
+        claude_root: &Path,
+        now_ms: i64,
+    ) -> Option<(Vec<DesktopUnreadTask>, HashSet<String>, Vec<DesktopRunningTask>)> {
+        let support_dirs = self
+            .claude_support_dirs_override
+            .clone()
+            .unwrap_or_else(|| crate::claude::claude_desktop_support_roots(None));
+        let sessions = self.read_claude_sessions(&support_dirs)?;
+        let active_support = if self.claude_support_dirs_override.is_some() {
+            crate::claude::pick_active_claude_support_dir(&support_dirs)
+                .or_else(|| support_dirs.first().cloned())
+        } else {
+            crate::claude::pick_active_claude_support_dir(&support_dirs)
+        };
+
+        let (store_unread, store_committed_at_ms) = active_support
+            .as_deref()
+            .map(|dir| self.claude_leveldb_unread(dir))
+            .unwrap_or_else(|| (HashSet::new(), i64::MIN));
+        let shown_session = active_support
+            .as_deref()
+            .map(|dir| self.claude_log_state(dir))
+            .unwrap_or(ClaudeShownSession::Unknown);
+
+        let app = self.app("claude");
+        let mut running = Vec::new();
+        let mut foreground_ids = HashSet::new();
+        let mut waiting_ids = HashSet::new();
+        let mut background_ids = HashSet::new();
+        let mut followed_transcripts = HashSet::new();
+
+        for session in sessions.values() {
+            if session.archived || !app.running {
+                continue;
+            }
+            let wants_status_check = self.claude_waiting_ids.contains(&session.id)
+                || self.claude_background_ids.contains(&session.id)
+                || session.starting_since_ms.is_some()
+                || now_ms - session.modified_ms < STATUS_CHECK_WINDOW_MS
+                || session
+                    .last_activity_ms
+                    .is_some_and(|at| now_ms - at < STATUS_CHECK_WINDOW_MS);
+            if !wants_status_check {
+                continue;
+            }
+
+            let transcript = self.claude_transcript(claude_root, session, now_ms);
+            let stamp = transcript.as_deref().and_then(file_stamp);
+            let mut turn_status = ClaudeTurnStatus::Ended;
+            let mut activity = ClaudeActivity::default();
+            let mut background_task = None;
+
+            if let (Some(path), Some(stamp)) = (transcript.as_deref(), stamp.as_ref()) {
+                followed_transcripts.insert(path.to_path_buf());
+                turn_status = self.claude_turn_status(path, stamp);
+                if turn_status == ClaudeTurnStatus::WaitingForUser {
+                    waiting_ids.insert(session.id.clone());
+                } else if turn_status == ClaudeTurnStatus::Running {
+                    activity = self.claude_activity(path, stamp.len);
+                }
+                if let Some(launched) = app.launched_at_ms {
+                    background_task = self.claude_background(path, stamp.len, launched);
+                }
+            }
+
+            let title = session_title(session.title.as_deref(), None, "Claude 会话");
+            let workspace_label = session
+                .workspace_path
+                .as_deref()
+                .and_then(workspace_basename)
+                .map(str::to_string);
+
+            let latest_activity = stamp
+                .as_ref()
+                .map_or(0, |s| s.modified_ms)
+                .max(session.last_activity_ms.unwrap_or(0))
+                .max(session.modified_ms);
+
+            if turn_status == ClaudeTurnStatus::Running && now_ms - latest_activity < QUIET_LIMIT_MS {
+                foreground_ids.insert(session.id.clone());
+                running.push(DesktopRunningTask {
+                    id: session.id.clone(),
+                    platform: "claude".into(),
+                    title: title.clone(),
+                    workspace_path: session.workspace_path.clone(),
+                    workspace_label: workspace_label.clone(),
+                    started_at_ms: activity
+                        .started_at_ms
+                        .or(session.last_turn_edge_ms)
+                        .or(session.last_activity_ms)
+                        .unwrap_or(session.modified_ms),
+                    current_step: activity.current_step,
+                    is_background: false,
+                    blocks_completion: true,
+                });
+            } else if turn_status != ClaudeTurnStatus::WaitingForUser {
+                if let Some(starting_at) = session.starting_since_ms {
+                    if now_ms - starting_at < QUIET_LIMIT_MS {
+                        foreground_ids.insert(session.id.clone());
+                        running.push(DesktopRunningTask {
+                            id: session.id.clone(),
+                            platform: "claude".into(),
+                            title: title.clone(),
+                            workspace_path: session.workspace_path.clone(),
+                            workspace_label: workspace_label.clone(),
+                            started_at_ms: starting_at,
+                            current_step: Some("Starting".into()),
+                            is_background: false,
+                            blocks_completion: true,
+                        });
+                    }
+                }
+            }
+
+            if let Some((bg_started, bg_activity)) = background_task {
+                background_ids.insert(session.id.clone());
+                if !foreground_ids.contains(&session.id) {
+                    running.push(DesktopRunningTask {
+                        id: session.id.clone(),
+                        platform: "claude".into(),
+                        title,
+                        workspace_path: session.workspace_path.clone(),
+                        workspace_label,
+                        started_at_ms: bg_started,
+                        current_step: bg_activity,
+                        is_background: true,
+                        blocks_completion: true,
+                    });
+                }
+            }
+        }
+
+        self.claude_waiting_ids = waiting_ids.clone();
+        self.claude_background_ids = background_ids;
+        self.claude_activities.retain(|p, _| followed_transcripts.contains(p));
+        self.claude_backgrounds.retain(|p, _| followed_transcripts.contains(p));
+        self.claude_turns.retain(|p, _| followed_transcripts.contains(p));
+
+        let finished_turns: HashSet<String> = self
+            .running_ids
+            .get("claude")
+            .map(|prev| {
+                prev.iter()
+                    .filter(|id| {
+                        !foreground_ids.contains(*id)
+                            && !waiting_ids.contains(*id)
+                            && sessions.get(*id).is_some_and(|s| !s.archived)
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let active = self.was_active_since("claude", self.previous.generated_at_ms);
+        let unread_ids = self.claude.update(
+            &store_unread,
+            store_committed_at_ms,
+            &sessions,
+            &finished_turns,
+            &waiting_ids,
+            active,
+            || shown_session.clone(),
+            now_ms,
+        );
+
+        let mut unread = Vec::new();
+        for id in unread_ids {
+            let Some(session) = sessions.get(&id) else {
+                continue;
+            };
+            if session.archived {
+                continue;
+            }
+            let transcript = self.claude_transcript(claude_root, session, now_ms);
+            let preview = transcript
+                .as_deref()
+                .and_then(|p| file_stamp(p).map(|stamp| (p, stamp)))
+                .map(|(p, stamp)| self.claude_preview(p, &stamp))
+                .unwrap_or_default();
+            let completed_at_ms = preview
+                .replied_ms
+                .or(session.last_turn_edge_ms)
+                .or(session.last_activity_ms)
+                .unwrap_or(session.modified_ms);
+            unread.push(DesktopUnreadTask {
+                id: session.id.clone(),
+                platform: "claude".into(),
+                title: session_title(session.title.as_deref(), preview.prompt.as_deref(), "Claude 会话"),
+                workspace_path: session.workspace_path.clone(),
+                workspace_label: session
+                    .workspace_path
+                    .as_deref()
+                    .and_then(workspace_basename)
+                    .map(str::to_string),
+                completed_at_ms,
+                turn_duration_ms: preview.duration_ms,
+                last_user_prompt: preview.prompt,
+                last_reply_preview: preview.reply,
+                parent_id: None,
+            });
+        }
+
+        let existing = sessions
+            .values()
+            .filter(|s| !s.archived)
+            .map(|s| s.id.clone())
+            .collect();
+        Some((unread, existing, running))
+    }
+
+    fn read_claude_sessions(&mut self, support_dirs: &[PathBuf]) -> Option<HashMap<String, ClaudeSession>> {
+        let mut sessions: HashMap<String, ClaudeSession> = HashMap::new();
+        let mut live_paths = HashSet::new();
+        let mut found_sessions_dir = false;
+
+        for support_dir in support_dirs {
+            let base = support_dir.join("claude-code-sessions");
+            if !base.is_dir() {
+                continue;
+            }
+            found_sessions_dir = true;
+            let mut pending = vec![base];
+            while let Some(dir) = pending.pop() {
+                let Ok(entries) = fs::read_dir(dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let Ok(kind) = entry.file_type() else {
+                        continue;
+                    };
+                    let path = entry.path();
+                    if kind.is_dir() {
+                        pending.push(path);
+                        continue;
+                    }
+                    if !kind.is_file() {
+                        continue;
+                    }
+                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if !name.starts_with("local_") || !name.ends_with(".json") {
+                        continue;
+                    }
+                    let Some(stamp) = file_stamp(&path) else {
+                        continue;
+                    };
+                    live_paths.insert(path.clone());
+                    let parsed = if let Some((cached_stamp, cached)) = self.claude.session_cache.get(&path) {
+                        if cached_stamp == &stamp {
+                            Some(cached.clone())
+                        } else {
+                            parse_claude_session_file(&path, &stamp)
+                        }
+                    } else {
+                        parse_claude_session_file(&path, &stamp)
+                    };
+                    if let Some(session) = parsed {
+                        self.claude.session_cache.insert(path, (stamp, session.clone()));
+                        let replace = sessions
+                            .get(&session.id)
+                            .is_none_or(|prev| session.modified_ms >= prev.modified_ms);
+                        if replace {
+                            sessions.insert(session.id.clone(), session);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.claude.session_cache.retain(|p, _| live_paths.contains(p));
+        if !found_sessions_dir && sessions.is_empty() {
+            return None;
+        }
+        Some(sessions)
+    }
+
+    fn claude_leveldb_unread(&mut self, support_dir: &Path) -> (HashSet<String>, i64) {
+        let dir = support_dir.join("Local Storage/leveldb");
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return (HashSet::new(), i64::MIN);
+        };
+        let mut files: BTreeMap<PathBuf, FileStamp> = BTreeMap::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if matches!(ext, "ldb" | "sst" | "log") {
+                if let Some(stamp) = file_stamp(&path) {
+                    files.insert(path, stamp);
+                }
+            }
+        }
+        if let Some(cached) = &self.claude_leveldb_cache {
+            if cached.dir == dir && cached.stamp == files {
+                return (cached.unread_ids.clone(), cached.committed_at_ms);
+            }
+        }
+        let committed_at_ms = files
+            .iter()
+            .filter(|(p, _)| p.extension().and_then(|e| e.to_str()) == Some("log"))
+            .map(|(_, s)| s.modified_ms)
+            .max()
+            .unwrap_or(i64::MIN);
+        let unread_ids = read_claude_leveldb_unread(&files);
+        self.claude_leveldb_cache = Some(ClaudeLevelDbCache {
+            dir,
+            stamp: files,
+            unread_ids: unread_ids.clone(),
+            committed_at_ms,
+        });
+        (unread_ids, committed_at_ms)
+    }
+
+    fn claude_log_state(&mut self, support_dir: &Path) -> ClaudeShownSession {
+        let log_path = support_dir.join("logs/main.log");
+        let Some(stamp) = file_stamp(&log_path) else {
+            return ClaudeShownSession::Unknown;
+        };
+        if let Some((cached_path, cached_stamp, shown, _)) = &self.claude_log_cache {
+            if cached_path == &log_path && cached_stamp == &stamp {
+                return shown.clone();
+            }
+        }
+        let (shown, changes) = read_claude_main_log(&log_path, stamp.len);
+        self.claude_log_cache = Some((log_path, stamp, shown.clone(), changes));
+        shown
+    }
+
+    fn claude_transcript(&mut self, claude_root: &Path, session: &ClaudeSession, now_ms: i64) -> Option<PathBuf> {
+        let cli_id = session.cli_session_id.as_deref()?;
+        let active_at_ms = session.last_activity_ms.unwrap_or(session.modified_ms);
+        if let Some((cached_cli, cached_path, found_at_ms)) = self.claude_transcripts.get(&session.id) {
+            if cached_cli == cli_id {
+                let stale = file_stamp(cached_path)
+                    .is_none_or(|s| active_at_ms > s.modified_ms && active_at_ms > *found_at_ms);
+                if !stale {
+                    return Some(cached_path.clone());
+                }
+            }
+        }
+
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(workspace) = session.workspace_path.as_deref() {
+            let encoded = encode_claude_project_dir(workspace);
+            let direct = claude_root
+                .join("projects")
+                .join(encoded)
+                .join(format!("{cli_id}.jsonl"));
+            if direct.is_file() {
+                candidates.push(direct);
+            }
+        }
+        if candidates.is_empty() {
+            let projects_dir = claude_root.join("projects");
+            if let Ok(entries) = fs::read_dir(&projects_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path().join(format!("{cli_id}.jsonl"));
+                    if p.is_file() {
+                        candidates.push(p);
+                    }
+                }
+            }
+        }
+        let chosen = candidates
+            .into_iter()
+            .filter_map(|p| file_stamp(&p).map(|s| (s.modified_ms, p)))
+            .max_by_key(|(m, _)| *m)
+            .map(|(_, p)| p);
+        if let Some(path) = &chosen {
+            self.claude_transcripts
+                .insert(session.id.clone(), (cli_id.to_string(), path.clone(), now_ms));
+        }
+        chosen
+    }
+
+    fn claude_turn_status(&mut self, path: &Path, stamp: &FileStamp) -> ClaudeTurnStatus {
+        if let Some((cached, status)) = self.claude_turns.get(path) {
+            if cached == stamp {
+                return *status;
+            }
+        }
+        let mut status = ClaudeTurnStatus::Ended;
+        scan_backward(path, stamp.len, |line| {
+            if let Some(next) = classify_claude_turn_line(line) {
+                status = next;
+                true
+            } else {
+                false
+            }
+        });
+        self.claude_turns.insert(path.to_path_buf(), (stamp.clone(), status));
+        status
+    }
+
+    fn claude_activity(&mut self, path: &Path, len: u64) -> ClaudeActivity {
+        if let Some(known) = self.claude_activities.get(path) {
+            if known.offset == len {
+                return known.state.clone();
+            }
+            if known.offset < len {
+                let next = advance_lines(path, known.offset, len, known.clone(), |progress, line| {
+                    progress.apply(line);
+                });
+                self.claude_activities.insert(path.to_path_buf(), next.clone());
+                return next.state;
+            }
+        }
+        let mut collected: Vec<String> = Vec::new();
+        let offset = scan_backward(path, len, |line| {
+            collected.push(line.to_string());
+            claude_is_turn_opener(line)
+        });
+        let mut progress = ClaudeActivityProgress {
+            offset,
+            ..ClaudeActivityProgress::default()
+        };
+        for line in collected.iter().rev() {
+            progress.apply(line);
+        }
+        self.claude_activities.insert(path.to_path_buf(), progress.clone());
+        progress.state
+    }
+
+    fn claude_background(&mut self, path: &Path, len: u64, cutoff_ms: i64) -> Option<(i64, Option<String>)> {
+        let known = self
+            .claude_backgrounds
+            .get(path)
+            .filter(|k| k.offset <= len)
+            .cloned()
+            .unwrap_or_else(|| ClaudeBackgroundProgress {
+                offset: len.saturating_sub(MAX_SCAN_BYTES),
+                ..ClaudeBackgroundProgress::default()
+            });
+        let known = if known.offset < len {
+            advance_lines(path, known.offset, len, known, |progress, line| progress.apply(line))
+        } else {
+            known
+        };
+        self.claude_backgrounds.insert(path.to_path_buf(), known.clone());
+        let mut running: Vec<&ClaudeBackgroundTask> = known
+            .pending
+            .values()
+            .filter(|t| t.started_ms > cutoff_ms)
+            .collect();
+        running.sort_by_key(|t| t.started_ms);
+        let first = running.first()?;
+        let activities: Vec<String> = running.iter().filter_map(|t| t.activity.clone()).collect();
+        Some((first.started_ms, (!activities.is_empty()).then(|| activities.join(" · "))))
+    }
+
+    fn claude_preview(&mut self, path: &Path, stamp: &FileStamp) -> ClaudePreview {
+        if let Some((cached, preview)) = self.claude_previews.get(path) {
+            if cached == stamp {
+                return preview.clone();
+            }
+        }
+        let mut preview = ClaudePreview::default();
+        scan_backward(path, stamp.len, |line| preview.apply_backward(line));
+        self.claude_previews.insert(path.to_path_buf(), (stamp.clone(), preview.clone()));
         preview
     }
 
@@ -5111,6 +6169,1099 @@ fn workspace_basename(path: &str) -> Option<&str> {
         .find(|s| !s.is_empty())
 }
 
+// ---------------------------------------------------------------------------
+// Claude Desktop session, LevelDB, main.log, and transcript readers
+// ---------------------------------------------------------------------------
+
+const CLAUDE_UNREAD_KEY: &[u8] = b"_https://claude.ai\x00\x01epitaxy-unread-v1";
+
+fn parse_claude_session_file(path: &Path, stamp: &FileStamp) -> Option<ClaudeSession> {
+    let bytes = fs::read(path).ok()?;
+    let val: Value = serde_json::from_slice(&bytes).ok()?;
+    let id = val
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|s| s.starts_with("local_"))?
+        .to_string();
+    let starting_since_ms = val.get("pendingFirstStart").and_then(|v| {
+        if v.is_null() {
+            None
+        } else if let Some(n) = v.as_i64() {
+            Some(if n > 10_000_000_000 { n } else { n * 1000 })
+        } else if let Some(s) = v.as_str() {
+            parse_timestamp_ms(s)
+        } else if v.as_bool() == Some(true) {
+            val.get("lastActivityAt")
+                .and_then(Value::as_i64)
+                .or(Some(stamp.modified_ms))
+        } else {
+            Some(stamp.modified_ms)
+        }
+    });
+    let workspace_path = val
+        .get("cwd")
+        .or_else(|| val.get("projectPath"))
+        .or_else(|| val.get("workspacePath"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(ClaudeSession {
+        id,
+        completed_turns: val.get("completedTurns").and_then(Value::as_i64).unwrap_or(0),
+        last_focused_at: val.get("lastFocusedAt").and_then(Value::as_i64).unwrap_or(0),
+        archived: val.get("isArchived").and_then(Value::as_bool).unwrap_or(false),
+        modified_ms: stamp.modified_ms,
+        title: val.get("title").and_then(Value::as_str).and_then(flattened),
+        workspace_path,
+        cli_session_id: val
+            .get("cliSessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        last_activity_ms: val.get("lastActivityAt").and_then(Value::as_i64),
+        last_turn_edge_ms: val.get("lastTurnEdgeAt").and_then(Value::as_i64),
+        starting_since_ms,
+    })
+}
+
+fn encode_claude_project_dir(workspace_path: &str) -> String {
+    workspace_path
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+fn read_claude_main_log(path: &Path, len: u64) -> (ClaudeShownSession, Vec<FocusChange>) {
+    let Ok(mut file) = File::open(path) else {
+        return (ClaudeShownSession::Unknown, Vec::new());
+    };
+    let start = len.saturating_sub(CLAUDE_LOG_TAIL_BYTES);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return (ClaudeShownSession::Unknown, Vec::new());
+    }
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    if file.read_to_end(&mut buf).is_err() {
+        return (ClaudeShownSession::Unknown, Vec::new());
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines = text.lines();
+    if start > 0 {
+        let _ = lines.next();
+    }
+    let mut shown = ClaudeShownSession::Unknown;
+    let mut changes = Vec::new();
+    for line in lines {
+        let Some((_, rest)) = line.split_once("LocalSessions.setFocusedSession:") else {
+            continue;
+        };
+        let Some((_, raw_id)) = rest.split_once("sessionId=") else {
+            continue;
+        };
+        let id = raw_id.split_whitespace().next().unwrap_or("").trim();
+        let next_session = if id == "null" || id.is_empty() {
+            None
+        } else {
+            Some(id.to_string())
+        };
+        shown = match &next_session {
+            Some(s) => ClaudeShownSession::Session(s.clone()),
+            None => ClaudeShownSession::None,
+        };
+        if let Some(at_ms) = parse_claude_log_timestamp(line) {
+            changes.push(FocusChange {
+                at_ms,
+                session_id: next_session,
+            });
+        }
+    }
+    (shown, changes)
+}
+
+fn parse_claude_log_timestamp(line: &str) -> Option<i64> {
+    use chrono::TimeZone;
+    let prefix = line.get(..19)?;
+    let naive = chrono::NaiveDateTime::parse_from_str(prefix, "%Y-%m-%d %H:%M:%S").ok()?;
+    chrono::Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .or_else(|| chrono::Local.from_local_datetime(&naive).latest())
+        .map(|dt| dt.timestamp_millis())
+}
+
+// -- Pure-Rust read-only LevelDB + Snappy reader for Chromium Local Storage --
+
+fn read_claude_leveldb_unread(files: &BTreeMap<PathBuf, FileStamp>) -> HashSet<String> {
+    let mut best_seq: u64 = 0;
+    let mut best_val: Option<Vec<u8>> = None;
+    let mut has_entry = false;
+
+    for (path, stamp) in files {
+        if stamp.len == 0 || stamp.len > LEVELDB_MAX_FILE_BYTES {
+            continue;
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ext == "ldb" || ext == "sst" {
+            let Ok(data) = fs::read(path) else { continue };
+            scan_leveldb_table(&data, CLAUDE_UNREAD_KEY, &mut best_seq, &mut best_val, &mut has_entry);
+        } else if ext == "log" {
+            let Ok(data) = fs::read(path) else { continue };
+            scan_leveldb_log(&data, CLAUDE_UNREAD_KEY, &mut best_seq, &mut best_val, &mut has_entry);
+        }
+    }
+
+    if !has_entry {
+        return HashSet::new();
+    }
+    let Some(raw) = best_val else {
+        return HashSet::new();
+    };
+    decode_leveldb_unread_value(&raw)
+}
+
+fn decode_leveldb_unread_value(raw: &[u8]) -> HashSet<String> {
+    let text = match raw.first().copied() {
+        Some(0x01) => String::from_utf8(raw[1..].to_vec())
+            .unwrap_or_else(|_| raw[1..].iter().map(|&b| b as char).collect()),
+        Some(0x00) => {
+            let units: Vec<u16> = raw[1..]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        _ => return HashSet::new(),
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+        return HashSet::new();
+    };
+    let state = val.get("state").unwrap_or(&val);
+    let mut ids = HashSet::new();
+    for key in ["unreadIds", "explicitUnreadIds"] {
+        if let Some(arr) = state.get(key).and_then(Value::as_array) {
+            for item in arr.iter().filter_map(Value::as_str) {
+                if !item.is_empty() {
+                    ids.insert(item.to_string());
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn read_varint(data: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut out = 0u64;
+    let mut shift = 0u32;
+    while *pos < data.len() && shift <= 63 {
+        let b = data[*pos];
+        *pos += 1;
+        out |= ((b & 0x7F) as u64) << shift;
+        if b & 0x80 == 0 {
+            return Some(out);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn read_block_handle(data: &[u8], pos: &mut usize) -> Option<(usize, usize)> {
+    let offset = usize::try_from(read_varint(data, pos)?).ok()?;
+    let size = usize::try_from(read_varint(data, pos)?).ok()?;
+    Some((offset, size))
+}
+
+fn read_leveldb_block(data: &[u8], offset: usize, size: usize) -> Option<Vec<u8>> {
+    let end = offset.checked_add(size)?;
+    if end.checked_add(5)? > data.len() {
+        return None;
+    }
+    let payload = &data[offset..end];
+    let compression = data[end];
+    match compression {
+        0 => Some(payload.to_vec()),
+        1 => snappy_decompress(payload),
+        _ => None,
+    }
+}
+
+fn snappy_decompress(input: &[u8]) -> Option<Vec<u8>> {
+    let mut pos = 0usize;
+    let expected_len = usize::try_from(read_varint(input, &mut pos)?).ok()?;
+    if expected_len as u64 > LEVELDB_MAX_FILE_BYTES {
+        return None;
+    }
+    let mut out = Vec::with_capacity(expected_len.min(1024 * 1024));
+    while pos < input.len() {
+        let tag = input[pos];
+        pos += 1;
+        match tag & 0x03 {
+            0 => {
+                let len_minus_1 = match (tag >> 2) as usize {
+                    n @ 0..=59 => n,
+                    n => {
+                        let extra = n - 59;
+                        if pos + extra > input.len() {
+                            return None;
+                        }
+                        let mut v = 0usize;
+                        for shift in 0..extra {
+                            v |= (input[pos + shift] as usize) << (shift * 8);
+                        }
+                        pos += extra;
+                        v
+                    }
+                };
+                let lit_len = len_minus_1.checked_add(1)?;
+                if pos.checked_add(lit_len)? > input.len() || out.len().checked_add(lit_len)? > expected_len {
+                    return None;
+                }
+                out.extend_from_slice(&input[pos..pos + lit_len]);
+                pos += lit_len;
+            }
+            1 => {
+                let copy_len = (((tag >> 2) & 0x07) as usize) + 4;
+                if pos >= input.len() {
+                    return None;
+                }
+                let offset = (((tag >> 5) as usize) << 8) | (input[pos] as usize);
+                pos += 1;
+                snappy_copy_from_out(&mut out, offset, copy_len, expected_len)?;
+            }
+            2 => {
+                let copy_len = ((tag >> 2) as usize) + 1;
+                if pos + 2 > input.len() {
+                    return None;
+                }
+                let offset = u16::from_le_bytes([input[pos], input[pos + 1]]) as usize;
+                pos += 2;
+                snappy_copy_from_out(&mut out, offset, copy_len, expected_len)?;
+            }
+            _ => {
+                let copy_len = ((tag >> 2) as usize) + 1;
+                if pos + 4 > input.len() {
+                    return None;
+                }
+                let offset =
+                    u32::from_le_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]]) as usize;
+                pos += 4;
+                snappy_copy_from_out(&mut out, offset, copy_len, expected_len)?;
+            }
+        }
+    }
+    if out.len() != expected_len {
+        return None;
+    }
+    Some(out)
+}
+
+fn snappy_copy_from_out(out: &mut Vec<u8>, offset: usize, copy_len: usize, max_len: usize) -> Option<()> {
+    if offset == 0 || offset > out.len() || out.len().checked_add(copy_len)? > max_len {
+        return None;
+    }
+    for _ in 0..copy_len {
+        let b = out[out.len() - offset];
+        out.push(b);
+    }
+    Some(())
+}
+
+fn scan_leveldb_block_entries(block: &[u8], mut on_entry: impl FnMut(&[u8], &[u8]) -> bool) {
+    if block.len() < 4 {
+        return;
+    }
+    let restarts = u32::from_le_bytes([
+        block[block.len() - 4],
+        block[block.len() - 3],
+        block[block.len() - 2],
+        block[block.len() - 1],
+    ]) as usize;
+    let restart_bytes = match restarts.checked_mul(4).and_then(|n| n.checked_add(4)) {
+        Some(n) if n <= block.len() => n,
+        _ => return,
+    };
+    let limit = block.len() - restart_bytes;
+    let mut pos = 0usize;
+    let mut prev_key = Vec::new();
+    while pos < limit {
+        let Some(shared) = read_varint(block, &mut pos).and_then(|v| usize::try_from(v).ok()) else {
+            break;
+        };
+        let Some(unshared) = read_varint(block, &mut pos).and_then(|v| usize::try_from(v).ok()) else {
+            break;
+        };
+        let Some(val_len) = read_varint(block, &mut pos).and_then(|v| usize::try_from(v).ok()) else {
+            break;
+        };
+        if shared > prev_key.len() || pos.saturating_add(unshared).saturating_add(val_len) > limit {
+            break;
+        }
+        prev_key.truncate(shared);
+        prev_key.extend_from_slice(&block[pos..pos + unshared]);
+        pos += unshared;
+        let val = &block[pos..pos + val_len];
+        pos += val_len;
+        if !on_entry(&prev_key, val) {
+            break;
+        }
+    }
+}
+
+fn scan_leveldb_table(
+    data: &[u8],
+    target_key: &[u8],
+    best_seq: &mut u64,
+    best_val: &mut Option<Vec<u8>>,
+    has_entry: &mut bool,
+) {
+    if data.len() < 48 {
+        return;
+    }
+    let footer = &data[data.len() - 48..];
+    let magic = u64::from_le_bytes([
+        footer[40], footer[41], footer[42], footer[43], footer[44], footer[45], footer[46], footer[47],
+    ]);
+    if magic != LEVELDB_TABLE_MAGIC {
+        return;
+    }
+    let mut fpos = 0usize;
+    if read_block_handle(footer, &mut fpos).is_none() {
+        return;
+    }
+    let Some((idx_off, idx_size)) = read_block_handle(footer, &mut fpos) else {
+        return;
+    };
+    let Some(index_block) = read_leveldb_block(data, idx_off, idx_size) else {
+        return;
+    };
+
+    let mut handles: Vec<(usize, usize)> = Vec::new();
+    let mut done_index = false;
+    scan_leveldb_block_entries(&index_block, |sep_internal_key, handle_bytes| {
+        if done_index {
+            return false;
+        }
+        let mut hpos = 0usize;
+        let Some((off, size)) = read_block_handle(handle_bytes, &mut hpos) else {
+            return true;
+        };
+        if sep_internal_key.len() >= 8 {
+            let sep_user = &sep_internal_key[..sep_internal_key.len() - 8];
+            if sep_user < target_key {
+                return true;
+            }
+            if sep_user > target_key {
+                done_index = true;
+            }
+        }
+        handles.push((off, size));
+        true
+    });
+
+    for (off, size) in handles {
+        let Some(block) = read_leveldb_block(data, off, size) else {
+            continue;
+        };
+        scan_leveldb_block_entries(&block, |internal_key, val| {
+            if internal_key.len() < 8 {
+                return true;
+            }
+            let user_key = &internal_key[..internal_key.len() - 8];
+            if user_key < target_key {
+                return true;
+            }
+            if user_key > target_key {
+                return false;
+            }
+            let tag = u64::from_le_bytes([
+                internal_key[internal_key.len() - 8],
+                internal_key[internal_key.len() - 7],
+                internal_key[internal_key.len() - 6],
+                internal_key[internal_key.len() - 5],
+                internal_key[internal_key.len() - 4],
+                internal_key[internal_key.len() - 3],
+                internal_key[internal_key.len() - 2],
+                internal_key[internal_key.len() - 1],
+            ]);
+            let value_type = tag & 0xFF;
+            let seq = tag >> 8;
+            if !*has_entry || seq >= *best_seq {
+                *has_entry = true;
+                *best_seq = seq;
+                *best_val = (value_type == 1).then(|| val.to_vec());
+            }
+            true
+        });
+    }
+}
+
+fn scan_leveldb_log(
+    data: &[u8],
+    target_key: &[u8],
+    best_seq: &mut u64,
+    best_val: &mut Option<Vec<u8>>,
+    has_entry: &mut bool,
+) {
+    let mut batch: Vec<u8> = Vec::new();
+    let mut in_fragment = false;
+    for block in data.chunks(LEVELDB_LOG_BLOCK_SIZE) {
+        let mut pos = 0usize;
+        while pos + 7 <= block.len() {
+            let len = u16::from_le_bytes([block[pos + 4], block[pos + 5]]) as usize;
+            let rec_type = block[pos + 6];
+            pos += 7;
+            if rec_type == 0 {
+                break;
+            }
+            if pos + len > block.len() {
+                break;
+            }
+            let payload = &block[pos..pos + len];
+            pos += len;
+            match rec_type {
+                1 => {
+                    scan_leveldb_batch(payload, target_key, best_seq, best_val, has_entry);
+                    batch.clear();
+                    in_fragment = false;
+                }
+                2 => {
+                    batch.clear();
+                    batch.extend_from_slice(payload);
+                    in_fragment = true;
+                }
+                3 if in_fragment => {
+                    batch.extend_from_slice(payload);
+                }
+                4 if in_fragment => {
+                    batch.extend_from_slice(payload);
+                    scan_leveldb_batch(&batch, target_key, best_seq, best_val, has_entry);
+                    batch.clear();
+                    in_fragment = false;
+                }
+                _ => {
+                    batch.clear();
+                    in_fragment = false;
+                }
+            }
+        }
+    }
+}
+
+fn scan_leveldb_batch(
+    batch: &[u8],
+    target_key: &[u8],
+    best_seq: &mut u64,
+    best_val: &mut Option<Vec<u8>>,
+    has_entry: &mut bool,
+) {
+    if batch.len() < 12 {
+        return;
+    }
+    let base_seq = u64::from_le_bytes([
+        batch[0], batch[1], batch[2], batch[3], batch[4], batch[5], batch[6], batch[7],
+    ]);
+    let count = u32::from_le_bytes([batch[8], batch[9], batch[10], batch[11]]) as u64;
+    let mut pos = 12usize;
+    for index in 0..count {
+        if pos >= batch.len() {
+            break;
+        }
+        let kind = batch[pos];
+        pos += 1;
+        let Some(key_len) = read_varint(batch, &mut pos).and_then(|v| usize::try_from(v).ok()) else {
+            break;
+        };
+        if pos.checked_add(key_len).is_none_or(|end| end > batch.len()) {
+            break;
+        }
+        let key = &batch[pos..pos + key_len];
+        pos += key_len;
+        let val = if kind == 1 {
+            let Some(val_len) = read_varint(batch, &mut pos).and_then(|v| usize::try_from(v).ok()) else {
+                break;
+            };
+            if pos.checked_add(val_len).is_none_or(|end| end > batch.len()) {
+                break;
+            }
+            let v = &batch[pos..pos + val_len];
+            pos += val_len;
+            Some(v)
+        } else if kind == 0 {
+            None
+        } else {
+            break;
+        };
+        if key == target_key {
+            let seq = base_seq.saturating_add(index);
+            if !*has_entry || seq >= *best_seq {
+                *has_entry = true;
+                *best_seq = seq;
+                *best_val = val.map(|v| v.to_vec());
+            }
+        }
+    }
+}
+
+// -- Claude transcript readers ----------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaudeTurnStatus {
+    Running,
+    WaitingForUser,
+    Ended,
+}
+
+fn classify_claude_turn_line(line: &str) -> Option<ClaudeTurnStatus> {
+    let head = line.get(..line.len().min(64)).unwrap_or(line);
+    if head.contains("\"type\":\"api-request\"") || head.contains("\"type\": \"api-request\"") {
+        return None;
+    }
+    let entry: Value = serde_json::from_str(line).ok()?;
+    if entry.get("isSidechain").and_then(Value::as_bool) == Some(true)
+        || entry.get("isMeta").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    let kind = entry.get("type").and_then(Value::as_str)?;
+    match kind {
+        "user" => {
+            if entry.pointer("/origin/kind").and_then(Value::as_str) == Some("task-notification") {
+                return None;
+            }
+            if let Some(text) = claude_content_text(entry.pointer("/message/content")) {
+                let trimmed = text.trim();
+                if trimmed.starts_with("<task-notification") {
+                    return None;
+                }
+                if trimmed.starts_with("[Request interrupted") || trimmed.starts_with('<') {
+                    return Some(ClaudeTurnStatus::Ended);
+                }
+            }
+            Some(ClaudeTurnStatus::Running)
+        }
+        "assistant" => {
+            if entry
+                .pointer("/mcpMeta/_meta/claude/endTurn")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                return Some(ClaudeTurnStatus::Ended);
+            }
+            let message = entry.get("message");
+            if let Some(blocks) = message.and_then(|m| m.get("content")).and_then(Value::as_array) {
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                        let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                        if matches!(name, "AskUserQuestion" | "ExitPlanMode") {
+                            return Some(ClaudeTurnStatus::WaitingForUser);
+                        }
+                    }
+                }
+            }
+            let stop_reason = message
+                .and_then(|m| m.get("stop_reason"))
+                .and_then(Value::as_str);
+            match stop_reason {
+                None | Some("tool_use") => Some(ClaudeTurnStatus::Running),
+                Some(_) => Some(ClaudeTurnStatus::Ended),
+            }
+        }
+        _ => None,
+    }
+}
+
+fn claude_is_turn_opener(line: &str) -> bool {
+    let head = line.get(..line.len().min(64)).unwrap_or(line);
+    if head.contains("\"type\":\"api-request\"") || head.contains("\"type\": \"api-request\"") {
+        return false;
+    }
+    let Ok(entry) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    if entry.get("type").and_then(Value::as_str) != Some("user")
+        || entry.get("isSidechain").and_then(Value::as_bool) == Some(true)
+        || entry.get("isMeta").and_then(Value::as_bool) == Some(true)
+        || entry.pointer("/origin/kind").and_then(Value::as_str) == Some("task-notification")
+    {
+        return false;
+    }
+    let Some(content) = entry.pointer("/message/content") else {
+        return false;
+    };
+    if let Some(arr) = content.as_array() {
+        let all_tool_results = !arr.is_empty()
+            && arr
+                .iter()
+                .all(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"));
+        if all_tool_results {
+            return false;
+        }
+    }
+    if let Some(text) = claude_content_text(Some(content)) {
+        if text.trim().starts_with("<task-notification") {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Debug, Clone, Default)]
+struct ClaudeActivity {
+    started_at_ms: Option<i64>,
+    current_step: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ClaudeActivityProgress {
+    offset: u64,
+    plan_items: Vec<(String, String)>,
+    todos: Vec<(String, String)>,
+    last_tool: Option<String>,
+    last_text: Option<String>,
+    state: ClaudeActivity,
+}
+
+impl HasOffset for ClaudeActivityProgress {
+    fn set_offset(&mut self, offset: u64) {
+        self.offset = offset;
+    }
+}
+
+impl ClaudeActivityProgress {
+    fn apply(&mut self, line: &str) {
+        let head = line.get(..line.len().min(64)).unwrap_or(line);
+        if head.contains("\"type\":\"api-request\"") || head.contains("\"type\": \"api-request\"") {
+            return;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        if entry.get("isSidechain").and_then(Value::as_bool) == Some(true)
+            || entry.get("isMeta").and_then(Value::as_bool) == Some(true)
+        {
+            return;
+        }
+        let ts = entry
+            .get("timestamp")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(parse_timestamp_ms)));
+        match entry.get("type").and_then(Value::as_str) {
+            Some("user") => {
+                if claude_is_turn_opener(line) {
+                    *self = ClaudeActivityProgress {
+                        offset: self.offset,
+                        state: ClaudeActivity {
+                            started_at_ms: ts,
+                            current_step: None,
+                        },
+                        ..ClaudeActivityProgress::default()
+                    };
+                }
+            }
+            Some("assistant") => {
+                let Some(blocks) = entry.pointer("/message/content").and_then(Value::as_array) else {
+                    return;
+                };
+                for block in blocks {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if let Some(summary) = block.get("text").and_then(Value::as_str).and_then(reply_summary) {
+                                self.last_text = Some(summary);
+                            }
+                        }
+                        Some("tool_use") => {
+                            let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                            let input = block.get("input");
+                            if name == "mcp__ccd_turn__update_plan" {
+                                if let Some(input) = input {
+                                    apply_ccd_plan_update(&mut self.plan_items, input);
+                                }
+                            } else if name == "TodoWrite" {
+                                if let Some(todos) = input.and_then(|v| v.get("todos")).and_then(Value::as_array) {
+                                    self.todos = todos
+                                        .iter()
+                                        .filter_map(|item| {
+                                            let content = item
+                                                .get("content")
+                                                .and_then(Value::as_str)
+                                                .and_then(flattened)?;
+                                            let status = item
+                                                .get("status")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("pending")
+                                                .to_string();
+                                            Some((content, status))
+                                        })
+                                        .collect();
+                                }
+                            } else if !name.starts_with("mcp__ccd_turn__") {
+                                if let Some(desc) = claude_tool_activity(name, input) {
+                                    self.last_tool = Some(desc);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                self.state.current_step = self
+                    .plan_items
+                    .iter()
+                    .find(|(_, status)| status == "in_progress")
+                    .map(|(content, _)| content.clone())
+                    .or_else(|| {
+                        self.todos
+                            .iter()
+                            .find(|(_, status)| status == "in_progress")
+                            .map(|(content, _)| content.clone())
+                    })
+                    .or_else(|| self.last_tool.clone())
+                    .or_else(|| self.last_text.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn apply_ccd_plan_update(items: &mut Vec<(String, String)>, input: &Value) {
+    if let Some(arr) = input.get("items").and_then(Value::as_array) {
+        *items = arr
+            .iter()
+            .filter_map(|item| {
+                let content = item.get("content").and_then(Value::as_str).and_then(flattened)?;
+                let status = item
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pending")
+                    .to_string();
+                Some((content, status))
+            })
+            .collect();
+        return;
+    }
+    if input.get("advance").and_then(Value::as_bool) == Some(true) {
+        for (_, status) in items.iter_mut() {
+            if status == "in_progress" {
+                *status = "completed".into();
+            }
+        }
+        if let Some((_, status)) = items.iter_mut().find(|(_, s)| s == "pending") {
+            *status = "in_progress".into();
+        }
+        return;
+    }
+    if let Some(done) = input.get("done").and_then(Value::as_array) {
+        for idx in done.iter().filter_map(Value::as_u64) {
+            if let Some((_, status)) = idx.checked_sub(1).and_then(|i| items.get_mut(i as usize)) {
+                *status = "completed".into();
+            }
+        }
+    }
+    if let Some(start) = input.get("start").and_then(Value::as_u64) {
+        if let Some((_, status)) = start.checked_sub(1).and_then(|i| items.get_mut(i as usize)) {
+            *status = "in_progress".into();
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ClaudeBackgroundTask {
+    started_ms: i64,
+    activity: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ClaudeBackgroundProgress {
+    offset: u64,
+    candidates: HashMap<String, (i64, Option<String>)>,
+    pending: HashMap<String, ClaudeBackgroundTask>,
+}
+
+impl HasOffset for ClaudeBackgroundProgress {
+    fn set_offset(&mut self, offset: u64) {
+        self.offset = offset;
+    }
+}
+
+impl ClaudeBackgroundProgress {
+    fn apply(&mut self, line: &str) {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let ts = entry
+            .get("timestamp")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(parse_timestamp_ms)))
+            .unwrap_or(0);
+        match entry.get("type").and_then(Value::as_str) {
+            Some("assistant") => {
+                let Some(blocks) = entry.pointer("/message/content").and_then(Value::as_array) else {
+                    return;
+                };
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                        continue;
+                    }
+                    let Some(tool_id) = block.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                    if matches!(name, "Bash" | "Agent" | "Task" | "Monitor") {
+                        let activity = claude_tool_activity(name, block.get("input"));
+                        self.candidates.insert(tool_id.to_string(), (ts, activity));
+                    }
+                }
+                if self.candidates.len() > 256 {
+                    let mut oldest: Vec<(String, i64)> = self
+                        .candidates
+                        .iter()
+                        .map(|(k, (t, _))| (k.clone(), *t))
+                        .collect();
+                    oldest.sort_by_key(|(_, t)| *t);
+                    for (k, _) in oldest.into_iter().take(self.candidates.len() - 128) {
+                        self.candidates.remove(&k);
+                    }
+                }
+            }
+            Some("user") => {
+                if let Some(blocks) = entry.pointer("/message/content").and_then(Value::as_array) {
+                    for block in blocks {
+                        if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                            let tool_use_id = block.get("tool_use_id").and_then(Value::as_str);
+                            let result_text = claude_content_text(block.get("content"));
+                            if let Some(text) = result_text.as_deref() {
+                                if let Some(rest) = text.strip_prefix("Monitor started (task ") {
+                                    let task_id = rest
+                                        .split(|c: char| c == ')' || c.is_whitespace() || c == ',')
+                                        .next()
+                                        .unwrap_or("");
+                                    if !task_id.is_empty() {
+                                        let (started_ms, activity) = tool_use_id
+                                            .and_then(|id| self.candidates.remove(id))
+                                            .unwrap_or((ts, None));
+                                        self.pending.insert(
+                                            task_id.to_string(),
+                                            ClaudeBackgroundTask {
+                                                started_ms: if started_ms > 0 { started_ms } else { ts },
+                                                activity,
+                                            },
+                                        );
+                                    }
+                                }
+                                if text.contains("Successfully stopped task") {
+                                    if let Some(stopped) =
+                                        entry.pointer("/toolUseResult/task_id").and_then(Value::as_str)
+                                    {
+                                        self.pending.remove(stopped);
+                                    }
+                                }
+                                for id in extract_xml_task_ids(text) {
+                                    self.pending.remove(id);
+                                }
+                            }
+                            if let Some(tool_result) = entry.get("toolUseResult") {
+                                if let Some(bg_id) = tool_result
+                                    .get("backgroundTaskId")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    let (started_ms, activity) = tool_use_id
+                                        .and_then(|id| self.candidates.remove(id))
+                                        .unwrap_or((ts, None));
+                                    self.pending.insert(
+                                        bg_id.to_string(),
+                                        ClaudeBackgroundTask {
+                                            started_ms: if started_ms > 0 { started_ms } else { ts },
+                                            activity,
+                                        },
+                                    );
+                                } else if tool_result.get("isAsync").and_then(Value::as_bool) == Some(true) {
+                                    if let Some(agent_id) = tool_result
+                                        .get("agentId")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        let (started_ms, activity) = tool_use_id
+                                            .and_then(|id| self.candidates.remove(id))
+                                            .unwrap_or((ts, None));
+                                        self.pending.insert(
+                                            agent_id.to_string(),
+                                            ClaudeBackgroundTask {
+                                                started_ms: if started_ms > 0 { started_ms } else { ts },
+                                                activity,
+                                            },
+                                        );
+                                    }
+                                }
+                                if let Some(stopped) =
+                                    tool_result.get("task_id").and_then(Value::as_str)
+                                {
+                                    if result_text
+                                        .as_deref()
+                                        .is_some_and(|t| t.contains("Successfully stopped task"))
+                                    {
+                                        self.pending.remove(stopped);
+                                    }
+                                }
+                            }
+                        } else if let Some(text) = block.get("text").and_then(Value::as_str) {
+                            for id in extract_xml_task_ids(text) {
+                                self.pending.remove(id);
+                            }
+                        }
+                    }
+                } else if let Some(text) = entry.pointer("/message/content").and_then(Value::as_str) {
+                    for id in extract_xml_task_ids(text) {
+                        self.pending.remove(id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_xml_task_ids(text: &str) -> Vec<&str> {
+    let mut ids = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find("<task-id>") {
+        let after = &rest[open + "<task-id>".len()..];
+        let Some(close) = after.find("</task-id>") else {
+            break;
+        };
+        let id = after[..close].trim();
+        if !id.is_empty() && !id.contains('<') && !id.contains('\\') {
+            ids.push(id);
+        }
+        rest = &after[close + "</task-id>".len()..];
+    }
+    ids
+}
+
+#[derive(Debug, Clone, Default)]
+struct ClaudePreview {
+    prompt: Option<String>,
+    reply: Option<String>,
+    replied_ms: Option<i64>,
+    duration_ms: Option<i64>,
+}
+
+impl ClaudePreview {
+    fn apply_backward(&mut self, line: &str) -> bool {
+        let head = line.get(..line.len().min(64)).unwrap_or(line);
+        if head.contains("\"type\":\"api-request\"") || head.contains("\"type\": \"api-request\"") {
+            return false;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            return false;
+        };
+        if entry.get("isSidechain").and_then(Value::as_bool) == Some(true)
+            || entry.get("isMeta").and_then(Value::as_bool) == Some(true)
+            || entry.get("isCompactSummary").and_then(Value::as_bool) == Some(true)
+        {
+            return false;
+        }
+        let ts = entry
+            .get("timestamp")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(parse_timestamp_ms)));
+        match entry.get("type").and_then(Value::as_str) {
+            Some("assistant") if self.reply.is_none() => {
+                if let Some(blocks) = entry.pointer("/message/content").and_then(Value::as_array) {
+                    let text: String = blocks
+                        .iter()
+                        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                        .filter_map(|b| b.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if let Some(summary) = reply_summary(&text) {
+                        self.reply = Some(summary);
+                        self.replied_ms = ts;
+                    } else if let Some(recap) = blocks
+                        .iter()
+                        .filter(|b| {
+                            b.get("type").and_then(Value::as_str) == Some("tool_use")
+                                && b.get("name").and_then(Value::as_str) == Some("mcp__ccd_turn__wrap_up")
+                        })
+                        .filter_map(|b| b.pointer("/input/recap").and_then(Value::as_str))
+                        .find_map(reply_summary)
+                    {
+                        self.reply = Some(recap);
+                        self.replied_ms = ts;
+                    }
+                }
+                false
+            }
+            Some("user") => {
+                if entry.pointer("/origin/kind").and_then(Value::as_str) == Some("task-notification") {
+                    return false;
+                }
+                let Some(text) = claude_content_text(entry.pointer("/message/content")) else {
+                    return false;
+                };
+                let trimmed = text.trim();
+                if trimmed.is_empty()
+                    || trimmed.starts_with('<')
+                    || trimmed.starts_with("[Request interrupted")
+                {
+                    return false;
+                }
+                if let Some(prompt) = flattened(trimmed) {
+                    self.prompt = Some(prompt);
+                    if let (Some(start), Some(end)) = (ts, self.replied_ms) {
+                        if end >= start {
+                            self.duration_ms = Some(end - start);
+                        }
+                    }
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+fn claude_content_text(content: Option<&Value>) -> Option<String> {
+    let content = content?;
+    if let Some(s) = content.as_str() {
+        return (!s.trim().is_empty()).then(|| s.to_string());
+    }
+    let arr = content.as_array()?;
+    let parts: Vec<&str> = arr
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|b| b.get("text").and_then(Value::as_str))
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+fn claude_tool_activity(name: &str, input: Option<&Value>) -> Option<String> {
+    if let Some(desc) = input
+        .and_then(|v| v.get("description"))
+        .and_then(Value::as_str)
+        .and_then(flattened)
+    {
+        return Some(desc);
+    }
+    let detail = input.and_then(|v| {
+        v.get("file_path")
+            .or_else(|| v.get("notebook_path"))
+            .and_then(Value::as_str)
+            .and_then(workspace_basename)
+            .or_else(|| v.get("command").and_then(Value::as_str))
+            .or_else(|| v.get("pattern").and_then(Value::as_str))
+            .or_else(|| v.get("query").and_then(Value::as_str))
+            .or_else(|| v.get("url").and_then(Value::as_str))
+    });
+    match (flattened(name), detail.and_then(flattened)) {
+        (Some(n), Some(d)) => Some(truncate_chars(&format!("{n}: {d}"), MAX_TEXT_CHARS)),
+        (Some(n), None) => Some(n),
+        (None, Some(d)) => Some(d),
+        (None, None) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5228,9 +7379,11 @@ mod tests {
 
         let now_ms = 1_794_486_700_000;
         let codex_dir = dir.join("empty-codex");
+        let claude_dir = dir.join("empty-claude");
         let mut monitor = DesktopTaskMonitor::new(None);
+        monitor.set_claude_support_dirs(Vec::new());
         monitor.set_app_state("antigravity", true, Some(1_794_480_000_000));
-        let snap = monitor.poll(&codex_dir, &dir, now_ms);
+        let snap = monitor.poll(&codex_dir, &dir, &claude_dir, now_ms);
         assert!(snap.unread.is_empty());
         assert!(snap.background.is_empty());
         assert_eq!(snap.running.len(), 1);
@@ -5268,7 +7421,7 @@ mod tests {
             r#"{"conversationId":"sub-2","subagentDescriptor":{"typeName":"research","role":"Repo Explorer"},"state":"SUBAGENT_STATE_ALIVE"}"#,
         )
         .unwrap();
-        let snap_side = monitor.poll(&codex_dir, &dir, now_ms + 5_000);
+        let snap_side = monitor.poll(&codex_dir, &dir, &claude_dir, now_ms + 5_000);
         assert!(snap_side.unread.is_empty());
         assert!(snap_side.background.is_empty());
         assert_eq!(snap_side.running.len(), 1);
@@ -5319,7 +7472,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let snap_swarm = monitor.poll(&codex_dir, &dir, now_ms + 10_000);
+        let snap_swarm = monitor.poll(&codex_dir, &dir, &claude_dir, now_ms + 10_000);
         assert!(snap_swarm.unread.is_empty());
         assert!(snap_swarm.background.is_empty());
         assert_eq!(snap_swarm.running.len(), 1);
@@ -5361,14 +7514,14 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let snap_done = monitor.poll(&codex_dir, &dir, now_ms + 25_000);
+        let snap_done = monitor.poll(&codex_dir, &dir, &claude_dir, now_ms + 25_000);
         assert!(snap_done.running.is_empty());
         assert!(snap_done.background.is_empty());
         assert_eq!(snap_done.unread.len(), 1);
         assert_eq!(snap_done.unread[0].id, "root-1");
 
         monitor.mark_opened("antigravity", "root-1", now_ms + 26_000);
-        let snap_opened = monitor.poll(&codex_dir, &dir, now_ms + 27_000);
+        let snap_opened = monitor.poll(&codex_dir, &dir, &claude_dir, now_ms + 27_000);
         assert!(snap_opened.unread.is_empty());
         assert!(snap_opened.running.is_empty());
         assert!(snap_opened.background.is_empty());
@@ -5614,12 +7767,14 @@ mod tests {
 
         let now_ms = 1_794_486_750_000;
         let codex_dir = dir.join("empty-codex");
+        let claude_dir = dir.join("empty-claude");
         let mut monitor = DesktopTaskMonitor::new(None);
+        monitor.set_claude_support_dirs(Vec::new());
         monitor.set_app_state("antigravity", true, Some(1_794_480_000_000));
 
         // At ~2m 38s (< 5 min): non-daemon steps (12, 13, 14) still block `unread` ("done"),
         // keeping the session in `background`.
-        let snap = monitor.poll(&codex_dir, &dir, now_ms);
+        let snap = monitor.poll(&codex_dir, &dir, &claude_dir, now_ms);
         assert!(snap.running.is_empty());
         assert!(snap.unread.is_empty());
         assert_eq!(snap.background.len(), 1);
@@ -5631,7 +7786,7 @@ mod tests {
 
         // Once ordinary background steps run for >= 5 minutes (latest started at `12:29:54Z` = `1_794_486_594_000`),
         // they stop blocking completion and let the session enter `unread` ("done") without duplicating in `background`.
-        let snap_timeout = monitor.poll(&codex_dir, &dir, 1_794_486_594_000 + AGY_BG_COMPLETION_HOLD_MS);
+        let snap_timeout = monitor.poll(&codex_dir, &dir, &claude_dir, 1_794_486_594_000 + AGY_BG_COMPLETION_HOLD_MS);
         assert_eq!(
             snap_timeout.unread.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
             vec!["root-bg"]
@@ -5646,7 +7801,7 @@ mod tests {
             .unwrap();
         let late_ms = now_ms + 7 * 60 * 60 * 1000;
         monitor.mark_opened("antigravity", "root-bg", late_ms);
-        let snap_daemon = monitor.poll(&codex_dir, &dir, late_ms + 1_000);
+        let snap_daemon = monitor.poll(&codex_dir, &dir, &claude_dir, late_ms + 1_000);
         assert!(snap_daemon.unread.is_empty());
         assert_eq!(snap_daemon.background.len(), 1);
         assert_eq!(
@@ -5700,7 +7855,7 @@ mod tests {
             .unwrap();
         drop(summary_conn);
         // Only 90s after step 18 started (< 5 min), but step 18 < step 20 (`USER_EXPLICIT`), so Turn 20 enters `unread` immediately!
-        let snap_prev_turn = monitor.poll(&codex_dir, &dir, 1_794_512_491_000);
+        let snap_prev_turn = monitor.poll(&codex_dir, &dir, &claude_dir, 1_794_512_491_000);
         assert_eq!(
             snap_prev_turn.unread.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
             vec!["root-bg"]
@@ -5711,7 +7866,7 @@ mod tests {
             .execute("UPDATE steps SET status = 3 WHERE idx IN (11, 18)", [])
             .unwrap();
         monitor.mark_opened("antigravity", "root-bg", 1_794_512_500_000);
-        let snap_cleared = monitor.poll(&codex_dir, &dir, 1_794_512_501_000);
+        let snap_cleared = monitor.poll(&codex_dir, &dir, &claude_dir, 1_794_512_501_000);
         assert!(snap_cleared.background.is_empty());
         assert!(snap_cleared.unread.is_empty());
 
@@ -5790,13 +7945,424 @@ mod tests {
         assert_eq!(turn.activity().as_deref(), Some("分配俄勒冈 Premium IP"));
     }
 
+    fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
+        while v >= 0x80 {
+            out.push((v as u8) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+
+    fn build_leveldb_block(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut block = Vec::new();
+        for (k, v) in entries {
+            encode_varint(0, &mut block);
+            encode_varint(k.len() as u64, &mut block);
+            encode_varint(v.len() as u64, &mut block);
+            block.extend_from_slice(k);
+            block.extend_from_slice(v);
+        }
+        block.extend_from_slice(&0u32.to_le_bytes()); // 1 restart at 0 -> wait: num_restarts = 1
+        block.extend_from_slice(&1u32.to_le_bytes());
+        block
+    }
+
+    fn build_leveldb_table(entries: &[(&[u8], &[u8])], snappy_compress_block: bool) -> Vec<u8> {
+        let data_block = build_leveldb_block(entries);
+        let (payload, compression_type) = if snappy_compress_block {
+            // Snappy literal encoding supporting up to 65536 bytes.
+            let mut s = Vec::new();
+            encode_varint(data_block.len() as u64, &mut s);
+            let len_m1 = data_block.len() - 1;
+            if len_m1 < 60 {
+                s.push((len_m1 as u8) << 2);
+            } else if len_m1 <= 0xFF {
+                s.push(60u8 << 2);
+                s.push(len_m1 as u8);
+            } else {
+                s.push(61u8 << 2);
+                s.extend_from_slice(&(len_m1 as u16).to_le_bytes());
+            }
+            s.extend_from_slice(&data_block);
+            (s, 1u8)
+        } else {
+            (data_block, 0u8)
+        };
+        let data_size = payload.len();
+        let mut file = payload;
+        file.push(compression_type);
+        file.extend_from_slice(&[0u8; 4]); // crc
+
+        let mut handle = Vec::new();
+        encode_varint(0, &mut handle);
+        encode_varint(data_size as u64, &mut handle);
+        let last_key = entries.last().unwrap().0;
+        let idx_block = build_leveldb_block(&[(last_key, &handle)]);
+        let idx_offset = file.len();
+        let idx_size = idx_block.len();
+        file.extend_from_slice(&idx_block);
+        file.push(0u8);
+        file.extend_from_slice(&[0u8; 4]);
+
+        let mut footer = Vec::new();
+        encode_varint(0, &mut footer);
+        encode_varint(0, &mut footer);
+        encode_varint(idx_offset as u64, &mut footer);
+        encode_varint(idx_size as u64, &mut footer);
+        footer.resize(40, 0);
+        footer.extend_from_slice(&LEVELDB_TABLE_MAGIC.to_le_bytes());
+        file.extend_from_slice(&footer);
+        file
+    }
+
+    fn build_leveldb_log(seq: u64, entries: &[(u8, &[u8], &[u8])]) -> Vec<u8> {
+        let mut batch = Vec::new();
+        batch.extend_from_slice(&seq.to_le_bytes());
+        batch.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (kind, k, v) in entries {
+            batch.push(*kind);
+            encode_varint(k.len() as u64, &mut batch);
+            batch.extend_from_slice(k);
+            if *kind == 1 {
+                encode_varint(v.len() as u64, &mut batch);
+                batch.extend_from_slice(v);
+            }
+        }
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&[0u8; 4]); // crc
+        rec.extend_from_slice(&(batch.len() as u16).to_le_bytes());
+        rec.push(1u8); // FULL record
+        rec.extend_from_slice(&batch);
+        rec
+    }
+
+    #[test]
+    fn claude_leveldb_reads_snappy_table_and_wal_override() {
+        let dir = std::env::temp_dir().join(format!("tokenbar-claude-ldb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut internal_key = CLAUDE_UNREAD_KEY.to_vec();
+        let tag_seq5: u64 = (5 << 8) | 1;
+        internal_key.extend_from_slice(&tag_seq5.to_le_bytes());
+        let table = build_leveldb_table(
+            &[(&internal_key, b"\x01{\"state\":{\"unreadIds\":[\"local_old\"]}}")],
+            true,
+        );
+        let ldb_path = dir.join("000001.ldb");
+        fs::write(&ldb_path, table).unwrap();
+
+        let mut files = BTreeMap::new();
+        files.insert(ldb_path.clone(), file_stamp(&ldb_path).unwrap());
+        assert_eq!(read_claude_leveldb_unread(&files), HashSet::from(["local_old".to_string()]));
+
+        // WAL log with higher seq overrides SSTable value (including UTF-16LE encoding).
+        let json = "{\"state\":{\"unreadIds\":[\"local_new\"],\"explicitUnreadIds\":[\"local_exp\"]}}";
+        let mut utf16 = vec![0x00u8];
+        for unit in json.encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        let log_path = dir.join("000002.log");
+        fs::write(&log_path, build_leveldb_log(10, &[(1, CLAUDE_UNREAD_KEY, &utf16)])).unwrap();
+        files.insert(log_path.clone(), file_stamp(&log_path).unwrap());
+        assert_eq!(
+            read_claude_leveldb_unread(&files),
+            HashSet::from(["local_new".to_string(), "local_exp".to_string()])
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_main_log_parses_focus_changes() {
+        let path = std::env::temp_dir().join(format!("tokenbar-claude-log-{}.log", std::process::id()));
+        fs::write(
+            &path,
+            "2026-11-14 10:00:00 [info] [CCD] LocalSessions.setFocusedSession: sessionId=local_a\n\
+             2026-11-14 10:00:05 [info] [CCD] LocalSessions.setFocusedSession: sessionId=null\n\
+             2026-11-14 10:00:10 [info] [CCD] LocalSessions.setFocusedSession: sessionId=local_b\n",
+        )
+        .unwrap();
+        let (shown, changes) = read_claude_main_log(&path, fs::metadata(&path).unwrap().len());
+        assert_eq!(shown, ClaudeShownSession::Session("local_b".into()));
+        assert_eq!(changes.len(), 3);
+        assert_eq!(changes[0].session_id.as_deref(), Some("local_a"));
+        assert_eq!(changes[1].session_id, None);
+        assert_eq!(changes[2].session_id.as_deref(), Some("local_b"));
+        assert!(changes[2].at_ms > changes[0].at_ms);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn claude_tracker_turn_and_focus_unread_lifecycle() {
+        let mut tracker = ClaudeTracker::restore(None);
+        let empty = HashSet::new();
+        let mut sessions = HashMap::from([(
+            "local_a".to_string(),
+            ClaudeSession {
+                id: "local_a".into(),
+                completed_turns: 1,
+                last_focused_at: 100,
+                modified_ms: 100,
+                ..ClaudeSession::default()
+            },
+        )]);
+        // Baseline establishes initial state without firing.
+        assert!(tracker
+            .update(&empty, 0, &sessions, &empty, &empty, false, || ClaudeShownSession::Session("local_a".into()), 200)
+            .is_empty());
+
+        // Turn completes while Claude is in background -> unread even though LevelDB hasn't committed yet.
+        sessions.get_mut("local_a").unwrap().completed_turns = 2;
+        sessions.get_mut("local_a").unwrap().modified_ms = 500;
+        let unread = tracker.update(
+            &empty,
+            400,
+            &sessions,
+            &empty,
+            &empty,
+            false,
+            || ClaudeShownSession::Session("local_a".into()),
+            600,
+        );
+        assert_eq!(unread, HashSet::from(["local_a".to_string()]));
+
+        // Bringing Claude to foreground while `local_a` is shown clears `until_seen` unread.
+        let unread_after_seen = tracker.update(
+            &empty,
+            400,
+            &sessions,
+            &empty,
+            &empty,
+            true,
+            || ClaudeShownSession::Session("local_a".into()),
+            700,
+        );
+        assert!(unread_after_seen.is_empty());
+    }
+
+    #[test]
+    fn claude_collect_poll_covers_running_starting_waiting_background_and_unread() {
+        let base = std::env::temp_dir().join(format!("tokenbar-claude-poll-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let support = base.join("support");
+        let sessions_dir = support.join("claude-code-sessions/org/env");
+        let ldb_dir = support.join("Local Storage/leveldb");
+        let logs_dir = support.join("logs");
+        let claude_root = base.join("claude_root");
+        let workspace = if cfg!(windows) { r"C:\repo\demo" } else { "/repo/demo" };
+        let project_dir = claude_root.join("projects").join(encode_claude_project_dir(workspace));
+        let codex_root = base.join("codex");
+        let agy_root = base.join("agy");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        fs::create_dir_all(&ldb_dir).unwrap();
+        fs::create_dir_all(&logs_dir).unwrap();
+        fs::create_dir_all(&project_dir).unwrap();
+
+        let now_ms = 1_794_600_000_000i64;
+        // 1. Running session with update_plan step + background monitor already finished
+        fs::write(
+            sessions_dir.join("local_run.json"),
+            serde_json::json!({
+                "sessionId": "local_run",
+                "cliSessionId": "cli-run",
+                "cwd": workspace,
+                "title": "Running session",
+                "lastActivityAt": now_ms - 5_000,
+                "isArchived": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            project_dir.join("cli-run.jsonl"),
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "type": "user",
+                    "timestamp": now_ms - 10_000,
+                    "message": {"content": "Fix the build"}
+                }),
+                serde_json::json!({
+                    "type": "assistant",
+                    "timestamp": now_ms - 5_000,
+                    "message": {
+                        "stop_reason": "tool_use",
+                        "content": [{
+                            "type": "tool_use",
+                            "id": "t1",
+                            "name": "mcp__ccd_turn__update_plan",
+                            "input": {"items": [{"content": "Run cargo test", "status": "in_progress"}]}
+                        }]
+                    }
+                })
+            ),
+        )
+        .unwrap();
+
+        // 2. Starting session (`pendingFirstStart`)
+        fs::write(
+            sessions_dir.join("local_start.json"),
+            serde_json::json!({
+                "sessionId": "local_start",
+                "cwd": workspace,
+                "title": "Starting session",
+                "pendingFirstStart": true,
+                "lastActivityAt": now_ms - 2_000,
+                "isArchived": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 3. Waiting session (`AskUserQuestion`)
+        fs::write(
+            sessions_dir.join("local_wait.json"),
+            serde_json::json!({
+                "sessionId": "local_wait",
+                "cliSessionId": "cli-wait",
+                "cwd": workspace,
+                "title": "Waiting session",
+                "lastActivityAt": now_ms - 3_000,
+                "isArchived": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            project_dir.join("cli-wait.jsonl"),
+            serde_json::json!({
+                "type": "assistant",
+                "timestamp": now_ms - 3_000,
+                "message": {
+                    "stop_reason": "tool_use",
+                    "content": [{"type": "tool_use", "id": "t2", "name": "AskUserQuestion", "input": {}}]
+                }
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+
+        // 4. Unread session with background task + preview
+        fs::write(
+            sessions_dir.join("local_unread.json"),
+            serde_json::json!({
+                "sessionId": "local_unread",
+                "cliSessionId": "cli-unread",
+                "cwd": workspace,
+                "title": "Unread session",
+                "lastActivityAt": now_ms - 4_000,
+                "isArchived": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            project_dir.join("cli-unread.jsonl"),
+            format!(
+                "{}\n{}\n{}\n",
+                serde_json::json!({
+                    "type": "user",
+                    "timestamp": now_ms - 20_000,
+                    "message": {"content": "Watch the deploy"}
+                }),
+                serde_json::json!({
+                    "type": "assistant",
+                    "timestamp": now_ms - 15_000,
+                    "message": {
+                        "stop_reason": "tool_use",
+                        "content": [{
+                            "type": "tool_use",
+                            "id": "bg1",
+                            "name": "Bash",
+                            "input": {"description": "Watch deploy logs", "run_in_background": true}
+                        }]
+                    }
+                }),
+                serde_json::json!({
+                    "type": "user",
+                    "timestamp": now_ms - 14_000,
+                    "message": {"content": [{"type": "tool_result", "tool_use_id": "bg1", "content": "started"}]},
+                    "toolUseResult": {"backgroundTaskId": "bg-task-1"}
+                })
+            ) + &format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "assistant",
+                    "timestamp": now_ms - 4_000,
+                    "message": {
+                        "stop_reason": "end_turn",
+                        "content": [{"type": "text", "text": "**Deploy watcher armed.**"}]
+                    }
+                })
+            ),
+        )
+        .unwrap();
+
+        fs::write(
+            ldb_dir.join("000001.log"),
+            build_leveldb_log(1, &[(1, CLAUDE_UNREAD_KEY, b"\x01{\"state\":{\"unreadIds\":[\"local_unread\"]}}")]),
+        )
+        .unwrap();
+
+        let mut monitor = DesktopTaskMonitor::new(None);
+        monitor.set_claude_support_dirs(vec![support.clone()]);
+        monitor.set_app_state("claude", true, Some(now_ms - 60_000));
+        let snap = monitor.poll(&codex_root, &agy_root, &claude_root, now_ms);
+
+        let running_ids: HashMap<String, Option<String>> = snap
+            .running
+            .iter()
+            .filter(|t| t.platform == "claude")
+            .map(|t| (t.id.clone(), t.current_step.clone()))
+            .collect();
+        assert_eq!(running_ids.get("local_run").cloned().flatten().as_deref(), Some("Run cargo test"));
+        assert_eq!(running_ids.get("local_start").cloned().flatten().as_deref(), Some("Starting"));
+        assert!(!running_ids.contains_key("local_wait"));
+
+        // While its background task is active, `local_unread` stays in `background` rather than entering `unread`.
+        let bg = snap
+            .background
+            .iter()
+            .find(|t| t.platform == "claude" && t.id == "local_unread")
+            .expect("local_unread stays in background while bg-task-1 runs");
+        assert_eq!(bg.current_step.as_deref(), Some("Watch deploy logs"));
+        assert!(!snap.unread.iter().any(|t| t.platform == "claude" && t.id == "local_unread"));
+        assert_eq!(
+            snap.by_platform.get("claude").map(|c| (c.running, c.background, c.unread)),
+            Some((2, 1, 0))
+        );
+
+        // Once the background task finishes, `local_unread` moves cleanly into `unread` with its preview fields.
+        let mut updated_transcript = fs::read_to_string(project_dir.join("cli-unread.jsonl")).unwrap();
+        updated_transcript.push_str(&format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "user",
+                "timestamp": now_ms + 1_000,
+                "origin": {"kind": "task-notification"},
+                "message": {"content": "<task-notification><task-id>bg-task-1</task-id><status>completed</status></task-notification>"}
+            })
+        ));
+        fs::write(project_dir.join("cli-unread.jsonl"), updated_transcript).unwrap();
+        let snap_done = monitor.poll(&codex_root, &agy_root, &claude_root, now_ms + 2_000);
+        assert!(snap_done.background.is_empty());
+        let unread = snap_done.unread.iter().find(|t| t.platform == "claude" && t.id == "local_unread").unwrap();
+        assert_eq!(unread.last_user_prompt.as_deref(), Some("Watch the deploy"));
+        assert_eq!(unread.last_reply_preview.as_deref(), Some("Deploy watcher armed."));
+        assert_eq!(unread.turn_duration_ms, Some(16_000));
+        assert_eq!(snap_done.by_platform.get("claude").map(|c| (c.running, c.unread)), Some((2, 1)));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn antigravity_assistant_session_never_enters_unread_or_recent() {
         let dir = std::env::temp_dir().join(format!(
             "tokenbar-agy-assistant-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+                .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
@@ -5863,13 +8429,15 @@ mod tests {
         .unwrap();
 
         let codex_dir = dir.join("empty-codex");
+        let claude_dir = dir.join("empty-claude");
         let mut monitor = DesktopTaskMonitor::new(None);
+        monitor.set_claude_support_dirs(Vec::new());
         monitor.set_app_state("antigravity", true, Some(1_796_000_000_000));
 
         // While running, `agy-assistant` sits in the pinned `assistant` slot (live) rather than
         // duplicating in `running`, `worker-1` shows in `running`, and `bg-1` shows in `assistant_tasks`.
         let t0 = 1_796_007_300_000;
-        let snap_running = monitor.poll(&codex_dir, &dir, t0);
+        let snap_running = monitor.poll(&codex_dir, &dir, &claude_dir, t0);
         let pinned = snap_running.assistant.as_ref().expect("pinned assistant present");
         assert_eq!(pinned.id, "agy-assistant");
         assert_eq!(pinned.title, "AGY助手");
@@ -5896,14 +8464,14 @@ mod tests {
                 [],
             )
             .unwrap();
-        let snap_finished = monitor.poll(&codex_dir, &dir, t0 + 20_000);
+        let snap_finished = monitor.poll(&codex_dir, &dir, &claude_dir, t0 + 20_000);
         assert_eq!(snap_finished.assistant.as_ref().map(|a| (a.id.as_str(), a.is_running)), Some(("agy-assistant", false)));
         assert!(snap_finished.background.is_empty());
         assert_eq!(snap_finished.unread.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["worker-1"]);
         assert_eq!(snap_finished.assistant_tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["bg-1"]);
         assert!(snap_finished.recent.is_empty());
 
-        let snap_after_grace = monitor.poll(&codex_dir, &dir, t0 + 25_000);
+        let snap_after_grace = monitor.poll(&codex_dir, &dir, &claude_dir, t0 + 25_000);
         assert_eq!(snap_after_grace.unread.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["worker-1"]);
         assert_eq!(snap_after_grace.assistant_tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["bg-1"]);
         assert!(snap_after_grace.recent.is_empty());
@@ -5914,7 +8482,7 @@ mod tests {
             r#"{"schemaVersion":1,"assistant":{"enabled":true,"provider":"antigravity","sessionId":"agy-assistant"},"backgroundTasks":{"bg-1":{"taskId":"bg-1","provider":"antigravity","originSessionId":"worker-1","name":"蓝盾构建等待","status":"succeeded","startedAt":"2026-11-30T02:54:00Z"}}}"#,
         )
         .unwrap();
-        let snap_bg_done = monitor.poll(&codex_dir, &dir, t0 + 28_000);
+        let snap_bg_done = monitor.poll(&codex_dir, &dir, &claude_dir, t0 + 28_000);
         assert!(snap_bg_done.assistant_tasks.is_empty());
         assert_eq!(snap_bg_done.unread.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["worker-1"]);
 
@@ -5924,7 +8492,7 @@ mod tests {
             r#"{"schemaVersion":1,"assistant":{"enabled":false,"provider":"antigravity","sessionId":"agy-assistant"}}"#,
         )
         .unwrap();
-        let snap_deactivated = monitor.poll(&codex_dir, &dir, t0 + 30_000);
+        let snap_deactivated = monitor.poll(&codex_dir, &dir, &claude_dir, t0 + 30_000);
         assert!(snap_deactivated.assistant.is_none());
         assert!(snap_deactivated.assistant_tasks.is_empty());
         assert_eq!(snap_deactivated.unread.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["worker-1"]);
@@ -5946,6 +8514,7 @@ mod tests {
             std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
         ));
         let codex_dir = dir.join("codex");
+        let claude_dir = dir.join("empty-claude");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&codex_dir).unwrap();
         fs::create_dir_all(dir.join("annotations")).unwrap();
@@ -6031,15 +8600,16 @@ mod tests {
 
         let state_file = dir.join("tracker.json");
         let mut monitor = DesktopTaskMonitor::new(Some(state_file.clone()));
+        monitor.set_claude_support_dirs(Vec::new());
         monitor.set_app_state("antigravity", true, Some(now_ms - 3_600_000));
         // While Antigravity is in front showing `heavy-active`, skip without consuming dedup slot.
         monitor.record_foreground(Some("antigravity"), now_ms - 1_000);
-        let _ = monitor.poll(&codex_dir, &dir, now_ms);
+        let _ = monitor.poll(&codex_dir, &dir, &claude_dir, now_ms);
         assert!(monitor.poll_agy_cache_expiry_with_window(&dir, now_ms, true).is_empty());
 
         // Switching away from Antigravity allows `heavy-active` to alert once; `one-off` stays skipped.
         monitor.record_foreground(None, now_ms + 1_000);
-        let _ = monitor.poll(&codex_dir, &dir, now_ms + 1_000);
+        let _ = monitor.poll(&codex_dir, &dir, &claude_dir, now_ms + 1_000);
         let alerts = monitor.poll_agy_cache_expiry_with_window(&dir, now_ms + 1_000, true);
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].id, "heavy-active");
@@ -6049,9 +8619,10 @@ mod tests {
 
         monitor.mark_agy_cache_expiry_notified(&alerts[0].id, alerts[0].last_turn_ms, true, now_ms + 1_000);
         let mut reloaded = DesktopTaskMonitor::new(Some(state_file));
+        reloaded.set_claude_support_dirs(Vec::new());
         reloaded.set_app_state("antigravity", true, Some(now_ms - 3_600_000));
         reloaded.record_foreground(None, now_ms + 65_000);
-        let _ = reloaded.poll(&codex_dir, &dir, now_ms + 65_000);
+        let _ = reloaded.poll(&codex_dir, &dir, &claude_dir, now_ms + 65_000);
         assert!(reloaded.poll_agy_cache_expiry_with_window(&dir, now_ms + 65_000, true).is_empty());
 
         drop(conn);
@@ -6172,11 +8743,13 @@ mod tests {
         .unwrap();
 
         let codex_dir = dir.join("empty-codex");
+        let claude_dir = dir.join("empty-claude");
         let mut monitor = DesktopTaskMonitor::new(None);
+        monitor.set_claude_support_dirs(Vec::new());
         monitor.set_app_state("antigravity", true, Some((base_s - 600) * 1_000));
         monitor.record_foreground(None, now_ms - 10_000);
 
-        let snap_run = monitor.poll(&codex_dir, &dir, now_ms);
+        let snap_run = monitor.poll(&codex_dir, &dir, &claude_dir, now_ms);
         assert!(snap_run.unread.is_empty());
         assert_eq!(snap_run.running.len(), 2);
         let side_running = snap_run.running.iter().find(|t| t.id == "side-1").expect("side-1 running");
@@ -6201,7 +8774,7 @@ mod tests {
         )
         .unwrap();
 
-        let snap_done = monitor.poll(&codex_dir, &dir, now_ms + 5_000);
+        let snap_done = monitor.poll(&codex_dir, &dir, &claude_dir, now_ms + 5_000);
         assert_eq!(snap_done.running.len(), 1);
         assert_eq!(snap_done.running[0].id, "parent-1");
         assert_eq!(snap_done.unread.len(), 1);
@@ -6216,7 +8789,7 @@ mod tests {
 
         // Phase 3: Clicking `side-1` in TokenBar clears it from Done.
         monitor.mark_opened("antigravity", "side-1", now_ms + 6_000);
-        let snap_opened = monitor.poll(&codex_dir, &dir, now_ms + 7_000);
+        let snap_opened = monitor.poll(&codex_dir, &dir, &claude_dir, now_ms + 7_000);
         assert!(snap_opened.unread.is_empty());
 
         // Phase 4: A second turn in the same `side-1` spawns a subagent while `side-1` waits;
@@ -6256,7 +8829,7 @@ mod tests {
             &phase4_running,
         )
         .unwrap();
-        let snap_delegated = monitor.poll(&codex_dir, &dir, (turn2_s - 2) * 1_000);
+        let snap_delegated = monitor.poll(&codex_dir, &dir, &claude_dir, (turn2_s - 2) * 1_000);
         assert!(snap_delegated.unread.iter().all(|t| t.id != "side-1"));
         let side_delegated = snap_delegated
             .running
@@ -6285,7 +8858,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let snap_turn2 = monitor.poll(&codex_dir, &dir, (turn2_s + 10) * 1_000);
+        let snap_turn2 = monitor.poll(&codex_dir, &dir, &claude_dir, (turn2_s + 10) * 1_000);
         let side_unread = snap_turn2.unread.iter().find(|t| t.id == "side-1").expect("side-1 turn2 unread");
         assert_eq!(side_unread.last_reply_preview.as_deref(), Some("实验白名单配置正常"));
 
@@ -6300,7 +8873,7 @@ mod tests {
         )
         .unwrap();
         monitor.record_foreground(Some("antigravity"), view_after_s * 1_000);
-        let snap_cleared = monitor.poll(&codex_dir, &dir, (view_after_s + 5) * 1_000);
+        let snap_cleared = monitor.poll(&codex_dir, &dir, &claude_dir, (view_after_s + 5) * 1_000);
         assert!(snap_cleared.unread.iter().all(|t| t.id != "side-1"));
 
         drop(side_db);
@@ -6414,5 +8987,103 @@ mod tests {
         let s4 = make_sessions(real_view_ms, base_s + 24, false, switch_ms + 300);
         let u4 = tracker.update(&s4, &empty, &empty, true, real_view_ms + 500);
         assert!(u4.is_empty());
+    }
+
+    #[test]
+    fn assistant_gate_holds_unread_as_reviewing_until_approved_and_silences_assistant() {
+        let dir = std::env::temp_dir().join(format!(
+            "tokenbar-assistant-gate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let gate_path = dir.join("assistant-gate.json");
+        let empty = dir.join("empty");
+
+        let mut monitor = DesktopTaskMonitor::new(None);
+        monitor.set_claude_support_dirs(Vec::new());
+        monitor.set_assistant_gate_path(gate_path.clone());
+
+        // Seed unread tasks on codex ("w1" worker, "ast" assistant) via monitor state
+        monitor.accept(
+            "codex",
+            vec![unread("codex", "w1", 10_000), unread("codex", "ast", 11_000)],
+            None,
+            12_000,
+        );
+
+        // 1. Reviewing gate withholds "w1" from unread and moves it to foreground running; "silent" hides "ast".
+        fs::write(
+            &gate_path,
+            serde_json::json!({
+                "schemaVersion": 1,
+                "assistant": { "enabled": true, "provider": "codex", "sessionId": "ast" },
+                "gates": {
+                    "codex/w1": {
+                        "platform": "codex",
+                        "sessionId": "w1",
+                        "status": "reviewing",
+                        "activity": "助手审阅中…",
+                        "turnCompletedAtMs": 10_000,
+                        "updatedAtMs": 10_500,
+                        "expiresAtMs": 60_000
+                    },
+                    "codex/ast": {
+                        "platform": "codex",
+                        "sessionId": "ast",
+                        "status": "silent",
+                        "updatedAtMs": 11_500,
+                        "expiresAtMs": 60_000
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let snap1 = monitor.poll(&empty, &empty, &empty, 15_000);
+        assert!(snap1.unread.is_empty());
+        assert_eq!(snap1.running.len(), 1);
+        assert_eq!(snap1.running[0].id, "w1");
+        assert_eq!(snap1.running[0].current_step.as_deref(), Some("助手审阅中…"));
+
+        // 2. Assistant approves "w1" -> immediately moves to unread card, while "ast" stays silent!
+        fs::write(
+            &gate_path,
+            serde_json::json!({
+                "schemaVersion": 1,
+                "assistant": { "enabled": true, "provider": "codex", "sessionId": "ast" },
+                "gates": {
+                    "codex/w1": {
+                        "platform": "codex",
+                        "sessionId": "w1",
+                        "status": "approved",
+                        "updatedAtMs": 20_000,
+                        "expiresAtMs": 90_000
+                    },
+                    "codex/ast": {
+                        "platform": "codex",
+                        "sessionId": "ast",
+                        "status": "silent",
+                        "updatedAtMs": 11_500,
+                        "expiresAtMs": 60_000
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let snap2 = monitor.poll(&empty, &empty, &empty, 21_000);
+        assert!(snap2.running.is_empty());
+        assert_eq!(snap2.unread.len(), 1);
+        assert_eq!(snap2.unread[0].id, "w1");
+        assert!(snap2.recent.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -44,13 +44,14 @@ use tokenbar_helper::memory::{load_usage_snapshot, run_receiver, MemoryReceiverC
 use tokenbar_helper::pricing::{AnthropicPricing, CodexPricing, GooglePricing};
 use tokenbar_helper::usage::{BillingBasis, CostSource, UnifiedMessage};
 use tokenbar_helper::{
-    build_snapshot_with_context_windows, extract_request_detail as extract_codex_request_detail,
-    load_claude_session_titles, load_codex_session_titles, normalize_codex_reasoning_usage,
-    StatisticsTimeZone,
+    attribute_antigravity_messages, build_snapshot_with_antigravity_accounts,
+    extract_request_detail as extract_codex_request_detail, load_antigravity_ledger,
+    load_antigravity_profiles, load_claude_session_titles, load_codex_session_titles,
+    normalize_codex_reasoning_usage, save_antigravity_ledger, StatisticsTimeZone,
 };
 
 const DEFAULT_DAYS: usize = 30;
-const USAGE: &str = "usage: tokenbar-helper [--days COUNT] [--end-date YYYY-MM-DD] [--home-dir PATH] [--statistics-timezone utc|local] [--weekly-reset-ms MS] [--claude-weekly-reset-ms MS] [--grok-weekly-reset-ms MS] [--antigravity-weekly-reset-ms MS] [--openai-pricing-markdown PATH] [--codex-speed-markdown PATH] [--anthropic-pricing-markdown PATH] [--openrouter-pricing-json PATH] [--memory-database PATH] [--offline-pricing]\n       tokenbar-helper request-detail [--platform codex|claude|grok|antigravity|workbuddy|with|opencode|pi] --session-path PATH --start-ms MS --end-ms MS\n       tokenbar-helper context-workbench list\n       tokenbar-helper context-workbench show --platform dsh|grok --session-id ID\n       tokenbar-helper memory-receiver --database PATH [--status-file PATH] [--port PORT] [--parent-pid PID]\n       tokenbar-helper decompress-zstd --path PATH --offset BYTES --length BYTES";
+const USAGE: &str = "usage: tokenbar-helper [--days COUNT] [--end-date YYYY-MM-DD] [--home-dir PATH] [--statistics-timezone utc|local] [--weekly-reset-ms MS] [--claude-weekly-reset-ms MS] [--grok-weekly-reset-ms MS] [--antigravity-weekly-reset-ms MS] [--antigravity-profiles PATH] [--antigravity-ledger PATH] [--openai-pricing-markdown PATH] [--codex-speed-markdown PATH] [--anthropic-pricing-markdown PATH] [--openrouter-pricing-json PATH] [--memory-database PATH] [--offline-pricing]\n       tokenbar-helper request-detail [--platform codex|claude|grok|antigravity|workbuddy|with|opencode|pi] --session-path PATH --start-ms MS --end-ms MS\n       tokenbar-helper context-workbench list\n       tokenbar-helper context-workbench show --platform dsh|grok --session-id ID\n       tokenbar-helper memory-receiver --database PATH [--status-file PATH] [--port PORT] [--parent-pid PID]\n       tokenbar-helper decompress-zstd --path PATH --offset BYTES --length BYTES";
 
 #[derive(Debug, PartialEq, Eq)]
 struct SnapshotConfig {
@@ -62,6 +63,8 @@ struct SnapshotConfig {
     claude_weekly_reset_ms: Option<i64>,
     grok_weekly_reset_ms: Option<i64>,
     antigravity_weekly_reset_ms: Option<i64>,
+    antigravity_profiles: Option<PathBuf>,
+    antigravity_ledger: Option<PathBuf>,
     openai_pricing_markdown: Option<PathBuf>,
     codex_speed_markdown: Option<PathBuf>,
     anthropic_pricing_markdown: Option<PathBuf>,
@@ -81,6 +84,8 @@ impl Default for SnapshotConfig {
             claude_weekly_reset_ms: None,
             grok_weekly_reset_ms: None,
             antigravity_weekly_reset_ms: None,
+            antigravity_profiles: None,
+            antigravity_ledger: None,
             openai_pricing_markdown: None,
             codex_speed_markdown: None,
             anthropic_pricing_markdown: None,
@@ -197,11 +202,17 @@ fn run_snapshot(config: SnapshotConfig) -> Result<(), Box<dyn Error>> {
     let first_day = today
         .checked_sub_days(Days::new((config.days - 1) as u64))
         .ok_or("day range is too large")?;
+    let agy_profiles = config
+        .antigravity_profiles
+        .as_deref()
+        .map(load_antigravity_profiles)
+        .unwrap_or_default();
     let scan_first_day = [
         config.weekly_reset_ms,
         config.claude_weekly_reset_ms,
         config.grok_weekly_reset_ms,
         config.antigravity_weekly_reset_ms,
+        agy_profiles.earliest_weekly_reset_ms(generated_at_ms),
     ]
         .into_iter()
         .flatten()
@@ -411,7 +422,32 @@ fn run_snapshot(config: SnapshotConfig) -> Result<(), Box<dyn Error>> {
     if let Some(timestamp) = config.antigravity_weekly_reset_ms {
         weekly_resets.insert("antigravity".to_string(), timestamp);
     }
-    let mut snapshot = build_snapshot_with_context_windows(
+    let antigravity_account_ctx =
+        if config.antigravity_profiles.is_some() || config.antigravity_ledger.is_some() {
+            let mut ledger = config
+                .antigravity_ledger
+                .as_deref()
+                .map(load_antigravity_ledger)
+                .unwrap_or_default();
+            let (ctx, dirty) = attribute_antigravity_messages(
+                &messages,
+                &agy_profiles,
+                &mut ledger,
+                config.antigravity_weekly_reset_ms,
+                generated_at_ms,
+            );
+            if dirty {
+                if let Some(ledger_path) = config.antigravity_ledger.as_deref() {
+                    if let Err(err) = save_antigravity_ledger(ledger_path, &ledger) {
+                        eprintln!("[tokenbar-helper] warning: {err}");
+                    }
+                }
+            }
+            Some(ctx)
+        } else {
+            None
+        };
+    let mut snapshot = build_snapshot_with_antigravity_accounts(
         messages,
         today,
         generated_at_ms,
@@ -420,6 +456,7 @@ fn run_snapshot(config: SnapshotConfig) -> Result<(), Box<dyn Error>> {
         &session_titles,
         &weekly_resets,
         catalog.as_deref(),
+        antigravity_account_ctx.as_ref(),
     )
     .map_err(io::Error::other)?;
     if let Some(database_path) = config.memory_database.as_deref() {
@@ -696,6 +733,18 @@ fn parse_snapshot_args(args: impl IntoIterator<Item = OsString>) -> Result<Snaps
                         .parse::<i64>()
                         .map_err(|_| "--antigravity-weekly-reset-ms must be an integer")?,
                 );
+            }
+            Some("--antigravity-profiles") => {
+                let value = args
+                    .next()
+                    .ok_or("--antigravity-profiles requires a path")?;
+                config.antigravity_profiles = Some(PathBuf::from(value));
+            }
+            Some("--antigravity-ledger") => {
+                let value = args
+                    .next()
+                    .ok_or("--antigravity-ledger requires a path")?;
+                config.antigravity_ledger = Some(PathBuf::from(value));
             }
             Some("--memory-database") => {
                 let value = args.next().ok_or("--memory-database requires a path")?;

@@ -11,15 +11,15 @@
   },
   "app": {
     "windows": [{
-      "label": "main", "title": "TokenBar", "width": 384, "height": 760,
-      "minWidth": 360, "minHeight": 520, "decorations": false,
+      "label": "main", "title": "TokenBar", "width": 400, "height": 780,
+      "minWidth": 368, "minHeight": 540, "decorations": false,
       "resizable": true, "skipTaskbar": true, "visible": true,
-      "center": true, "backgroundColor": "#101512"
+      "center": true, "backgroundColor": "#121418"
     }, {
       "label": "workbench", "title": "上下文工作台", "url": "workbench.html",
       "width": 1280, "height": 860, "minWidth": 880, "minHeight": 640,
       "decorations": true, "resizable": true, "skipTaskbar": false, "visible": false,
-      "center": true, "backgroundColor": "#12141a"
+      "center": true, "backgroundColor": "#121418"
     }],
     "security": {
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost data:; connect-src ipc: http://ipc.localhost"

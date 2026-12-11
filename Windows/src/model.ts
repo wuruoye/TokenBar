@@ -1,6 +1,7 @@
 import { generationSample } from "./performance";
 
 export type Platform = "codex" | "claude" | "grok" | "antigravity";
+export type PlatformScope = "account" | "local" | "all";
 export interface Tokens { input: number; output: number; cacheRead: number; cacheWrite: number; reasoning: number }
 export interface GenerationMetrics { generatedTokens: number; durationMs: number }
 export interface Totals {
@@ -29,6 +30,7 @@ export interface Request {
   durationMs?: number; modelDurationMs?: number; timeToFirstTokenMs?: number;
   tokens: Tokens; costUsd: number; costSource: string; serviceTier: string;
   sessionPath?: string; promptPreview?: string; outputPreview?: string; context?: ContextOccupancy;
+  accountId?: string; accountLabel?: string;
   contributions?: Request[];
 }
 export interface Session {
@@ -36,8 +38,25 @@ export interface Session {
   id: string; platform: string; title?: string; workspaceLabel?: string;
   startedAtMs: number; endedAtMs: number; tokens: Tokens; costUsd: number; models: string[]; requests: Request[];
   context?: ContextOccupancy;
+  accountId?: string; accountLabel?: string;
 }
-export interface Source { platform: string; today: Totals; rangeTotals?: Totals; days: Day[]; weeklySinceReset?: { startedAtMs: number; totals: Totals } }
+export interface AccountSource {
+  accountId: string;
+  accountLabel: string;
+  today: Totals;
+  rangeTotals?: Totals;
+  weeklySinceReset?: { startedAtMs: number; totals: Totals };
+  days: Day[];
+}
+export interface Source {
+  platform: string;
+  today: Totals;
+  rangeTotals?: Totals;
+  days: Day[];
+  weeklySinceReset?: { startedAtMs: number; totals: Totals };
+  activeAccountId?: string;
+  accounts?: AccountSource[];
+}
 export interface MemoryPhase { total: number; input: number; cachedInput: number; cacheWriteInput: number; output: number; reasoningOutput: number }
 export interface Snapshot {
   schemaVersion: number; generatedAtMs: number; timezone: string;
@@ -48,19 +67,52 @@ export interface Snapshot {
 }
 export interface QuotaWindow { usedPercent: number; windowMinutes?: number; resetsAtMs?: number }
 export interface QuotaGroup { label: string; session?: QuotaWindow; weekly?: QuotaWindow }
-export interface Quota { session?: QuotaWindow; weekly?: QuotaWindow; updatedAtMs: number; error?: string; availableResetCredits?: number; secondaryGroup?: QuotaGroup }
+export interface Quota {
+  session?: QuotaWindow;
+  weekly?: QuotaWindow;
+  updatedAtMs: number;
+  error?: string;
+  availableResetCredits?: number;
+  secondaryGroup?: QuotaGroup;
+  accountId?: string;
+  accountLabel?: string;
+}
+export interface AccountQuotaEntry {
+  accountId: string;
+  accountLabel: string;
+  isActive: boolean;
+  lastSeenAtMs: number;
+  quota?: Quota;
+}
 export interface Settings {
-  refreshSeconds: number; recentLimit: number; theme: string; showClaude: boolean; showGrok: boolean; showAntigravity: boolean;
+  refreshSeconds: number; recentLimit: number; theme: string; showCodex: boolean; showClaude: boolean; showGrok: boolean; showAntigravity: boolean;
   autostart: boolean; codexHome: string; claudeHome: string; grokHome: string; antigravityHome: string; codexBinary: string; memoryEnabled: boolean;
   syncEnabled: boolean; syncEndpoint: string; syncDeviceName: string;
   syncAllDevices: boolean;
+  platformSyncScopes: Record<string, string>;
   taskbarEnabled: boolean; taskbarPlatform: string; taskbarPosition: string;
+  companionMode: string;
   usesWeekdayWeeklyPacing: boolean;
   showCompanion?: boolean;
   notifyCacheExpiry?: boolean;
 }
+export function effectivePlatformScope(
+  settings: Settings | undefined,
+  platform: Platform,
+): PlatformScope {
+  const explicit = settings?.platformSyncScopes?.[platform];
+  if (platform === "antigravity") {
+    if (explicit === "account" || explicit === "local") return explicit;
+    if (explicit === "all") return settings?.syncEnabled ? "all" : "account";
+    return "account";
+  }
+  if (!settings?.syncEnabled) return "local";
+  if (explicit === "local" || explicit === "all") return explicit;
+  return (settings.syncAllDevices ?? true) ? "all" : "local";
+}
 export interface Dashboard {
   settings: Settings; snapshot?: Snapshot; quotas: Partial<Record<Platform, Quota>>;
+  antigravityAccounts?: AccountQuotaEntry[];
   refreshing: boolean; error?: string; memoryStatus: string;
   remoteSnapshots: Remote[]; syncStatus: string;
 }
@@ -329,4 +381,13 @@ export function sessionThroughput(session: Session): number | undefined {
   return milliseconds > 0 && tokens > 0 ? tokens * 1000 / milliseconds : undefined;
 }
 export function sessionKey(session: Session): string { return (session.deviceId ?? "local") + ":" + session.platform + ":" + session.id; }
-export { mergedSnapshot, currentRemotes } from "./merge";
+export {
+  accountScopedSnapshot,
+  currentRemotes,
+  dedupedRemotes,
+  discoverPlatformAccounts,
+  mergedSnapshot,
+  remoteDeviceSnapshot,
+  type DiscoveredAccount,
+  type PlatformAccountDiscovery,
+} from "./merge";

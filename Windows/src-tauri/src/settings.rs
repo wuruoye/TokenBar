@@ -1,6 +1,15 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+fn default_platform_sync_scopes() -> BTreeMap<String, String> {
+    BTreeMap::from([("antigravity".to_string(), "account".to_string())])
+}
+
+fn default_companion_mode() -> String {
+    "taskbar".to_string()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
@@ -8,6 +17,7 @@ pub struct Settings {
     pub refresh_seconds: u64,
     pub recent_limit: usize,
     pub theme: String,
+    pub show_codex: bool,
     pub show_claude: bool,
     pub show_grok: bool,
     pub show_antigravity: bool,
@@ -28,6 +38,10 @@ pub struct Settings {
     pub uses_weekday_weekly_pacing: bool,
     pub show_companion: bool,
     pub notify_cache_expiry: bool,
+    #[serde(default = "default_platform_sync_scopes")]
+    pub platform_sync_scopes: BTreeMap<String, String>,
+    #[serde(default = "default_companion_mode")]
+    pub companion_mode: String,
 }
 
 impl Default for Settings {
@@ -36,6 +50,7 @@ impl Default for Settings {
             refresh_seconds: 300,
             recent_limit: 10,
             theme: "system".into(),
+            show_codex: true,
             show_claude: true,
             show_grok: true,
             show_antigravity: true,
@@ -52,25 +67,82 @@ impl Default for Settings {
             sync_all_devices: true,
             taskbar_enabled: true,
             taskbar_platform: "all".into(),
-            taskbar_position: "right".into(),
+            taskbar_position: "left-inner".into(),
             uses_weekday_weekly_pacing: false,
             show_companion: true,
             notify_cache_expiry: true,
+            platform_sync_scopes: default_platform_sync_scopes(),
+            companion_mode: default_companion_mode(),
         }
     }
 }
 
 impl Settings {
+    pub fn is_platform_enabled(&self, platform: &str) -> bool {
+        match platform {
+            "codex" => self.show_codex,
+            "claude" => self.show_claude,
+            "grok" => self.show_grok,
+            "antigravity" => self.show_antigravity,
+            _ => false,
+        }
+    }
+
+    pub fn first_enabled_platform(&self) -> Option<&'static str> {
+        ["codex", "claude", "grok", "antigravity"]
+            .into_iter()
+            .find(|platform| self.is_platform_enabled(platform))
+    }
+
+    pub fn actively_monitors_codex_memory(&self) -> bool {
+        self.show_codex && self.memory_enabled
+    }
+
+    pub fn effective_sync_scope(&self, platform: &str) -> &str {
+        if platform == "antigravity" {
+            match self.platform_sync_scopes.get(platform).map(String::as_str) {
+                Some("account") | None => return "account",
+                Some("local") => return "local",
+                Some("all") => {
+                    return if self.sync_enabled { "all" } else { "local" };
+                }
+                Some(_) => return "account",
+            }
+        }
+        if !self.sync_enabled {
+            return "local";
+        }
+        if let Some(scope) = self.platform_sync_scopes.get(platform) {
+            if matches!(scope.as_str(), "account" | "local" | "all") {
+                return scope.as_str();
+            }
+        }
+        if self.sync_all_devices {
+            "all"
+        } else {
+            "local"
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !["codex", "claude", "grok", "antigravity", "all"].contains(&self.taskbar_platform.as_str())
-            || !["left", "right"].contains(&self.taskbar_position.as_str())
+            || !["left-inner", "left", "right"].contains(&self.taskbar_position.as_str())
         {
             return Err("任务栏显示设置无效。".into());
         }
+        if !["taskbar", "floating"].contains(&self.companion_mode.as_str()) {
+            return Err("任务提醒展示方式无效。".into());
+        }
+        for (platform, scope) in &self.platform_sync_scopes {
+            if !["codex", "claude", "grok", "antigravity"].contains(&platform.as_str())
+                || !["account", "local", "all"].contains(&scope.as_str())
+            {
+                return Err("平台统计范围设置无效。".into());
+            }
+        }
         if self.taskbar_enabled
-            && ((self.taskbar_platform == "claude" && !self.show_claude)
-                || (self.taskbar_platform == "grok" && !self.show_grok)
-                || (self.taskbar_platform == "antigravity" && !self.show_antigravity))
+            && self.taskbar_platform != "all"
+            && !self.is_platform_enabled(&self.taskbar_platform)
         {
             return Err("请先开启对应平台的显示，再将它放入任务栏。".into());
         }
@@ -134,8 +206,29 @@ pub fn load(dir: &Path) -> Result<Settings, String> {
     if !path.exists() {
         return Ok(Settings::default());
     }
-    let bytes = std::fs::read(path).map_err(|_| "无法读取设置文件。")?;
-    let settings: Settings = serde_json::from_slice(&bytes).map_err(|_| "设置文件格式无效。")?;
+    let bytes = std::fs::read(&path).map_err(|_| "无法读取设置文件。")?;
+    let raw: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "设置文件格式无效。")?;
+    let needs_migration = raw
+        .as_object()
+        .is_some_and(|obj| !obj.contains_key("companionMode"));
+    let mut settings: Settings =
+        serde_json::from_value(raw).map_err(|_| "设置文件格式无效。")?;
+    if needs_migration {
+        settings.taskbar_position = "left-inner".into();
+        settings.companion_mode = "taskbar".into();
+        settings
+            .platform_sync_scopes
+            .entry("antigravity".into())
+            .or_insert_with(|| "account".into());
+        let _ = save(dir, &settings);
+        crate::diagnostics::record(
+            "settings-migrated-companion-mode",
+            serde_json::json!({
+                "taskbarPosition": &settings.taskbar_position,
+                "companionMode": &settings.companion_mode,
+            }),
+        );
+    }
     // Paths can become unavailable between launches. Validate those when saving.
     Ok(settings)
 }
@@ -227,4 +320,63 @@ pub fn save(dir: &Path, settings: &Settings) -> Result<(), String> {
     let temp = dir.join("settings.tmp");
     std::fs::write(&temp, data).map_err(|_| "无法写入设置。")?;
     std::fs::rename(temp, dir.join("settings.json")).map_err(|_| "无法保存设置。".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_legacy_settings_once_and_preserves_subsequent_edits() {
+        let dir = std::env::temp_dir().join(format!("tokenbar-settings-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"taskbarPosition":"right","syncEnabled":true,"syncAllDevices":true}"#,
+        )
+        .unwrap();
+
+        let migrated = load(&dir).unwrap();
+        assert_eq!(migrated.taskbar_position, "left-inner");
+        assert_eq!(migrated.companion_mode, "taskbar");
+        assert_eq!(migrated.effective_sync_scope("antigravity"), "account");
+        assert_eq!(migrated.effective_sync_scope("codex"), "all");
+
+        let mut edited = migrated;
+        edited.taskbar_position = "right".into();
+        edited.companion_mode = "floating".into();
+        edited.platform_sync_scopes.insert("antigravity".into(), "all".into());
+        edited.platform_sync_scopes.insert("codex".into(), "local".into());
+        save(&dir, &edited).unwrap();
+
+        let reloaded = load(&dir).unwrap();
+        assert_eq!(reloaded.taskbar_position, "right");
+        assert_eq!(reloaded.companion_mode, "floating");
+        assert_eq!(reloaded.effective_sync_scope("antigravity"), "all");
+        assert_eq!(reloaded.effective_sync_scope("codex"), "local");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_companion_mode_and_platform_scopes() {
+        let mut settings = Settings::default();
+        assert!(settings.validate().is_ok());
+        assert_eq!(settings.effective_sync_scope("antigravity"), "account");
+
+        settings.platform_sync_scopes.insert("antigravity".into(), "local".into());
+        assert!(settings.validate().is_ok());
+        assert_eq!(settings.effective_sync_scope("antigravity"), "local");
+
+        settings.companion_mode = "invalid".into();
+        assert!(settings.validate().is_err());
+
+        settings.companion_mode = "taskbar".into();
+        settings.platform_sync_scopes.insert("unknown".into(), "local".into());
+        assert!(settings.validate().is_err());
+
+        settings.platform_sync_scopes.clear();
+        settings.platform_sync_scopes.insert("antigravity".into(), "bad".into());
+        assert!(settings.validate().is_err());
+    }
 }

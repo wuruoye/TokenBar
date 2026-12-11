@@ -225,6 +225,10 @@ pub struct RequestSummary {
     pub session_path: Option<String>,
     pub prompt_preview: Option<String>,
     pub output_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
     /// Prompt size against the model's context window for this request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextOccupancy>,
@@ -248,6 +252,10 @@ pub struct SessionSummary {
     pub cost_usd: f64,
     pub models: Vec<String>,
     pub requests: Vec<RequestSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
     /// Occupancy of this session's most recent main-thread request: how full the
     /// context was when the session last ran. Subagent requests are excluded, so
     /// the reading always describes the session's own conversation.
@@ -336,6 +344,19 @@ pub struct ActivitySnapshot {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AccountActivitySnapshot {
+    pub account_id: String,
+    pub account_label: String,
+    pub today: ActivityTotals,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_totals: Option<ActivityTotals>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly_since_reset: Option<ActivityRangeSummary>,
+    pub days: Vec<DailySummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ActivitySourceSnapshot {
     pub platform: String,
     pub today: ActivityTotals,
@@ -344,6 +365,331 @@ pub struct ActivitySourceSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weekly_since_reset: Option<ActivityRangeSummary>,
     pub days: Vec<DailySummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<AccountActivitySnapshot>,
+}
+
+const LEDGER_VERSION: u32 = 1;
+const LEDGER_RETENTION_MS: i64 = 45 * 24 * 60 * 60 * 1_000;
+const LEDGER_TOUCH_INTERVAL_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
+const MAX_ACCOUNT_STATE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn default_ledger_version() -> u32 {
+    LEDGER_VERSION
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityProfileWindow {
+    #[serde(default)]
+    pub window_minutes: Option<i64>,
+    #[serde(default)]
+    pub resets_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityProfileQuota {
+    #[serde(default)]
+    pub weekly: Option<AntigravityProfileWindow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityProfileEntry {
+    pub account_id: String,
+    pub account_label: String,
+    #[serde(default)]
+    pub is_active: bool,
+    #[serde(default)]
+    pub last_seen_at_ms: i64,
+    #[serde(default)]
+    pub quota: Option<AntigravityProfileQuota>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityProfiles {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub active_account_id: Option<String>,
+    #[serde(default)]
+    pub accounts: Vec<AntigravityProfileEntry>,
+}
+
+impl AntigravityProfiles {
+    pub fn resolved_active_account_id(&self) -> Option<String> {
+        self.active_account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                self.accounts
+                    .iter()
+                    .find(|entry| entry.is_active)
+                    .map(|entry| entry.account_id.trim())
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+            })
+    }
+
+    pub fn weekly_reset_start_ms(entry: &AntigravityProfileEntry, now_ms: i64) -> Option<i64> {
+        let weekly = entry.quota.as_ref()?.weekly.as_ref()?;
+        let (end_ms, minutes) = weekly.resets_at_ms.zip(weekly.window_minutes)?;
+        if minutes != 10_080 {
+            return None;
+        }
+        let start_ms = end_ms.saturating_sub(minutes * 60_000);
+        (start_ms > 0 && start_ms <= now_ms && now_ms - start_ms <= 8 * 86_400_000)
+            .then_some(start_ms)
+    }
+
+    pub fn earliest_weekly_reset_ms(&self, now_ms: i64) -> Option<i64> {
+        self.accounts
+            .iter()
+            .filter_map(|entry| Self::weekly_reset_start_ms(entry, now_ms))
+            .min()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityMessageLedger {
+    #[serde(default = "default_ledger_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub messages: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub last_seen_ms: BTreeMap<String, i64>,
+}
+
+impl Default for AntigravityMessageLedger {
+    fn default() -> Self {
+        Self {
+            version: LEDGER_VERSION,
+            messages: BTreeMap::new(),
+            last_seen_ms: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AntigravityAccountSpec {
+    pub account_id: String,
+    pub account_label: String,
+    pub weekly_reset_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AntigravityAccountContext {
+    pub active_account_id: Option<String>,
+    pub accounts: Vec<AntigravityAccountSpec>,
+    pub labels_by_id: HashMap<String, String>,
+    pub message_accounts: HashMap<String, String>,
+}
+
+impl AntigravityAccountContext {
+    pub fn account_for_message(&self, message: &UnifiedMessage) -> Option<(String, String)> {
+        if message.client != "antigravity" {
+            return None;
+        }
+        let key = antigravity_message_key(message);
+        let account_id = self.message_accounts.get(&key)?.clone();
+        let label = self
+            .labels_by_id
+            .get(&account_id)
+            .cloned()
+            .unwrap_or_else(|| account_id.clone());
+        Some((account_id, label))
+    }
+}
+
+pub fn antigravity_message_key(message: &UnifiedMessage) -> String {
+    message
+        .dedup_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("antigravity:{}:{}", message.session_id, message.timestamp))
+}
+
+pub fn load_antigravity_profiles(path: &Path) -> AntigravityProfiles {
+    std::fs::metadata(path)
+        .ok()
+        .filter(|meta| meta.is_file() && meta.len() <= MAX_ACCOUNT_STATE_BYTES)
+        .and_then(|_| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<AntigravityProfiles>(&bytes).ok())
+        .unwrap_or_default()
+}
+
+pub fn load_antigravity_ledger(path: &Path) -> AntigravityMessageLedger {
+    std::fs::metadata(path)
+        .ok()
+        .filter(|meta| meta.is_file() && meta.len() <= MAX_ACCOUNT_STATE_BYTES)
+        .and_then(|_| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<AntigravityMessageLedger>(&bytes).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_antigravity_ledger(
+    path: &Path,
+    ledger: &AntigravityMessageLedger,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("could not create ledger directory: {err}"))?;
+    }
+    let payload = serde_json::to_vec(ledger)
+        .map_err(|err| format!("could not encode antigravity ledger: {err}"))?;
+    let temp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&temp, payload)
+        .map_err(|err| format!("could not write temporary antigravity ledger: {err}"))?;
+    if let Err(err) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("could not persist antigravity ledger: {err}"));
+    }
+    Ok(())
+}
+
+pub fn attribute_antigravity_messages(
+    messages: &[UnifiedMessage],
+    profiles: &AntigravityProfiles,
+    ledger: &mut AntigravityMessageLedger,
+    fallback_active_weekly_reset_ms: Option<i64>,
+    now_ms: i64,
+) -> (AntigravityAccountContext, bool) {
+    let active_id = profiles.resolved_active_account_id();
+    let mut dirty = false;
+    if ledger.version != LEDGER_VERSION {
+        ledger.version = LEDGER_VERSION;
+        dirty = true;
+    }
+
+    let mut seen_keys = HashSet::new();
+    let mut message_accounts = HashMap::new();
+    for message in messages {
+        if message.client != "antigravity" {
+            continue;
+        }
+        let key = antigravity_message_key(message);
+        seen_keys.insert(key.clone());
+        if let Some(existing_id) = ledger
+            .messages
+            .get(&key)
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+        {
+            let needs_touch = ledger
+                .last_seen_ms
+                .get(&key)
+                .is_none_or(|&prev| now_ms > prev && now_ms - prev >= LEDGER_TOUCH_INTERVAL_MS);
+            if needs_touch && now_ms > 0 {
+                ledger.last_seen_ms.insert(key.clone(), now_ms);
+                dirty = true;
+            }
+            message_accounts.insert(key, existing_id);
+        } else if let Some(ref acct_id) = active_id {
+            ledger.messages.insert(key.clone(), acct_id.clone());
+            if now_ms > 0 {
+                ledger.last_seen_ms.insert(key.clone(), now_ms);
+            }
+            dirty = true;
+            message_accounts.insert(key, acct_id.clone());
+        }
+    }
+
+    if now_ms > 0 {
+        let keys: Vec<String> = ledger.messages.keys().cloned().collect();
+        for key in keys {
+            if seen_keys.contains(&key) {
+                continue;
+            }
+            match ledger.last_seen_ms.get(&key).copied() {
+                Some(seen_ms) if now_ms > seen_ms && now_ms - seen_ms > LEDGER_RETENTION_MS => {
+                    ledger.messages.remove(&key);
+                    ledger.last_seen_ms.remove(&key);
+                    dirty = true;
+                }
+                None => {
+                    ledger.last_seen_ms.insert(key, now_ms);
+                    dirty = true;
+                }
+                _ => {}
+            }
+        }
+        let before_seen_len = ledger.last_seen_ms.len();
+        ledger
+            .last_seen_ms
+            .retain(|key, _| ledger.messages.contains_key(key));
+        if ledger.last_seen_ms.len() != before_seen_len {
+            dirty = true;
+        }
+    }
+
+    let mut ordered_profiles = profiles.accounts.clone();
+    ordered_profiles.sort_by(|left, right| {
+        let left_active = active_id.as_deref() == Some(left.account_id.as_str()) || left.is_active;
+        let right_active =
+            active_id.as_deref() == Some(right.account_id.as_str()) || right.is_active;
+        right_active
+            .cmp(&left_active)
+            .then_with(|| right.last_seen_at_ms.cmp(&left.last_seen_at_ms))
+            .then_with(|| left.account_id.cmp(&right.account_id))
+    });
+
+    let mut labels_by_id = HashMap::new();
+    let mut seen_accounts = HashSet::new();
+    let mut accounts = Vec::new();
+    for entry in &ordered_profiles {
+        let acct_id = entry.account_id.trim();
+        if acct_id.is_empty() || !seen_accounts.insert(acct_id.to_string()) {
+            continue;
+        }
+        let label = nonempty(Some(entry.account_label.clone()))
+            .unwrap_or_else(|| acct_id.to_string());
+        let weekly_reset_at_ms = AntigravityProfiles::weekly_reset_start_ms(entry, now_ms)
+            .or_else(|| {
+                (active_id.as_deref() == Some(acct_id))
+                    .then_some(fallback_active_weekly_reset_ms)
+                    .flatten()
+            });
+        labels_by_id.insert(acct_id.to_string(), label.clone());
+        accounts.push(AntigravityAccountSpec {
+            account_id: acct_id.to_string(),
+            account_label: label,
+            weekly_reset_at_ms,
+        });
+    }
+
+    let extra_ids: BTreeSet<String> = message_accounts
+        .values()
+        .filter(|id| !seen_accounts.contains(id.as_str()))
+        .cloned()
+        .collect();
+    for acct_id in extra_ids {
+        labels_by_id.insert(acct_id.clone(), acct_id.clone());
+        accounts.push(AntigravityAccountSpec {
+            account_id: acct_id.clone(),
+            account_label: acct_id,
+            weekly_reset_at_ms: None,
+        });
+    }
+
+    (
+        AntigravityAccountContext {
+            active_account_id: active_id,
+            accounts,
+            labels_by_id,
+            message_accounts,
+        },
+        dirty,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -356,6 +702,7 @@ struct RequestKey {
     session_id: String,
     physical_session_id: String,
     agent: Option<String>,
+    account_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -372,6 +719,8 @@ struct RequestRow {
     workspace_path: Option<String>,
     workspace_label: Option<String>,
     agent: Option<String>,
+    account_id: Option<String>,
+    account_label: Option<String>,
     session_path: Option<String>,
     prompt_preview: Option<String>,
     output_preview: Option<String>,
@@ -416,6 +765,7 @@ impl RequestRow {
             session_id: self.session_id.clone(),
             physical_session_id: self.physical_session_id.clone(),
             agent: self.agent.clone(),
+            account_id: self.account_id.clone(),
         }
     }
 
@@ -877,6 +1227,30 @@ pub fn build_snapshot_with_platform_resets(
 /// supplies a model-to-window lookup such as the OpenRouter catalog.
 #[allow(clippy::too_many_arguments)]
 pub fn build_snapshot_with_context_windows(
+    messages: Vec<UnifiedMessage>,
+    today: NaiveDate,
+    generated_at_ms: i64,
+    timezone: String,
+    day_count: usize,
+    session_titles: &SessionTitleMap,
+    weekly_reset_at_ms: &HashMap<String, i64>,
+    windows: Option<&openrouter::Catalog>,
+) -> Result<ActivitySnapshot, String> {
+    build_snapshot_with_antigravity_accounts(
+        messages,
+        today,
+        generated_at_ms,
+        timezone,
+        day_count,
+        session_titles,
+        weekly_reset_at_ms,
+        windows,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_snapshot_with_antigravity_accounts(
     mut messages: Vec<UnifiedMessage>,
     today: NaiveDate,
     generated_at_ms: i64,
@@ -885,6 +1259,7 @@ pub fn build_snapshot_with_context_windows(
     session_titles: &SessionTitleMap,
     weekly_reset_at_ms: &HashMap<String, i64>,
     windows: Option<&openrouter::Catalog>,
+    antigravity_accounts: Option<&AntigravityAccountContext>,
 ) -> Result<ActivitySnapshot, String> {
     if let Some(windows) = windows {
         for message in &mut messages {
@@ -916,15 +1291,63 @@ pub fn build_snapshot_with_context_windows(
         day_count,
         session_titles,
         weekly_reset_at_ms.get("codex").copied(),
+        antigravity_accounts,
     )?;
     snapshot.sources = platforms
         .into_iter()
         .map(|platform| {
-            let source_messages = messages
+            let source_messages: Vec<UnifiedMessage> = messages
                 .iter()
                 .filter(|message| message.client == platform)
                 .cloned()
                 .collect();
+            let accounts = if platform == "antigravity" {
+                if let Some(ctx) = antigravity_accounts.filter(|ctx| {
+                    !ctx.accounts.is_empty() || !ctx.message_accounts.is_empty()
+                }) {
+                    ctx.accounts
+                        .iter()
+                        .map(|spec| {
+                            let acct_messages = source_messages
+                                .iter()
+                                .filter(|msg| {
+                                    ctx.message_accounts
+                                        .get(&antigravity_message_key(msg))
+                                        .is_some_and(|id| id == &spec.account_id)
+                                })
+                                .cloned()
+                                .collect();
+                            build_snapshot_core(
+                                acct_messages,
+                                today,
+                                generated_at_ms,
+                                timezone.clone(),
+                                day_count,
+                                session_titles,
+                                spec.weekly_reset_at_ms,
+                                Some(ctx),
+                            )
+                            .map(|acct_snap| AccountActivitySnapshot {
+                                account_id: spec.account_id.clone(),
+                                account_label: spec.account_label.clone(),
+                                today: acct_snap.today,
+                                range_totals: acct_snap.range_totals,
+                                weekly_since_reset: acct_snap.weekly_since_reset,
+                                days: acct_snap.days,
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            let active_account_id = if platform == "antigravity" {
+                antigravity_accounts.and_then(|ctx| ctx.active_account_id.clone())
+            } else {
+                None
+            };
             build_snapshot_core(
                 source_messages,
                 today,
@@ -933,6 +1356,7 @@ pub fn build_snapshot_with_context_windows(
                 day_count,
                 session_titles,
                 weekly_reset_at_ms.get(&platform).copied(),
+                antigravity_accounts,
             )
             .map(|source| ActivitySourceSnapshot {
                 platform,
@@ -940,12 +1364,15 @@ pub fn build_snapshot_with_context_windows(
                 range_totals: source.range_totals,
                 weekly_since_reset: source.weekly_since_reset,
                 days: source.days,
+                active_account_id,
+                accounts,
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(snapshot)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_snapshot_core(
     messages: Vec<UnifiedMessage>,
     today: NaiveDate,
@@ -954,6 +1381,7 @@ fn build_snapshot_core(
     day_count: usize,
     session_titles: &SessionTitleMap,
     weekly_reset_at_ms: Option<i64>,
+    antigravity_accounts: Option<&AntigravityAccountContext>,
 ) -> Result<ActivitySnapshot, String> {
     if day_count == 0 {
         return Err("day count must be greater than zero".to_string());
@@ -965,7 +1393,7 @@ fn build_snapshot_core(
 
     let rows = messages
         .into_iter()
-        .filter_map(request_row)
+        .filter_map(|msg| request_row(msg, antigravity_accounts))
         .filter(|row| {
             row.timestamp <= generated_at_ms
                 && row.date <= today
@@ -1173,7 +1601,10 @@ fn activity_totals(turns: &[TurnRow], include: impl Fn(&RequestRow) -> bool) -> 
     }
 }
 
-fn request_row(message: UnifiedMessage) -> Option<RequestRow> {
+fn request_row(
+    message: UnifiedMessage,
+    antigravity_accounts: Option<&AntigravityAccountContext>,
+) -> Option<RequestRow> {
     let date = NaiveDate::parse_from_str(&message.date, "%Y-%m-%d").ok()?;
     let tokens = TokenBreakdown::from_unified(&message.tokens);
     let cost = valid_cost(message.cost);
@@ -1181,6 +1612,10 @@ fn request_row(message: UnifiedMessage) -> Option<RequestRow> {
         return None;
     }
 
+    let (account_id, account_label) = antigravity_accounts
+        .and_then(|ctx| ctx.account_for_message(&message))
+        .map(|(id, label)| (Some(id), Some(label)))
+        .unwrap_or((None, None));
     let model = normalize_model_for_grouping(&message.model_id);
     let reasoning_effort = message.reasoning_effort.as_deref()
         .and_then(usage::normalize_reasoning_effort)
@@ -1224,6 +1659,8 @@ fn request_row(message: UnifiedMessage) -> Option<RequestRow> {
         workspace_path: nonempty(message.workspace_key),
         workspace_label: nonempty(message.workspace_label),
         agent: nonempty(message.agent),
+        account_id,
+        account_label,
         session_path: nonempty(message.session_path),
         prompt_preview: message.content_preview,
         output_preview: message.output_preview,
@@ -1433,6 +1870,17 @@ fn merge_request(target: &mut RequestRow, row: RequestRow) {
     if target.session_path.is_none() {
         target.session_path = row.session_path;
     }
+    match (&target.account_id, row.account_id) {
+        (None, Some(acct_id)) => {
+            target.account_id = Some(acct_id);
+            target.account_label = row.account_label;
+        }
+        (Some(existing), Some(acct_id)) if existing != &acct_id => {
+            target.account_id = Some("mixed".to_string());
+            target.account_label = Some("多账号".to_string());
+        }
+        _ => {}
+    }
 }
 
 fn merge_token_costs(
@@ -1498,11 +1946,31 @@ fn build_today_sessions(
         let mut tokens = TokenBreakdown::default();
         let mut cost_usd = 0.0;
         let mut models = BTreeSet::new();
+        let mut session_account: Option<(String, Option<String>)> = None;
         for row in &rows {
             tokens.add_assign(&row.tokens);
             cost_usd = add_cost(cost_usd, row.cost);
             models.insert(row.model.clone());
+            if let Some(acct_id) = row.account_id.as_deref() {
+                match &session_account {
+                    None => {
+                        session_account = Some((acct_id.to_string(), row.account_label.clone()));
+                    }
+                    Some((existing_id, _)) if existing_id != acct_id => {
+                        session_account =
+                            Some(("mixed".to_string(), Some("多账号".to_string())));
+                    }
+                    _ => {}
+                }
+            }
         }
+        let (session_account_id, session_account_label) = match session_account {
+            Some((acct_id, acct_label)) if acct_id == "mixed" => {
+                (Some(acct_id), Some(acct_label.unwrap_or_else(|| "多账号".to_string())))
+            }
+            Some((acct_id, acct_label)) => (Some(acct_id), acct_label),
+            None => (None, None),
+        };
 
         let mut occurrences: HashMap<String, usize> = HashMap::new();
         // The session's own context is the last main-thread request's: a
@@ -1547,6 +2015,8 @@ fn build_today_sessions(
             cost_usd,
             models: models.into_iter().collect(),
             requests: request_summaries,
+            account_id: session_account_id,
+            account_label: session_account_label,
             context,
         });
     }
@@ -1682,6 +2152,8 @@ fn request_summary_with_id(
         session_path: row.session_path,
         prompt_preview: row.prompt_preview,
         output_preview: row.output_preview,
+        account_id: row.account_id,
+        account_label: row.account_label,
         context,
         contributions,
     }
@@ -1782,4 +2254,197 @@ fn add_cost(left: f64, right: f64) -> f64 {
 
 fn nonempty(value: Option<String>) -> Option<String> {
     value.filter(|text| !text.trim().is_empty())
+}
+
+#[cfg(test)]
+mod account_ledger_tests {
+    use super::*;
+
+    fn agy_message(
+        session_id: &str,
+        step_idx: usize,
+        timestamp: i64,
+        date: &str,
+        input: i64,
+        output: i64,
+    ) -> UnifiedMessage {
+        let mut msg = UnifiedMessage::new_with_agent(
+            "antigravity",
+            "gemini-2.5-pro",
+            "google",
+            session_id,
+            timestamp,
+            crate::usage::TokenBreakdown {
+                input,
+                output,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 0,
+            },
+            0.05,
+            None,
+        );
+        msg.date = date.to_string();
+        msg.dedup_key = Some(format!("antigravity:{session_id}:{step_idx}"));
+        msg.is_turn_start = true;
+        msg
+    }
+
+    #[test]
+    fn preserves_request_level_account_ownership_across_switches_and_aggregates_per_account() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 28).unwrap();
+        let now_ms = 1_795_860_000_000_i64;
+        let reset_end_a = now_ms + 3 * 86_400_000;
+        let reset_end_b = now_ms + 5 * 86_400_000;
+
+        let profiles_a = AntigravityProfiles {
+            version: 1,
+            active_account_id: Some("agy_acct_a".into()),
+            accounts: vec![AntigravityProfileEntry {
+                account_id: "agy_acct_a".into(),
+                account_label: "al***@gmail.com".into(),
+                is_active: true,
+                last_seen_at_ms: now_ms - 10_000,
+                quota: Some(AntigravityProfileQuota {
+                    weekly: Some(AntigravityProfileWindow {
+                        window_minutes: Some(10_080),
+                        resets_at_ms: Some(reset_end_a),
+                    }),
+                }),
+            }],
+        };
+
+        let m1 = agy_message("conv-1", 1, now_ms - 60_000, "2026-11-27", 400, 100);
+        let m2 = agy_message("conv-shared", 1, now_ms - 30_000, "2026-11-28", 700, 300);
+
+        let mut ledger = AntigravityMessageLedger::default();
+        let (ctx_a, dirty_initial) = attribute_antigravity_messages(
+            &[m1.clone(), m2.clone()],
+            &profiles_a,
+            &mut ledger,
+            None,
+            now_ms - 20_000,
+        );
+        assert!(dirty_initial);
+        assert_eq!(ctx_a.active_account_id.as_deref(), Some("agy_acct_a"));
+
+        // Re-running without new messages must not mark ledger dirty.
+        let (_, dirty_repeat) = attribute_antigravity_messages(
+            &[m1.clone(), m2.clone()],
+            &profiles_a,
+            &mut ledger,
+            None,
+            now_ms - 15_000,
+        );
+        assert!(!dirty_repeat);
+
+        // Switch active account to B and run new requests (one in shared session, one in new session).
+        let profiles_b = AntigravityProfiles {
+            version: 1,
+            active_account_id: Some("agy_acct_b".into()),
+            accounts: vec![
+                AntigravityProfileEntry {
+                    account_id: "agy_acct_b".into(),
+                    account_label: "bo***@gmail.com".into(),
+                    is_active: true,
+                    last_seen_at_ms: now_ms,
+                    quota: Some(AntigravityProfileQuota {
+                        weekly: Some(AntigravityProfileWindow {
+                            window_minutes: Some(10_080),
+                            resets_at_ms: Some(reset_end_b),
+                        }),
+                    }),
+                },
+                profiles_a.accounts[0].clone(),
+            ],
+        };
+        let m3 = agy_message("conv-shared", 2, now_ms - 5_000, "2026-11-28", 1_200, 300);
+        let m4 = agy_message("conv-b-only", 1, now_ms - 1_000, "2026-11-28", 2_000, 500);
+        let all_msgs = vec![m1, m2, m3, m4];
+
+        let (ctx_b, dirty_after_switch) =
+            attribute_antigravity_messages(&all_msgs, &profiles_b, &mut ledger, None, now_ms);
+        assert!(dirty_after_switch);
+        assert_eq!(ledger.messages["antigravity:conv-1:1"], "agy_acct_a");
+        assert_eq!(ledger.messages["antigravity:conv-shared:1"], "agy_acct_a");
+        assert_eq!(ledger.messages["antigravity:conv-shared:2"], "agy_acct_b");
+        assert_eq!(ledger.messages["antigravity:conv-b-only:1"], "agy_acct_b");
+
+        let snap = build_snapshot_with_antigravity_accounts(
+            all_msgs,
+            today,
+            now_ms,
+            "UTC".into(),
+            7,
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+            Some(&ctx_b),
+        )
+        .unwrap();
+
+        let agy_source = snap
+            .sources
+            .iter()
+            .find(|s| s.platform == "antigravity")
+            .unwrap();
+        assert_eq!(agy_source.active_account_id.as_deref(), Some("agy_acct_b"));
+        assert_eq!(agy_source.today.tokens.total(), 5_000);
+        assert_eq!(agy_source.accounts.len(), 2);
+
+        let acct_b = &agy_source.accounts[0];
+        assert_eq!(acct_b.account_id, "agy_acct_b");
+        assert_eq!(acct_b.account_label, "bo***@gmail.com");
+        assert_eq!(acct_b.today.tokens.total(), 4_000);
+        assert_eq!(
+            acct_b
+                .days
+                .iter()
+                .find(|d| d.date == "2026-11-28")
+                .unwrap()
+                .tokens
+                .total(),
+            4_000
+        );
+        assert_eq!(
+            acct_b.weekly_since_reset.as_ref().unwrap().started_at_ms,
+            reset_end_b - 10_080 * 60_000
+        );
+
+        let acct_a = &agy_source.accounts[1];
+        assert_eq!(acct_a.account_id, "agy_acct_a");
+        assert_eq!(acct_a.account_label, "al***@gmail.com");
+        assert_eq!(acct_a.today.tokens.total(), 1_000);
+        assert_eq!(
+            acct_a
+                .days
+                .iter()
+                .find(|d| d.date == "2026-11-27")
+                .unwrap()
+                .tokens
+                .total(),
+            500
+        );
+        assert_eq!(
+            acct_a.weekly_since_reset.as_ref().unwrap().started_at_ms,
+            reset_end_a - 10_080 * 60_000
+        );
+
+        let shared_session = snap
+            .sessions
+            .iter()
+            .find(|s| s.id == "conv-shared")
+            .unwrap();
+        assert_eq!(shared_session.account_id.as_deref(), Some("mixed"));
+        assert_eq!(shared_session.account_label.as_deref(), Some("多账号"));
+        assert_eq!(shared_session.requests.len(), 2);
+
+        let b_session = snap
+            .sessions
+            .iter()
+            .find(|s| s.id == "conv-b-only")
+            .unwrap();
+        assert_eq!(b_session.account_id.as_deref(), Some("agy_acct_b"));
+        assert_eq!(b_session.account_label.as_deref(), Some("bo***@gmail.com"));
+    }
 }

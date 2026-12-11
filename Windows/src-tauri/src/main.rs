@@ -16,7 +16,7 @@ use serde::Serialize;
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
@@ -49,15 +49,29 @@ struct Dashboard {
     sync_status: String,
     desktop_tasks: DesktopTaskSnapshot,
 }
-struct AppState {
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DashboardPayload {
+    #[serde(flatten)]
+    dashboard: Dashboard,
+    antigravity_accounts: Vec<quota::AccountQuotaEntry>,
+}
+
+pub(crate) struct AppState {
     dashboard: Mutex<Dashboard>,
-    refresh_lock: Mutex<()>,
+    antigravity_accounts: Mutex<Vec<quota::AccountQuotaEntry>>,
+    refresh_lock: Mutex<quota::LastAttempts>,
     timer_changed: Notify,
     receiver: Mutex<Option<tokio::process::Child>>,
     pinned: AtomicBool,
+    companion_flyout_open: AtomicBool,
+    companion_taskbar_mode: AtomicBool,
+    companion_toast_seq: AtomicU64,
+    task_refresh_scheduled: AtomicBool,
     exiting: AtomicBool,
     panel_creation: Mutex<()>,
-    taskbar: taskbar::Controller,
+    pub(crate) taskbar: taskbar::Controller,
     panel_platform: std::sync::Mutex<String>,
     task_monitor: std::sync::Mutex<DesktopTaskMonitor>,
     dir: PathBuf,
@@ -76,18 +90,17 @@ fn show_panel(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
     let _ = window.set_focus();
     diagnostics::record("panel-opened", serde_json::json!({"shown":shown}));
     let _ = app.emit("panel-opened", ());
+    tauri::async_runtime::spawn(refresh(app.clone(), quota::RefreshTrigger::PanelOpened));
 }
 async fn publish(app: &tauri::AppHandle, state: &AppState) {
     let dashboard = state.dashboard.lock().await.clone();
+    let antigravity_accounts = state.antigravity_accounts.lock().await.clone();
     state.taskbar.update(&dashboard);
     if let Some(tray) = app.tray_by_id("tokenbar") {
         let mut lines = vec!["TokenBar".to_string()];
         if let Some(snapshot) = &dashboard.snapshot {
             for source in &snapshot.sources {
-                if (source.platform == "claude" && !dashboard.settings.show_claude)
-                    || (source.platform == "grok" && !dashboard.settings.show_grok)
-                    || (source.platform == "antigravity" && !dashboard.settings.show_antigravity)
-                {
+                if !dashboard.settings.is_platform_enabled(&source.platform) {
                     continue;
                 }
                 let total = sync::displayed_today(&dashboard, &source.platform).unwrap_or(0);
@@ -100,16 +113,183 @@ async fn publish(app: &tauri::AppHandle, state: &AppState) {
         }
         let _ = tray.set_tooltip(Some(lines.join("\n")));
     }
-    let _ = app.emit("dashboard-updated", dashboard);
+    let _ = app.emit(
+        "dashboard-updated",
+        DashboardPayload {
+            dashboard,
+            antigravity_accounts,
+        },
+    );
 }
 
-fn toggle_panel(app: &tauri::AppHandle, platform: &str, anchor: taskbar::Rect) {
+fn close_taskbar_flyout(app: &tauri::AppHandle) {
+    let state = state(app);
+    state.companion_toast_seq.fetch_add(1, Ordering::AcqRel);
+    state.companion_flyout_open.store(false, Ordering::Release);
+    let _ = app.emit(
+        "companion-flyout-state",
+        serde_json::json!({"open": false, "mode": "taskbar"}),
+    );
+    if state.companion_taskbar_mode.load(Ordering::Acquire) {
+        if let Some(window) = app.get_webview_window("companion") {
+            companion::hide_companion_window(&window);
+        }
+    }
+}
+
+pub(crate) fn toggle_taskbar_companion(app: &tauri::AppHandle, anchor: taskbar::Rect) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = crate::state(&handle);
+        if !state.pinned.load(Ordering::Relaxed) {
+            if let Some(main_win) = handle.get_webview_window("main") {
+                if main_win.is_visible().unwrap_or(false) {
+                    let _ = main_win.hide();
+                }
+            }
+        }
+        let direct_target = {
+            let dashboard = state.dashboard.lock().await;
+            let tasks = &dashboard.desktop_tasks;
+            if tasks.unread.len() == 1 {
+                let t = &tasks.unread[0];
+                Some((
+                    "unread",
+                    t.platform.clone(),
+                    t.id.clone(),
+                    Option::<String>::from(t.workspace_path.clone()),
+                    Option::<String>::from(t.title.clone()),
+                ))
+            } else if tasks.unread.is_empty() && tasks.running.len() + tasks.background.len() == 1 {
+                if let Some(t) = tasks.running.first() {
+                    Some((
+                        "running",
+                        t.platform.clone(),
+                        t.id.clone(),
+                        Option::<String>::from(t.workspace_path.clone()),
+                        Option::<String>::from(t.title.clone()),
+                    ))
+                } else {
+                    tasks.background.first().map(|t| {
+                        (
+                            "background",
+                            t.platform.clone(),
+                            t.id.clone(),
+                            Option::<String>::from(t.workspace_path.clone()),
+                            Option::<String>::from(t.title.clone()),
+                        )
+                    })
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((kind, platform, id, workspace_path, title)) = direct_target {
+            close_taskbar_flyout(&handle);
+            diagnostics::record(
+                "companion-taskbar-direct-open",
+                serde_json::json!({"kind": kind, "platform": &platform, "taskId": &id}),
+            );
+            let _ = open_desktop_task(handle, platform, id, workspace_path, title).await;
+            return;
+        }
+        let next_open = !state.companion_flyout_open.load(Ordering::Acquire);
+        state.companion_toast_seq.fetch_add(1, Ordering::AcqRel);
+        state
+            .companion_flyout_open
+            .store(next_open, Ordering::Release);
+        diagnostics::record(
+            "companion-flyout-toggle",
+            serde_json::json!({"open": next_open, "source": "taskbar"}),
+        );
+        if !next_open {
+            let _ = handle.emit(
+                "companion-flyout-state",
+                serde_json::json!({"open": false, "mode": "taskbar"}),
+            );
+            if let Some(window) = handle.get_webview_window("companion") {
+                companion::hide_companion_window(&window);
+            }
+            return;
+        }
+        let existed = handle.get_webview_window("companion").is_some();
+        let Ok(window) = companion::ensure_companion_ready_hidden(&handle).await else {
+            return;
+        };
+        let _ = window.set_ignore_cursor_events(false);
+        let live_anchor = state.taskbar.tasks_anchor_rect().unwrap_or(anchor);
+        let _ = companion::position_companion_at_taskbar(&handle, &window, Some(live_anchor));
+        let _ = handle.emit(
+            "companion-flyout-state",
+            serde_json::json!({"open": true, "mode": "taskbar"}),
+        );
+        let _ = window.show();
+        let _ = window.set_focus();
+        if !existed {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            if crate::state(&handle)
+                .companion_flyout_open
+                .load(Ordering::Acquire)
+            {
+                let _ = handle.emit(
+                    "companion-flyout-state",
+                    serde_json::json!({"open": true, "mode": "taskbar"}),
+                );
+            }
+        }
+    });
+}
+
+pub(crate) fn handle_taskbar_platform_click(
+    app: &tauri::AppHandle,
+    platform: &str,
+    anchor: taskbar::Rect,
+) {
+    let handle = app.clone();
+    let platform = platform.to_string();
+    tauri::async_runtime::spawn(async move {
+        let state = crate::state(&handle);
+        let assistant = {
+            let dashboard = state.dashboard.lock().await;
+            dashboard
+                .desktop_tasks
+                .assistant
+                .clone()
+                .filter(|a| a.platform == platform)
+        };
+        if let Some(a) = assistant {
+            close_taskbar_flyout(&handle);
+            if !state.pinned.load(Ordering::Relaxed) {
+                if let Some(main_win) = handle.get_webview_window("main") {
+                    if main_win.is_visible().unwrap_or(false) {
+                        let _ = main_win.hide();
+                    }
+                }
+            }
+            diagnostics::record(
+                "taskbar-assistant-direct-open",
+                serde_json::json!({"platform": &a.platform, "taskId": &a.id}),
+            );
+            let _ = open_desktop_task(handle, a.platform, a.id, a.workspace_path, Some(a.title)).await;
+            return;
+        }
+        let open_handle = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            toggle_panel(&open_handle, &platform, anchor);
+        });
+    });
+}
+
+pub(crate) fn toggle_panel(app: &tauri::AppHandle, platform: &str, anchor: taskbar::Rect) {
     let handle = app.clone();
     let platform = platform.to_string();
     lifecycle::with_panel(app, move |window| toggle_existing_panel(&handle, &window, &platform, anchor));
 }
 fn toggle_existing_panel(app: &tauri::AppHandle, window: &tauri::WebviewWindow, platform: &str, anchor: taskbar::Rect) {
     let state = state(app);
+    if state.companion_flyout_open.load(Ordering::Acquire) {
+        close_taskbar_flyout(app);
+    }
     let mut active = state
         .panel_platform
         .lock()
@@ -161,16 +341,20 @@ fn set_active_platform(app: tauri::AppHandle, platform: String) -> Result<(), St
     if !["codex", "claude", "grok", "antigravity"].contains(&platform.as_str()) {
         return Err("平台无效。".into());
     }
+    let switched_to_agy = platform == "antigravity";
     *state(&app)
         .panel_platform
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = platform;
+    if switched_to_agy {
+        tauri::async_runtime::spawn(refresh(app, quota::RefreshTrigger::PanelOpened));
+    }
     Ok(())
 }
 
 async fn update_receiver(state: &AppState, settings: &settings::Settings) -> String {
     let mut receiver = state.receiver.lock().await;
-    if !settings.memory_enabled {
+    if !settings.actively_monitors_codex_memory() {
         if let Some(mut child) = receiver.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;
@@ -206,31 +390,8 @@ async fn update_receiver(state: &AppState, settings: &settings::Settings) -> Str
     }
 }
 
-async fn refresh(app: tauri::AppHandle) {
-    let state = state(&app);
-    let Ok(_guard) = state.refresh_lock.try_lock() else {
-        return;
-    };
-    let started = std::time::Instant::now();
-    diagnostics::record("refresh-started", serde_json::json!({}));
-    let (settings, previous) = {
-        let mut dashboard = state.dashboard.lock().await;
-        dashboard.refreshing = true;
-        dashboard.error = None;
-        (dashboard.settings.clone(), dashboard.quotas.clone())
-    };
-    publish(&app, &state).await;
-    let memory_status = update_receiver(&state, &settings).await;
-    let quotas = quota::fetch(&settings, &previous, &state.dir).await;
-    {
-        let mut dashboard = state.dashboard.lock().await;
-        dashboard.quotas = quotas.clone();
-        dashboard.memory_status = memory_status;
-    }
-    publish(&app, &state).await;
-    let mut command = process::command(&state.helper, &settings);
-    command.args(["--days", "30", "--statistics-timezone", "utc"]);
-    let now = chrono::Utc::now().timestamp_millis();
+fn weekly_resets(quotas: &quota::Quotas, now: i64) -> Vec<(&'static str, i64)> {
+    let mut resets = Vec::new();
     for (platform, flag) in [
         ("codex", "--weekly-reset-ms"),
         ("claude", "--claude-weekly-reset-ms"),
@@ -245,15 +406,33 @@ async fn refresh(app: tauri::AppHandle) {
                 .map(|(end, minutes)| end - minutes * 60000)
                 .filter(|start| *start > 0 && *start <= now && now - *start <= 8 * 86400000)
             {
-                command.arg(flag).arg(reset.to_string());
+                resets.push((flag, reset));
             }
         }
     }
+    resets
+}
+
+async fn local_activity(
+    state: &AppState,
+    settings: &settings::Settings,
+    resets: &[(&str, i64)],
+) -> Result<ActivitySnapshot, String> {
+    let mut command = process::command(&state.helper, settings);
+    command.args(["--days", "30", "--statistics-timezone", "utc"]);
+    for &(flag, reset) in resets {
+        command.arg(flag).arg(reset.to_string());
+    }
+    command
+        .arg("--antigravity-profiles")
+        .arg(state.dir.join(quota::ANTIGRAVITY_PROFILES_FILE))
+        .arg("--antigravity-ledger")
+        .arg(state.dir.join("antigravity-message-ledger.json"));
     let database = state.dir.join("memory-telemetry.sqlite");
     if database.is_file() {
         command.arg("--memory-database").arg(database);
     }
-    let result = process::capture(command, 120).await.and_then(|bytes| {
+    process::capture(command, 120).await.and_then(|bytes| {
         let snapshot: ActivitySnapshot =
             serde_json::from_slice(&bytes).map_err(|_| "统计数据格式无效。")?;
         if snapshot.schema_version != tokenbar_helper::SCHEMA_VERSION || snapshot.timezone != "UTC"
@@ -261,11 +440,223 @@ async fn refresh(app: tauri::AppHandle) {
             return Err("Helper 版本或统计时区不匹配。".into());
         }
         Ok(snapshot)
-    });
-    let fresh_snapshot = result.as_ref().ok().cloned();
-    diagnostics::record("refresh-finished", serde_json::json!({"success":result.is_ok(),"elapsedMs":started.elapsed().as_millis()}));
+    })
+}
+
+async fn handle_antigravity_file_account_switch(app: tauri::AppHandle) {
+    let state = state(&app);
+    let _guard = state.refresh_lock.lock().await;
+    let Some((acct_id, acct_label)) = quota::read_antigravity_account_from_files() else {
+        return;
+    };
+    let profiles_existed_before = state.dir.join(quota::ANTIGRAVITY_PROFILES_FILE).is_file();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let mut agy_accounts = state.antigravity_accounts.lock().await.clone();
+    let (mut settings, mut quotas) = {
+        let dashboard = state.dashboard.lock().await;
+        (dashboard.settings.clone(), dashboard.quotas.clone())
+    };
+    if !quota::reconcile_antigravity_account_from_files(
+        &state.dir,
+        &mut agy_accounts,
+        &mut quotas,
+        acct_id.clone(),
+        acct_label.clone(),
+        now_ms,
+    ) {
+        return;
+    }
+    *state.antigravity_accounts.lock().await = agy_accounts.clone();
+    if !profiles_existed_before && !agy_accounts.is_empty() {
+        let mut dashboard = state.dashboard.lock().await;
+        if dashboard
+            .settings
+            .platform_sync_scopes
+            .get("antigravity")
+            .map(String::as_str)
+            == Some("local")
+        {
+            dashboard
+                .settings
+                .platform_sync_scopes
+                .insert("antigravity".into(), "account".into());
+            let _ = settings::save(&state.dir, &dashboard.settings);
+            settings = dashboard.settings.clone();
+        }
+    }
+    diagnostics::record(
+        "antigravity-static-account-switched",
+        serde_json::json!({
+            "activeAccountId": acct_id,
+            "accountLabel": acct_label,
+        }),
+    );
+    let resets = weekly_resets(&quotas, now_ms);
+    let activity = local_activity(&state, &settings, &resets).await;
     {
         let mut dashboard = state.dashboard.lock().await;
+        dashboard.quotas = quotas.clone();
+        if let Ok(snapshot) = activity {
+            dashboard.snapshot = Some(snapshot);
+        }
+    }
+    if let Ok(bytes) = serde_json::to_vec(&quotas) {
+        let _ = tokio::fs::write(state.dir.join("quota-cache.json"), bytes).await;
+    }
+    publish(&app, &state).await;
+}
+
+async fn refresh(app: tauri::AppHandle, trigger: quota::RefreshTrigger) {
+    let state = state(&app);
+    let mut attempts = if trigger == quota::RefreshTrigger::Timer {
+        let Ok(guard) = state.refresh_lock.try_lock() else {
+            return;
+        };
+        guard
+    } else {
+        state.refresh_lock.lock().await
+    };
+    let scan_start = chrono::Utc::now().timestamp_millis();
+    if trigger == quota::RefreshTrigger::PanelOpened {
+        let dashboard = state.dashboard.lock().await;
+        let snapshot_fresh = dashboard
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| scan_start - s.generated_at_ms <= 60_000);
+        let due_now = quota::due_platforms(
+            &dashboard.settings,
+            &dashboard.desktop_tasks,
+            dashboard.snapshot.as_ref(),
+            &attempts,
+            scan_start,
+            trigger,
+        );
+        if snapshot_fresh && due_now.is_empty() {
+            return;
+        }
+    }
+    let started = std::time::Instant::now();
+    diagnostics::record("refresh-started", serde_json::json!({"trigger":trigger}));
+    let profiles_existed_before = state.dir.join(quota::ANTIGRAVITY_PROFILES_FILE).is_file();
+    let (mut settings, mut quotas, cached_fresh_snapshot) = {
+        let mut dashboard = state.dashboard.lock().await;
+        dashboard.refreshing = true;
+        dashboard.error = None;
+        let fresh_snap = (trigger == quota::RefreshTrigger::PanelOpened)
+            .then(|| {
+                dashboard
+                    .snapshot
+                    .as_ref()
+                    .filter(|s| scan_start - s.generated_at_ms <= 60_000)
+                    .cloned()
+            })
+            .flatten();
+        (
+            dashboard.settings.clone(),
+            dashboard.quotas.clone(),
+            fresh_snap,
+        )
+    };
+    let mut agy_accounts = state.antigravity_accounts.lock().await.clone();
+    if settings.show_antigravity {
+        if let Some((acct_id, acct_label)) = quota::read_antigravity_account_from_files() {
+            if quota::reconcile_antigravity_account_from_files(
+                &state.dir,
+                &mut agy_accounts,
+                &mut quotas,
+                acct_id,
+                acct_label,
+                scan_start,
+            ) {
+                *state.antigravity_accounts.lock().await = agy_accounts.clone();
+                if !profiles_existed_before && !agy_accounts.is_empty() {
+                    let mut dashboard = state.dashboard.lock().await;
+                    if dashboard
+                        .settings
+                        .platform_sync_scopes
+                        .get("antigravity")
+                        .map(String::as_str)
+                        == Some("local")
+                    {
+                        dashboard
+                            .settings
+                            .platform_sync_scopes
+                            .insert("antigravity".into(), "account".into());
+                        let _ = settings::save(&state.dir, &dashboard.settings);
+                        settings = dashboard.settings.clone();
+                    }
+                }
+            }
+        }
+    }
+    let prev_active_agy_id = agy_accounts
+        .iter()
+        .find(|entry| entry.is_active)
+        .map(|entry| entry.account_id.clone());
+    publish(&app, &state).await;
+    let memory_status = update_receiver(&state, &settings).await;
+    let resets = weekly_resets(&quotas, scan_start);
+    let reused_existing_snapshot = cached_fresh_snapshot.is_some();
+    let initial = if trigger == quota::RefreshTrigger::Manual {
+        None
+    } else if let Some(existing) = cached_fresh_snapshot {
+        Some(Ok(existing))
+    } else {
+        Some(local_activity(&state, &settings, &resets).await)
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    let platforms = {
+        let dashboard = state.dashboard.lock().await;
+        quota::due_platforms(
+            &settings,
+            &dashboard.desktop_tasks,
+            initial.as_ref().and_then(|r| r.as_ref().ok()),
+            &attempts,
+            now,
+            trigger,
+        )
+    };
+    diagnostics::record("quota-refresh-decision", serde_json::json!({"trigger":trigger,"platforms":platforms}));
+    if !platforms.is_empty() {
+        for &platform in &platforms {
+            attempts.insert(platform, now);
+        }
+        quota::refresh(
+            &settings,
+            &mut quotas,
+            &mut agy_accounts,
+            &state.dir,
+            &platforms,
+        )
+        .await;
+        *state.antigravity_accounts.lock().await = agy_accounts.clone();
+    }
+    let updated_resets = weekly_resets(&quotas, scan_start);
+    let new_active_agy_id = agy_accounts
+        .iter()
+        .find(|entry| entry.is_active)
+        .map(|entry| entry.account_id.clone());
+    let initial_agy_active = initial
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .and_then(|snap| snap.sources.iter().find(|s| s.platform == "antigravity"))
+        .and_then(|s| s.active_account_id.clone());
+    let (result, should_sync) = match initial {
+        Some(result)
+            if updated_resets == resets
+                && new_active_agy_id == prev_active_agy_id
+                && initial_agy_active == new_active_agy_id =>
+        {
+            (result, !reused_existing_snapshot)
+        }
+        _ => (local_activity(&state, &settings, &updated_resets).await, true),
+    };
+    let fresh_snapshot = result.as_ref().ok().cloned();
+    diagnostics::record("refresh-finished", serde_json::json!({"trigger":trigger,"success":result.is_ok(),"elapsedMs":started.elapsed().as_millis()}));
+    {
+        let mut dashboard = state.dashboard.lock().await;
+        dashboard.quotas = quotas.clone();
+        dashboard.memory_status = memory_status;
         match result {
             Ok(snapshot) => dashboard.snapshot = Some(snapshot),
             Err(error) => dashboard.error = Some(error),
@@ -274,9 +665,10 @@ async fn refresh(app: tauri::AppHandle) {
     publish(&app, &state).await;
     diagnostics::record("sync-decision", serde_json::json!({
         "enabled": settings.sync_enabled,
+        "shouldSync": should_sync,
         "hasSnapshot": fresh_snapshot.is_some(),
     }));
-    if settings.sync_enabled {
+    if settings.sync_enabled && should_sync {
             state.dashboard.lock().await.sync_status = "正在同步上传、下载记录…".into();
             publish(&app, &state).await;
             let directory = state.dir.clone();
@@ -304,15 +696,26 @@ async fn refresh(app: tauri::AppHandle) {
 }
 
 #[tauri::command]
-async fn get_dashboard(app: tauri::AppHandle) -> Dashboard {
+async fn get_dashboard(app: tauri::AppHandle) -> DashboardPayload {
     while app.try_state::<Arc<AppState>>().is_none() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    state(&app).dashboard.lock().await.clone()
+    let state = state(&app);
+    let dashboard = state.dashboard.lock().await.clone();
+    let antigravity_accounts = state.antigravity_accounts.lock().await.clone();
+    DashboardPayload {
+        dashboard,
+        antigravity_accounts,
+    }
 }
 #[tauri::command]
-fn refresh_dashboard(app: tauri::AppHandle) {
-    tauri::async_runtime::spawn(refresh(app));
+fn refresh_dashboard(app: tauri::AppHandle, automatic: Option<bool>) {
+    let trigger = if automatic.unwrap_or(false) {
+        quota::RefreshTrigger::PanelOpened
+    } else {
+        quota::RefreshTrigger::Manual
+    };
+    tauri::async_runtime::spawn(refresh(app, trigger));
 }
 #[tauri::command]
 async fn save_settings(
@@ -322,7 +725,7 @@ async fn save_settings(
 ) -> Result<(), String> {
     settings.validate()?;
     let state = state(&app);
-    let _guard = state.refresh_lock.lock().await;
+    let mut attempts = state.refresh_lock.lock().await;
     let old = state.dashboard.lock().await.settings.clone();
     let token_changed = sync_token.as_ref().is_some_and(|v| !v.is_empty());
     if settings.sync_enabled
@@ -368,6 +771,7 @@ async fn save_settings(
         {
             dashboard.snapshot = None;
             dashboard.quotas.clear();
+            attempts.clear();
         }
         if !settings.sync_enabled || old.sync_endpoint != settings.sync_endpoint || token_changed {
             dashboard.remote_snapshots.clear();
@@ -377,18 +781,59 @@ async fn save_settings(
                 "未启用".into()
             };
         }
-        dashboard.settings = settings;
-    }
-    drop(_guard);
-    {
-        let show_comp = state.dashboard.lock().await.settings.show_companion;
-        if show_comp != old.show_companion {
-            let _ = companion::ensure_companion_window(&app, show_comp, false).await;
+        if old.antigravity_home != settings.antigravity_home {
+            state.antigravity_accounts.lock().await.clear();
         }
+        dashboard.settings = settings.clone();
+    }
+    {
+        let mut active = state.panel_platform.lock().unwrap_or_else(|e| e.into_inner());
+        if !settings.is_platform_enabled(&active) {
+            if let Some(fallback) = settings.first_enabled_platform() {
+                *active = fallback.to_string();
+            }
+        }
+    }
+    drop(attempts);
+    let platforms_changed = old.show_codex != settings.show_codex
+        || old.show_claude != settings.show_claude
+        || old.show_grok != settings.show_grok
+        || old.show_antigravity != settings.show_antigravity;
+    if platforms_changed {
+        let _ = poll_desktop_tasks_now(&app).await;
+    }
+    state
+        .companion_taskbar_mode
+        .store(settings.companion_mode == "taskbar", Ordering::Release);
+    if old.companion_mode != settings.companion_mode || old.show_companion != settings.show_companion {
+        state.companion_toast_seq.fetch_add(1, Ordering::AcqRel);
+        state.companion_flyout_open.store(false, Ordering::Release);
+        if settings.companion_mode == "taskbar" {
+            let _ = app.emit(
+                "companion-flyout-state",
+                serde_json::json!({"open": false, "mode": "taskbar"}),
+            );
+            if settings.show_companion {
+                if let Ok(window) = companion::ensure_companion_ready_hidden(&app).await {
+                    companion::hide_companion_window(&window);
+                }
+            } else if let Some(window) = app.get_webview_window("companion") {
+                companion::hide_companion_window(&window);
+            }
+        } else {
+            let _ = app.emit(
+                "companion-flyout-state",
+                serde_json::json!({"open": false, "mode": "floating"}),
+            );
+            let _ = companion::ensure_companion_window(&app, settings.show_companion, false).await;
+        }
+    }
+    if old.theme != settings.theme {
+        lifecycle::sync_window_themes(&app, &settings.theme);
     }
     state.timer_changed.notify_one();
     publish(&app, &state).await;
-    tauri::async_runtime::spawn(refresh(app));
+    tauri::async_runtime::spawn(refresh(app, quota::RefreshTrigger::Timer));
     Ok(())
 }
 
@@ -402,6 +847,36 @@ async fn set_sync_scope(app: tauri::AppHandle, all_devices: bool) -> Result<(), 
         settings::save(&state.dir, &settings)?;
         dashboard.settings = settings;
     }
+    publish(&app, &state).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_platform_sync_scope(
+    app: tauri::AppHandle,
+    platform: String,
+    scope: String,
+) -> Result<(), String> {
+    if !["codex", "claude", "grok", "antigravity"].contains(&platform.as_str()) {
+        return Err("平台无效。".into());
+    }
+    if !["account", "local", "all"].contains(&scope.as_str()) {
+        return Err("统计范围无效。".into());
+    }
+    let state = state(&app);
+    {
+        let mut dashboard = state.dashboard.lock().await;
+        let mut settings = dashboard.settings.clone();
+        settings
+            .platform_sync_scopes
+            .insert(platform.clone(), scope.clone());
+        settings::save(&state.dir, &settings)?;
+        dashboard.settings = settings;
+    }
+    diagnostics::record(
+        "platform-sync-scope-updated",
+        serde_json::json!({"platform": platform, "scope": scope}),
+    );
     publish(&app, &state).await;
     Ok(())
 }
@@ -496,21 +971,25 @@ async fn open_session(
         .ok_or("会话不可用。")?;
     match platform.as_str() {
         "codex" => {
-            let id = session
-                .id
-                .get(session.id.len().saturating_sub(36)..)
-                .ok_or("会话标识无效。")?;
-            if id.len() != 36 || !id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
-                return Err("会话标识无效。".into());
-            }
+            let id = companion::codex_thread_id(&session.id).ok_or("会话标识无效。")?;
             app.opener()
                 .open_url(format!("codex://threads/{id}"), None::<&str>)
                 .map_err(|_| "无法打开客户端，请确认已安装并注册应用链接。".into())
         }
-        "claude" => app
-            .opener()
-            .open_url("claude://claude.ai/local_sessions", None::<&str>)
-            .map_err(|_| "无法打开客户端，请确认已安装并注册应用链接。".into()),
+        "claude" => {
+            let url = if session.id.starts_with("local_") {
+                format!("claude://code/continue?session={}", session.id)
+            } else if let Some(desktop_id) =
+                tokenbar_helper::claude::resolve_claude_desktop_session_id(&session.id, None)
+            {
+                format!("claude://code/continue?session={desktop_id}")
+            } else {
+                "claude://claude.ai/local_sessions".to_string()
+            };
+            app.opener()
+                .open_url(url, None::<&str>)
+                .map_err(|_| "无法打开客户端，请确认已安装并注册应用链接。".into())
+        }
         "antigravity" => {
             let workspace = session
                 .workspace_path
@@ -581,6 +1060,57 @@ async fn workbench_show(
     serde_json::from_slice(&bytes).map_err(|_| "工作台会话详情格式无效。".into())
 }
 
+fn has_completed_desktop_task(
+    previous: &DesktopTaskSnapshot,
+    next: &DesktopTaskSnapshot,
+    platform: &str,
+    app_running: bool,
+) -> bool {
+    if previous.generated_at_ms <= 0 || !app_running {
+        return false;
+    }
+    let finished_running = previous.running.iter().any(|task| {
+        task.platform == platform
+            && !next
+                .running
+                .iter()
+                .any(|curr| curr.platform == platform && curr.id == task.id)
+    });
+    if finished_running {
+        return true;
+    }
+    next.unread.iter().any(|task| {
+        task.platform == platform
+            && task.completed_at_ms >= previous.generated_at_ms - 10_000
+            && !previous.unread.iter().any(|prev| {
+                prev.platform == platform
+                    && prev.id == task.id
+                    && prev.completed_at_ms == task.completed_at_ms
+            })
+    })
+}
+
+fn schedule_task_completed_refresh(app: &tauri::AppHandle, platforms: &[&'static str]) {
+    let state = state(app);
+    if state.task_refresh_scheduled.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    diagnostics::record(
+        "task-completed-refresh-scheduled",
+        serde_json::json!({ "platforms": platforms }),
+    );
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let s = crate::state(&handle);
+        s.task_refresh_scheduled.store(false, Ordering::Release);
+        if s.exiting.load(Ordering::Acquire) {
+            return;
+        }
+        refresh(handle, quota::RefreshTrigger::TaskCompleted).await;
+    });
+}
+
 async fn poll_desktop_tasks_now(app: &tauri::AppHandle) -> DesktopTaskSnapshot {
     while app.try_state::<Arc<AppState>>().is_none() {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -589,43 +1119,94 @@ async fn poll_desktop_tasks_now(app: &tauri::AppHandle) -> DesktopTaskSnapshot {
     let settings = state.dashboard.lock().await.settings.clone();
     let codex_root = settings.root("codex");
     let antigravity_root = settings.root("antigravity");
-    let notify_cache_expiry = settings.show_antigravity && settings.notify_cache_expiry;
+    let claude_root = settings.root("claude");
+    let show_codex = settings.show_codex;
+    let show_antigravity = settings.show_antigravity;
+    let show_claude = settings.show_claude;
+    let notify_cache_expiry = show_antigravity && settings.notify_cache_expiry;
     let worker = state.clone();
     let polled = tauri::async_runtime::spawn_blocking(move || {
         let events = companion::drain_foreground_events();
         let fg = companion::foreground_platform();
-        let (agy_running, agy_launched) = companion::app_process_state("Antigravity.exe");
+        let (agy_running, agy_launched) = if show_antigravity {
+            companion::app_process_state("Antigravity.exe")
+        } else {
+            (false, None)
+        };
+        let (claude_running, claude_launched) = if show_claude {
+            companion::app_process_state("claude.exe")
+        } else {
+            (false, None)
+        };
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let (snapshot, cache_alerts) = {
+        let (snap, cache_alerts) = {
             let mut monitor = worker
                 .task_monitor
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let mut enabled = Vec::new();
+            if show_antigravity {
+                enabled.push("antigravity");
+            }
+            if show_codex {
+                enabled.push("codex");
+            }
+            if show_claude {
+                enabled.push("claude");
+            }
+            monitor.set_enabled_platforms(enabled);
             for (platform, at) in events {
                 monitor.record_foreground(platform, at);
             }
             // Sampling keeps the visit state right even if the hook missed a switch.
             monitor.record_foreground(fg, now_ms);
             monitor.set_app_state("antigravity", agy_running, agy_launched);
-            let snapshot = monitor.poll(&codex_root, &antigravity_root, now_ms);
+            monitor.set_app_state("claude", claude_running, claude_launched);
+            let snap = monitor.poll(&codex_root, &antigravity_root, &claude_root, now_ms);
             let alerts = if notify_cache_expiry {
                 monitor.poll_agy_cache_expiry(&antigravity_root, now_ms)
             } else {
                 Vec::new()
             };
-            (snapshot, alerts)
+            (snap, alerts)
         };
         if !cache_alerts.is_empty() {
             deliver_windows_cache_expiry_alerts(&worker, &cache_alerts, now_ms);
         }
-        snapshot
+        (snap, agy_running, claude_running)
     })
     .await;
-    let Ok(snapshot) = polled else {
+    let Ok((snapshot, agy_running, claude_running)) = polled else {
         return state.dashboard.lock().await.desktop_tasks.clone();
     };
-    let changed = {
+    let (changed, completed_platforms) = {
         let mut dashboard = state.dashboard.lock().await;
+        let mut completed = Vec::new();
+        if show_antigravity
+            && has_completed_desktop_task(
+                &dashboard.desktop_tasks,
+                &snapshot,
+                "antigravity",
+                agy_running,
+            )
+        {
+            completed.push("antigravity");
+        }
+        if show_codex
+            && has_completed_desktop_task(&dashboard.desktop_tasks, &snapshot, "codex", true)
+        {
+            completed.push("codex");
+        }
+        if show_claude
+            && has_completed_desktop_task(
+                &dashboard.desktop_tasks,
+                &snapshot,
+                "claude",
+                claude_running,
+            )
+        {
+            completed.push("claude");
+        }
         let changed = dashboard.desktop_tasks.assistant != snapshot.assistant
             || dashboard.desktop_tasks.assistant_tasks != snapshot.assistant_tasks
             || dashboard.desktop_tasks.running != snapshot.running
@@ -633,10 +1214,16 @@ async fn poll_desktop_tasks_now(app: &tauri::AppHandle) -> DesktopTaskSnapshot {
             || dashboard.desktop_tasks.unread != snapshot.unread
             || dashboard.desktop_tasks.recent != snapshot.recent;
         dashboard.desktop_tasks = snapshot.clone();
-        changed
+        if changed {
+            state.taskbar.update(&dashboard);
+        }
+        (changed, completed)
     };
     if changed {
         let _ = app.emit("desktop-tasks-updated", &snapshot);
+    }
+    if !completed_platforms.is_empty() {
+        schedule_task_completed_refresh(app, &completed_platforms);
     }
     snapshot
 }
@@ -794,44 +1381,228 @@ async fn mark_all_tasks_read(app: tauri::AppHandle) -> DesktopTaskSnapshot {
 
 #[tauri::command]
 async fn toggle_companion(app: tauri::AppHandle) -> Result<bool, String> {
+    let state = state(&app);
+    let mode = state.dashboard.lock().await.settings.companion_mode.clone();
+    if mode == "taskbar" {
+        if !state.pinned.load(Ordering::Relaxed) {
+            if let Some(main_win) = app.get_webview_window("main") {
+                if main_win.is_visible().unwrap_or(false) {
+                    let _ = main_win.hide();
+                }
+            }
+        }
+        let next_open = !state.companion_flyout_open.load(Ordering::Acquire);
+        state.companion_toast_seq.fetch_add(1, Ordering::AcqRel);
+        state
+            .companion_flyout_open
+            .store(next_open, Ordering::Release);
+        diagnostics::record(
+            "companion-flyout-toggle",
+            serde_json::json!({"open": next_open, "source": "command"}),
+        );
+        if !next_open {
+            let _ = app.emit(
+                "companion-flyout-state",
+                serde_json::json!({"open": false, "mode": "taskbar"}),
+            );
+            if let Some(window) = app.get_webview_window("companion") {
+                companion::hide_companion_window(&window);
+            }
+            return Ok(false);
+        }
+        let need_enable = {
+            let mut dashboard = state.dashboard.lock().await;
+            if !dashboard.settings.show_companion {
+                dashboard.settings.show_companion = true;
+                let _ = settings::save(&state.dir, &dashboard.settings);
+                true
+            } else {
+                false
+            }
+        };
+        if need_enable {
+            publish(&app, &state).await;
+        }
+        let existed = app.get_webview_window("companion").is_some();
+        let window = companion::ensure_companion_ready_hidden(&app).await?;
+        let _ = window.set_ignore_cursor_events(false);
+        let _ = companion::position_companion_at_taskbar(&app, &window, None);
+        let _ = app.emit(
+            "companion-flyout-state",
+            serde_json::json!({"open": true, "mode": "taskbar"}),
+        );
+        let _ = window.show();
+        let _ = window.set_focus();
+        if !existed {
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(180)).await;
+                if crate::state(&handle)
+                    .companion_flyout_open
+                    .load(Ordering::Acquire)
+                {
+                    let _ = handle.emit(
+                        "companion-flyout-state",
+                        serde_json::json!({"open": true, "mode": "taskbar"}),
+                    );
+                }
+            });
+        }
+        return Ok(true);
+    }
     let visible = app
         .get_webview_window("companion")
         .and_then(|w| w.is_visible().ok())
         .unwrap_or(false);
     let next = !visible;
     companion::ensure_companion_window(&app, next, true).await?;
-    let state = state(&app);
-    let mut dashboard = state.dashboard.lock().await;
-    dashboard.settings.show_companion = next;
-    let _ = settings::save(&state.dir, &dashboard.settings);
+    {
+        let mut dashboard = state.dashboard.lock().await;
+        dashboard.settings.show_companion = next;
+        let _ = settings::save(&state.dir, &dashboard.settings);
+    }
+    publish(&app, &state).await;
     Ok(next)
 }
 
-/// Resizes the companion window while keeping its bottom-right corner in place.
+/// Resizes the companion window anchored to taskbar capsule (taskbar mode) or bottom-right (floating mode).
 #[tauri::command]
 fn companion_resize(app: tauri::AppHandle, width: f64, height: f64) -> Result<(), String> {
     let window = app.get_webview_window("companion").ok_or("悬浮窗不可用。")?;
-    companion::resize_companion_anchored(&app, &window, width, height)
+    if state(&app).companion_taskbar_mode.load(Ordering::Acquire) {
+        companion::resize_companion_taskbar(&app, &window, width, height, None)
+    } else {
+        companion::resize_companion_anchored(&app, &window, width, height)
+    }
+}
+
+#[tauri::command]
+fn companion_show_toast(app: tauri::AppHandle, width: f64, height: f64) -> Result<(), String> {
+    let app_state = state(&app);
+    if !app_state.companion_taskbar_mode.load(Ordering::Acquire)
+        || app_state.companion_flyout_open.load(Ordering::Acquire)
+    {
+        return Ok(());
+    }
+    let window = app.get_webview_window("companion").ok_or("悬浮窗不可用。")?;
+    let seq = app_state.companion_toast_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    companion::resize_companion_taskbar(&app, &window, width, height, None)?;
+    let _ = window.set_ignore_cursor_events(false);
+    // Queue native ShowWindow after tao processes SetIgnoreCursorEvents(false),
+    // otherwise tao's apply_diff re-hides the window when its cached VISIBLE flag is false.
+    let show_app = app.clone();
+    let show_win = window.clone();
+    let _ = app.run_on_main_thread(move || {
+        let s = state(&show_app);
+        if s.exiting.load(Ordering::Acquire)
+            || !s.companion_taskbar_mode.load(Ordering::Acquire)
+            || s.companion_flyout_open.load(Ordering::Acquire)
+            || s.companion_toast_seq.load(Ordering::Acquire) != seq
+        {
+            return;
+        }
+        #[cfg(windows)]
+        if let Ok(hwnd) = show_win.hwnd() {
+            companion::show_window_no_activate(hwnd.0 as isize);
+        } else {
+            let _ = show_win.show();
+        }
+        #[cfg(not(windows))]
+        let _ = show_win.show();
+    });
+    // Guard against WebView2 throttling the JS hide timer in hidden/fullscreen states.
+    let watchdog_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(5500)).await;
+        let s = state(&watchdog_app);
+        if s.exiting.load(Ordering::Acquire)
+            || !s.companion_taskbar_mode.load(Ordering::Acquire)
+            || s.companion_flyout_open.load(Ordering::Acquire)
+            || s.companion_toast_seq.load(Ordering::Acquire) != seq
+        {
+            return;
+        }
+        if let Some(win) = watchdog_app.get_webview_window("companion") {
+            companion::hide_companion_window(&win);
+            diagnostics::record(
+                "companion-toast-auto-hidden",
+                serde_json::json!({"seq": seq, "reason": "watchdog"}),
+            );
+        }
+    });
+    diagnostics::record(
+        "companion-toast-shown",
+        serde_json::json!({"width": width, "height": height, "seq": seq}),
+    );
+    Ok(())
+}
+
+#[tauri::command]
+fn companion_close_flyout(app: tauri::AppHandle) -> Result<(), String> {
+    let s = state(&app);
+    let seq = s.companion_toast_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    let was_open = s.companion_flyout_open.swap(false, Ordering::AcqRel);
+    if s.companion_taskbar_mode.load(Ordering::Acquire) {
+        if was_open {
+            let _ = app.emit(
+                "companion-flyout-state",
+                serde_json::json!({"open": false, "mode": "taskbar"}),
+            );
+        }
+        if let Some(window) = app.get_webview_window("companion") {
+            companion::hide_companion_window(&window);
+            diagnostics::record(
+                "companion-hidden",
+                serde_json::json!({"reason": "close-flyout", "wasOpen": was_open, "seq": seq}),
+            );
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
 fn companion_begin_drag(app: tauri::AppHandle) {
+    if state(&app).companion_taskbar_mode.load(Ordering::Acquire) {
+        return;
+    }
     companion::watch_companion_drag(app);
 }
 
 #[tauri::command]
 fn companion_save_anchor(app: tauri::AppHandle) -> Result<(), String> {
+    if state(&app).companion_taskbar_mode.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let window = app.get_webview_window("companion").ok_or("悬浮窗不可用。")?;
     companion::save_current_anchor(&app, &window)
 }
 
 #[tauri::command]
 async fn set_companion_visible(app: tauri::AppHandle, visible: bool) -> Result<(), String> {
-    companion::ensure_companion_window(&app, visible, false).await?;
     let state = state(&app);
-    let mut dashboard = state.dashboard.lock().await;
-    dashboard.settings.show_companion = visible;
-    let _ = settings::save(&state.dir, &dashboard.settings);
+    let mode = {
+        let mut dashboard = state.dashboard.lock().await;
+        dashboard.settings.show_companion = visible;
+        let _ = settings::save(&state.dir, &dashboard.settings);
+        dashboard.settings.companion_mode.clone()
+    };
+    if mode == "taskbar" {
+        state.companion_toast_seq.fetch_add(1, Ordering::AcqRel);
+        state.companion_flyout_open.store(false, Ordering::Release);
+        let _ = app.emit(
+            "companion-flyout-state",
+            serde_json::json!({"open": false, "mode": "taskbar"}),
+        );
+        if visible {
+            let window = companion::ensure_companion_ready_hidden(&app).await?;
+            companion::hide_companion_window(&window);
+        } else if let Some(window) = app.get_webview_window("companion") {
+            companion::hide_companion_window(&window);
+        }
+    } else {
+        companion::ensure_companion_window(&app, visible, false).await?;
+    }
+    publish(&app, &state).await;
     Ok(())
 }
 
@@ -842,6 +1613,9 @@ fn get_companion_fullscreen() -> bool {
 
 #[tauri::command]
 fn companion_set_passthrough(app: tauri::AppHandle, passthrough: bool, raise: bool) -> Result<(), String> {
+    if state(&app).companion_taskbar_mode.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let window = app.get_webview_window("companion").ok_or("悬浮窗不可用。")?;
     let _ = window.set_ignore_cursor_events(passthrough);
     #[cfg(windows)]
@@ -887,9 +1661,10 @@ fn main() {
             tauri::generate_handler![
                 get_dashboard, refresh_dashboard, save_settings, set_pinned,
                 request_detail, copy_text, open_session, open_workbench, workbench_list, workbench_show,
-                get_taskbar_status, get_active_platform, set_active_platform, set_sync_scope,
+                get_taskbar_status, get_active_platform, set_active_platform, set_sync_scope, set_platform_sync_scope,
                 get_desktop_tasks, open_desktop_task, mark_task_read, mark_all_tasks_read,
                 toggle_companion, set_companion_visible, companion_resize,
+                companion_show_toast, companion_close_flyout,
                 companion_begin_drag, companion_save_anchor,
                 get_companion_fullscreen, companion_set_passthrough
                 $(,$extra)*
@@ -936,13 +1711,61 @@ fn main() {
                 PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                     .join("binaries/tokenbar-helper-x86_64-pc-windows-msvc.exe")
             };
-            let quotas = std::fs::read(dir.join("quota-cache.json"))
+            let profiles_existed_at_boot = dir.join(quota::ANTIGRAVITY_PROFILES_FILE).is_file();
+            let mut quotas: quota::Quotas = std::fs::read(dir.join("quota-cache.json"))
                 .ok()
                 .and_then(|b| serde_json::from_slice(&b).ok())
                 .unwrap_or_default();
+            let mut initial_agy_accounts = quota::load_antigravity_accounts(&dir);
+            if settings.show_antigravity {
+                if let Some((acct_id, acct_label)) = quota::read_antigravity_account_from_files() {
+                    let boot_now = chrono::Utc::now().timestamp_millis();
+                    let _ = quota::reconcile_antigravity_account_from_files(
+                        &dir,
+                        &mut initial_agy_accounts,
+                        &mut quotas,
+                        acct_id,
+                        acct_label,
+                        boot_now,
+                    );
+                    if !profiles_existed_at_boot
+                        && !initial_agy_accounts.is_empty()
+                        && settings
+                            .platform_sync_scopes
+                            .get("antigravity")
+                            .map(String::as_str)
+                            == Some("local")
+                    {
+                        settings
+                            .platform_sync_scopes
+                            .insert("antigravity".into(), "account".into());
+                        let _ = settings::save(&dir, &settings);
+                    }
+                }
+            }
+            if let Some(active_entry) = initial_agy_accounts.iter().find(|entry| entry.is_active) {
+                let current_matches = quotas
+                    .get("antigravity")
+                    .and_then(|q| q.account_id.as_deref())
+                    == Some(active_entry.account_id.as_str());
+                if !current_matches {
+                    if let Some(mut cached_quota) = active_entry.quota.clone() {
+                        cached_quota.account_id = Some(active_entry.account_id.clone());
+                        cached_quota.account_label = Some(active_entry.account_label.clone());
+                        quotas.insert("antigravity".to_owned(), cached_quota);
+                    }
+                }
+            }
+            let last_samples = ["codex", "claude", "grok", "antigravity"]
+                .into_iter()
+                .filter_map(|name| Some((name, quotas.get(name)?.updated_at_ms)))
+                .collect();
             let cached_remotes = sync_state::cached_remotes(&dir, &settings);
             let sync_status = if !settings.sync_enabled { "未启用" } else if cached_remotes.is_empty() { "等待同步" } else { "已载入上次同步记录" }.to_string();
             let show_companion_initial = settings.show_companion;
+            let companion_taskbar_initial = settings.companion_mode == "taskbar";
+            let initial_theme = settings.theme.clone();
+            let initial_platform = settings.first_enabled_platform().unwrap_or("codex").to_string();
             let initial_monitor = DesktopTaskMonitor::new(Some(dir.join("desktop-task-tracker.json")));
             let initial_tasks = DesktopTaskSnapshot::default();
             app.manage(Arc::new(AppState {
@@ -957,21 +1780,26 @@ fn main() {
                     desktop_tasks: initial_tasks,
                     sync_status,
                 }),
-                refresh_lock: Mutex::new(()),
+                antigravity_accounts: Mutex::new(initial_agy_accounts),
+                refresh_lock: Mutex::new(last_samples),
                 timer_changed: Notify::new(),
                 receiver: Mutex::new(None),
                 pinned: AtomicBool::new(false),
+                companion_flyout_open: AtomicBool::new(false),
+                companion_taskbar_mode: AtomicBool::new(companion_taskbar_initial),
+                companion_toast_seq: AtomicU64::new(0),
+                task_refresh_scheduled: AtomicBool::new(false),
                 exiting: AtomicBool::new(false),
                 panel_creation: Mutex::new(()),
                 taskbar: taskbar::Controller::new(),
-                panel_platform: std::sync::Mutex::new("codex".into()),
+                panel_platform: std::sync::Mutex::new(initial_platform),
                 task_monitor: std::sync::Mutex::new(initial_monitor),
                 dir,
                 helper,
             }));
             state(app.handle()).taskbar.start(app.handle().clone());
             let open = MenuItem::with_id(app, "open", "打开 TokenBar", true, None::<&str>)?;
-            let companion_item = MenuItem::with_id(app, "companion", "切换任务悬浮窗", true, None::<&str>)?;
+            let companion_item = MenuItem::with_id(app, "companion", "切换任务面板", true, None::<&str>)?;
             let refresh_item = MenuItem::with_id(app, "refresh", "刷新", true, None::<&str>)?;
             let settings_item = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出 TokenBar", true, None::<&str>)?;
@@ -990,7 +1818,10 @@ fn main() {
                         });
                     }
                     "refresh" => {
-                        tauri::async_runtime::spawn(refresh(app.clone()));
+                        tauri::async_runtime::spawn(refresh(
+                            app.clone(),
+                            quota::RefreshTrigger::Manual,
+                        ));
                     }
                     "settings" => {
                         show(app);
@@ -1025,9 +1856,14 @@ fn main() {
             if show_companion_initial {
                 let comp_app = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    let _ = companion::ensure_companion_window(&comp_app, true, false).await;
+                    if companion_taskbar_initial {
+                        let _ = companion::ensure_companion_ready_hidden(&comp_app).await;
+                    } else {
+                        let _ = companion::ensure_companion_window(&comp_app, true, false).await;
+                    }
                 });
             }
+            lifecycle::sync_window_themes(app.handle(), &initial_theme);
             if let Some(window) = app.get_webview_window("workbench") {
                 let hide = window.clone();
                 window.on_window_event(move |event| {
@@ -1037,7 +1873,8 @@ fn main() {
                     }
                 });
             }
-            if std::env::args().any(|a| a == "--background") {
+            let started_in_background = std::env::args().any(|a| a == "--background");
+            if started_in_background {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
                 }
@@ -1046,6 +1883,7 @@ fn main() {
             let tasks_app = handle.clone();
             companion::start_foreground_hook();
             tauri::async_runtime::spawn(async move {
+                let _ = poll_desktop_tasks_now(&tasks_app).await;
                 let mut ticks: u32 = 0;
                 let mut last_fullscreen = companion::is_foreground_fullscreen();
                 loop {
@@ -1062,6 +1900,28 @@ fn main() {
                     ticks = ticks.wrapping_add(1);
                     if ticks % 3 == 0 {
                         let _ = poll_desktop_tasks_now(&tasks_app).await;
+                    }
+                    if ticks % 12 == 0 {
+                        let show_agy = state.dashboard.lock().await.settings.show_antigravity;
+                        if show_agy {
+                            if let Some((file_acct_id, _)) =
+                                quota::read_antigravity_account_from_files()
+                            {
+                                let active_matches = state
+                                    .antigravity_accounts
+                                    .lock()
+                                    .await
+                                    .iter()
+                                    .find(|e| e.is_active)
+                                    .is_some_and(|e| e.account_id == file_acct_id);
+                                if !active_matches {
+                                    let switch_app = tasks_app.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        handle_antigravity_file_account_switch(switch_app).await;
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
             });
@@ -1081,7 +1941,12 @@ fn main() {
                 }
             });
             tauri::async_runtime::spawn(async move {
-                refresh(handle.clone()).await;
+                let initial_trigger = if started_in_background {
+                    quota::RefreshTrigger::Timer
+                } else {
+                    quota::RefreshTrigger::PanelOpened
+                };
+                refresh(handle.clone(), initial_trigger).await;
                 loop {
                     let app_state = state(&handle);
                     let seconds = app_state
@@ -1095,7 +1960,7 @@ fn main() {
                         _ = tokio::time::sleep(Duration::from_secs(seconds)) => {},
                         _ = app_state.timer_changed.notified() => continue,
                     }
-                    refresh(handle.clone()).await;
+                    refresh(handle.clone(), quota::RefreshTrigger::Timer).await;
                 }
             });
             Ok(())
@@ -1103,8 +1968,20 @@ fn main() {
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
-                let _ = window.hide();
-                diagnostics::record("panel-close-hidden", serde_json::json!({}));
+                if window.label() == "companion" {
+                    if let Some(s) = window.app_handle().try_state::<Arc<AppState>>() {
+                        s.companion_toast_seq.fetch_add(1, Ordering::AcqRel);
+                        s.companion_flyout_open.store(false, Ordering::Release);
+                    }
+                    if let Some(comp) = window.app_handle().get_webview_window("companion") {
+                        companion::hide_companion_window(&comp);
+                    } else {
+                        let _ = window.hide();
+                    }
+                } else {
+                    let _ = window.hide();
+                }
+                diagnostics::record("panel-close-hidden", serde_json::json!({"label": window.label()}));
             }
             tauri::WindowEvent::Destroyed if window.label() == "main" => {
                 diagnostics::record("panel-destroyed", serde_json::json!({"label":window.label()}));
@@ -1116,6 +1993,26 @@ fn main() {
                 if let Some(s) = window.app_handle().try_state::<Arc<AppState>>() {
                     if !s.pinned.load(Ordering::Relaxed) && !s.taskbar.pointer_pressed() {
                         let _ = window.hide();
+                    }
+                }
+            }
+            tauri::WindowEvent::Focused(false) if window.label() == "companion" => {
+                if let Some(s) = window.app_handle().try_state::<Arc<AppState>>() {
+                    if s.companion_taskbar_mode.load(Ordering::Acquire)
+                        && s.companion_flyout_open.load(Ordering::Acquire)
+                        && !s.taskbar.pointer_pressed()
+                    {
+                        s.companion_toast_seq.fetch_add(1, Ordering::AcqRel);
+                        s.companion_flyout_open.store(false, Ordering::Release);
+                        let _ = window.app_handle().emit(
+                            "companion-flyout-state",
+                            serde_json::json!({"open": false, "mode": "taskbar"}),
+                        );
+                        if let Some(comp) = window.app_handle().get_webview_window("companion") {
+                            companion::hide_companion_window(&comp);
+                        } else {
+                            let _ = window.hide();
+                        }
                     }
                 }
             }

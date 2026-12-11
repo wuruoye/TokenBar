@@ -138,13 +138,149 @@ pub fn desktop_session_titles(home_dir: Option<&str>) -> HashMap<String, String>
     }).collect()
 }
 
+/// Lists existing Claude Desktop support directories (containing
+/// `claude-code-sessions`, `Local Storage/leveldb`, `logs/main.log`).
+pub fn claude_desktop_support_roots(home_dir: Option<&str>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let home = home_dir
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from));
+
+    if home_dir.is_none() {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            candidates.push(local_app_data.join("Claude-3p"));
+            candidates.push(local_app_data.join("Claude"));
+            let packages = local_app_data.join("Packages");
+            if let Ok(entries) = fs::read_dir(&packages) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if name_str.starts_with("Claude_") {
+                        candidates.push(entry.path().join("LocalCache/Roaming/Claude"));
+                    }
+                }
+            }
+        }
+        if let Some(app_data) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            candidates.push(app_data.join("Claude"));
+        }
+    }
+
+    if let Some(home) = home {
+        candidates.push(home.join("AppData/Local/Claude-3p"));
+        candidates.push(home.join("AppData/Roaming/Claude"));
+        candidates.push(home.join("AppData/Local/Claude"));
+        candidates.push(home.join("Library/Application Support/Claude"));
+        candidates.push(home.join("Library/Application Support/Claude-3p"));
+        candidates.push(home.join(".config/Claude"));
+    }
+
+    let mut seen = HashSet::new();
+    candidates
+        .into_iter()
+        .filter(|dir| dir.is_dir() && seen.insert(dir.clone()))
+        .collect()
+}
+
+/// Picks the most recently active Claude Desktop support root among `roots`.
+pub fn pick_active_claude_support_dir(roots: &[PathBuf]) -> Option<PathBuf> {
+    fn dir_activity_score(root: &Path) -> u128 {
+        let mut best: u128 = 0;
+        let bump = |path: &Path, best: &mut u128| {
+            if let Ok(meta) = fs::metadata(path) {
+                if let Ok(modified) = meta.modified() {
+                    if let Ok(dur) = modified.duration_since(UNIX_EPOCH) {
+                        *best = (*best).max(dur.as_millis());
+                    }
+                }
+            }
+        };
+        bump(&root.join("logs/main.log"), &mut best);
+        bump(&root.join("claude-code-sessions"), &mut best);
+        let leveldb = root.join("Local Storage/leveldb");
+        bump(&leveldb, &mut best);
+        if let Ok(entries) = fs::read_dir(&leveldb) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("log") {
+                    bump(&p, &mut best);
+                }
+            }
+        }
+        best
+    }
+
+    roots
+        .iter()
+        .max_by_key(|root| dir_activity_score(root))
+        .cloned()
+}
+
+/// Resolves a CLI session UUID or Desktop `local_...` ID to its Desktop `local_...` session ID.
+pub fn resolve_claude_desktop_session_id(session_or_cli_id: &str, home_dir: Option<&str>) -> Option<String> {
+    let target = session_or_cli_id.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let mut best: Option<(u128, String)> = None;
+    for root in claude_desktop_support_roots(home_dir) {
+        let mut pending = vec![root.join("claude-code-sessions")];
+        while let Some(directory) = pending.pop() {
+            let Ok(entries) = fs::read_dir(directory) else { continue };
+            for entry in entries.filter_map(Result::ok) {
+                let Ok(kind) = entry.file_type() else { continue };
+                let path = entry.path();
+                if kind.is_dir() {
+                    pending.push(path);
+                    continue;
+                }
+                if !kind.is_file() || path.extension().and_then(|v| v.to_str()) != Some("json") {
+                    continue;
+                }
+                let Some(record) = fs::read(&path)
+                    .ok()
+                    .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
+                else {
+                    continue;
+                };
+                let Some(sess_id) = record
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .filter(|id| id.starts_with("local_"))
+                else {
+                    continue;
+                };
+                let matches = sess_id == target
+                    || record.get("cliSessionId").and_then(Value::as_str) == Some(target)
+                    || record
+                        .get("priorCliSessionIds")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(target)));
+                if !matches {
+                    continue;
+                }
+                let modified = fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                if best.as_ref().is_none_or(|(prev, _)| modified >= *prev) {
+                    best = Some((modified, sess_id.to_string()));
+                }
+            }
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
 /// Reads Claude Desktop's index records for local Code sessions.
 fn desktop_session_records(home_dir: Option<&str>) -> Vec<Value> {
-    let Some(home) = home_dir.map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from)) else {
-        return Vec::new();
-    };
-    let mut pending = vec![home.join("Library/Application Support/Claude/claude-code-sessions")];
+    let mut pending: Vec<PathBuf> = claude_desktop_support_roots(home_dir)
+        .into_iter()
+        .map(|root| root.join("claude-code-sessions"))
+        .collect();
     let mut records = Vec::new();
     while let Some(directory) = pending.pop() {
         let Ok(entries) = fs::read_dir(directory) else { continue };

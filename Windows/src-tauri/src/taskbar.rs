@@ -29,17 +29,39 @@ impl Rect {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SegmentKind {
+    Tasks,
+    Platform(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Segment {
-    pub platform: String,
-    pub title: String,
-    pub today: String,
-    pub quota: String,
+    pub kind: SegmentKind,
+    pub line1: String,
+    pub line2: String,
+    pub accessible: String,
+    pub dot_rgb: (u8, u8, u8),
+    pub highlight: Option<(u8, u8, u8)>,
     pub stale: bool,
 }
+
+pub fn segment_gap(dpi: u32) -> i32 {
+    ((6 * dpi as i64) / 96).max(4) as i32
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Position {
+    #[default]
+    LeftInner,
+    Left,
+    Right,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Model {
     enabled: bool,
-    left: bool,
+    companion_taskbar: bool,
+    position: Position,
     segments: Vec<Segment>,
 }
 #[derive(Clone, Debug, Default, Serialize)]
@@ -58,6 +80,7 @@ struct Shared {
     manager: AtomicUsize,
     layout: RwLock<Option<Layout>>,
     paint_mask: AtomicUsize,
+    tasks_rect: RwLock<Option<Rect>>,
 }
 #[derive(Clone)]
 struct Layout {
@@ -75,7 +98,11 @@ impl Controller {
             manager: AtomicUsize::new(0),
             layout: RwLock::new(None),
             paint_mask: AtomicUsize::new(0),
+            tasks_rect: RwLock::new(None),
         }))
+    }
+    pub fn tasks_anchor_rect(&self) -> Option<Rect> {
+        *self.0.tasks_rect.read().unwrap_or_else(|e| e.into_inner())
     }
     pub fn start(&self, app: tauri::AppHandle) {
         #[cfg(windows)]
@@ -127,45 +154,137 @@ fn compact(value: i64) -> String {
         v => v.max(0).to_string(),
     }
 }
+fn is_awaiting_reply(task: &tokenbar_helper::desktop_tasks::DesktopUnreadTask) -> bool {
+    task.last_reply_preview
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|text| text.ends_with('?') || text.ends_with('？'))
+}
+
+fn tasks_segment(dashboard: &Dashboard) -> Option<Segment> {
+    let tasks = &dashboard.desktop_tasks;
+    let running_count = tasks.running.len() + tasks.background.len();
+    let unread_count = tasks.unread.len();
+    if running_count == 0 && unread_count == 0 {
+        return None;
+    }
+    let waiting_count = tasks.unread.iter().filter(|t| is_awaiting_reply(t)).count();
+    let (line1, line2, dot_rgb, highlight) = if unread_count > 0 {
+        let color = if waiting_count > 0 {
+            (245, 158, 11)
+        } else {
+            (242, 120, 92)
+        };
+        let l1 = if waiting_count > 0 {
+            format!("待回答 {waiting_count}")
+        } else {
+            format!("已完成 {unread_count}")
+        };
+        let l2 = if running_count > 0 {
+            format!("{running_count} 运行中")
+        } else if unread_count == 1 {
+            "点击直达会话".into()
+        } else {
+            "点击查看".into()
+        };
+        (l1, l2, color, Some(color))
+    } else {
+        (
+            format!("任务 {running_count} 运行"),
+            if running_count == 1 {
+                "点击直达会话".into()
+            } else {
+                "点击查看进度".into()
+            },
+            (52, 211, 153),
+            None,
+        )
+    };
+    let accessible = format!("桌面任务：{line1}，{line2}；点击打开任务面板");
+    Some(Segment {
+        kind: SegmentKind::Tasks,
+        line1,
+        line2,
+        accessible,
+        dot_rgb,
+        highlight,
+        stale: false,
+    })
+}
+
 fn model(dashboard: &Dashboard) -> Model {
     let settings = &dashboard.settings;
+    let companion_taskbar = settings.show_companion && settings.companion_mode == "taskbar";
+    let mut segments = Vec::new();
+    if companion_taskbar {
+        if let Some(seg) = tasks_segment(dashboard) {
+            segments.push(seg);
+        }
+    }
     let platforms = [
-        ("codex", "Codex"),
-        ("claude", "Claude"),
-        ("grok", "Grok"),
-        ("antigravity", "Antigravity"),
+        ("codex", "Codex", "Codex", (52, 211, 153)),
+        ("claude", "Claude", "Claude", (240, 148, 117)),
+        ("grok", "Grok", "Grok", (96, 165, 250)),
+        ("antigravity", "AGY", "Antigravity", (163, 150, 255)),
     ];
-    let segments = platforms
-        .into_iter()
-        .filter(|(platform, _)| {
-            if settings.taskbar_platform != "all" {
-                return *platform == settings.taskbar_platform;
-            }
-            *platform == "codex"
-                || (*platform == "claude" && settings.show_claude)
-                || (*platform == "grok" && settings.show_grok)
-                || (*platform == "antigravity" && settings.show_antigravity)
-        })
-        .map(|(platform, title)| {
-            let today = crate::sync::displayed_today(dashboard, platform).map(compact).unwrap_or_else(|| "—".into());
-            let quota = dashboard.quotas.get(platform);
-            let weekly = quota
-                .and_then(|q| q.weekly.as_ref())
-                .map(|w| format!("{:.0}%", (100.0 - w.used_percent).clamp(0.0, 100.0).round()))
-                .unwrap_or_else(|| "—".into());
-            Segment {
-                platform: platform.into(),
-                title: title.into(),
-                today,
-                quota: weekly,
-                stale: (dashboard.error.is_some() && dashboard.snapshot.is_some())
-                    || quota.is_some_and(|q| q.error.is_some() && q.weekly.is_some()),
-            }
-        })
-        .collect();
+    segments.extend(
+        platforms
+            .into_iter()
+            .filter(|(platform, _, _, _)| {
+                if settings.taskbar_platform != "all" {
+                    return *platform == settings.taskbar_platform
+                        && settings.is_platform_enabled(platform);
+                }
+                settings.is_platform_enabled(platform)
+            })
+            .map(|(platform, short, full, dot_rgb)| {
+                let assistant_for_platform = dashboard
+                    .desktop_tasks
+                    .assistant
+                    .as_ref()
+                    .filter(|a| a.platform == platform);
+                let dot_rgb = match assistant_for_platform {
+                    Some(a) if a.is_running => (52, 211, 153),
+                    _ => dot_rgb,
+                };
+                let today = crate::sync::displayed_today(dashboard, platform)
+                    .map(compact)
+                    .unwrap_or_else(|| "—".into());
+                let quota = dashboard.quotas.get(platform);
+                let weekly = quota
+                    .and_then(|q| q.weekly.as_ref())
+                    .map(|w| format!("{:.0}%", (100.0 - w.used_percent).clamp(0.0, 100.0).round()))
+                    .unwrap_or_else(|| "—".into());
+                let stale = (dashboard.error.is_some() && dashboard.snapshot.is_some())
+                    || quota.is_some_and(|q| q.error.is_some() && q.weekly.is_some());
+                let action_hint = match assistant_for_platform {
+                    Some(a) => format!("左键打开{}，右键展开用量面板", a.title),
+                    None => "点击展开".into(),
+                };
+                let accessible = format!(
+                    "{full} 今日 {today} tokens，周额度剩余 {weekly}{}；{action_hint}",
+                    if stale { "（上次结果）" } else { "" }
+                );
+                Segment {
+                    kind: SegmentKind::Platform(platform.into()),
+                    line1: format!("{short} {today}"),
+                    line2: format!("周余 {weekly}"),
+                    accessible,
+                    dot_rgb,
+                    highlight: None,
+                    stale,
+                }
+            }),
+    );
+    let position = match settings.taskbar_position.as_str() {
+        "left" => Position::Left,
+        "right" => Position::Right,
+        _ => Position::LeftInner,
+    };
     Model {
         enabled: settings.taskbar_enabled,
-        left: settings.taskbar_position == "left",
+        companion_taskbar,
+        position,
         segments,
     }
 }
@@ -177,7 +296,9 @@ fn free_slot(
     occupied: &[(i32, i32)],
     desired: i32,
     minimum: i32,
-    left: bool,
+    position: Position,
+    inner_margin: i32,
+    left_aligned_threshold: i32,
 ) -> Option<(i32, i32)> {
     if desired <= 0 || minimum <= 0 || end <= start {
         return None;
@@ -199,7 +320,8 @@ fn free_slot(
     if cursor < end {
         gaps.push((cursor, end));
     }
-    if !left {
+    let total_gaps = gaps.len();
+    if matches!(position, Position::Right) {
         gaps.reverse();
     }
     let gap = gaps.iter().find(|(a, b)| b - a >= desired).or_else(|| {
@@ -208,7 +330,18 @@ fn free_slot(
             .max_by_key(|(a, b)| b - a)
     })?;
     let width = desired.min(gap.1 - gap.0);
-    Some((if left { gap.0 } else { gap.1 - width }, width))
+    let offset = match position {
+        Position::Left => gap.0,
+        Position::Right => gap.1 - width,
+        Position::LeftInner => {
+            if total_gaps == 1 && gap.0 > start + left_aligned_threshold {
+                gap.0
+            } else {
+                (gap.1 - inner_margin - width).max(gap.0)
+            }
+        }
+    };
+    Some((offset, width))
 }
 
 pub fn panel_position(anchor: Rect, work: Rect, width: i32, height: i32) -> (i32, i32) {
@@ -281,7 +414,10 @@ mod native {
         Graphics::Gdi::*,
         System::{LibraryLoader::GetModuleHandleW, Registry::*},
         UI::{
-            HiDpi::{GetDpiForWindow, GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext},
+            HiDpi::{
+                GetDpiForMonitor, GetDpiForWindow, SetThreadDpiAwarenessContext,
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
+            },
             Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
             WindowsAndMessaging::*,
         },
@@ -303,12 +439,31 @@ mod native {
         let mut value = zeroed();
         (GetWindowRect(hwnd, &mut value) != 0).then(|| rect(value))
     }
+    unsafe fn taskbar_dpi(taskbar: HWND) -> u32 {
+        let win_dpi = if taskbar.is_null() {
+            0
+        } else {
+            GetDpiForWindow(taskbar)
+        };
+        let monitor = MonitorFromWindow(taskbar, MONITOR_DEFAULTTONEAREST);
+        let mut mx = 0u32;
+        let mut my = 0u32;
+        let mon_dpi = if !monitor.is_null()
+            && GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut mx, &mut my) == 0
+        {
+            mx
+        } else {
+            0
+        };
+        win_dpi.max(mon_dpi).max(96)
+    }
 
     pub fn start(controller: Controller, app: tauri::AppHandle) {
         let error_controller = controller.clone();
         if let Err(error) = std::thread::Builder::new()
             .name("tokenbar-taskbar".into())
             .spawn(move || unsafe {
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
                 let module = GetModuleHandleW(null());
                 let classes: [(&str, WNDPROC); 2] = [
                     ("TokenBarTaskbarManager", Some(manager_proc)),
@@ -334,6 +489,7 @@ mod native {
                     host_context: None,
                     last_model: Model::default(),
                     last_rect: None,
+                    last_dpi: 0,
                     light: true,
                 });
                 let pointer: *mut Native = &mut *context;
@@ -388,6 +544,7 @@ mod native {
         let _ = std::thread::Builder::new()
             .name("tokenbar-taskbar-layout".into())
             .spawn(move || unsafe {
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
                 if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
                     return;
                 }
@@ -397,7 +554,7 @@ mod native {
                     let parent = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
                     let layout = automation.as_ref().and_then(|automation| {
                         let bounds = window_rect(parent)?;
-                        let dpi = GetDpiForWindow(parent).max(96);
+                        let dpi = taskbar_dpi(parent);
                         let occupied =
                             Native::occupied(automation, parent, bounds, (5 * dpi / 96) as i32)?;
                         Some(Layout {
@@ -455,6 +612,7 @@ mod native {
         host_context: Option<Box<Host>>,
         last_model: Model,
         last_rect: Option<Rect>,
+        last_dpi: u32,
         light: bool,
     }
     struct Host {
@@ -518,8 +676,15 @@ mod native {
             self.host_context = None;
             self.host = null_mut();
             self.buttons.clear();
+            self.last_model = Model::default();
             self.last_rect = None;
             self.controller.0.paint_mask.store(0, Ordering::Release);
+            *self
+                .controller
+                .0
+                .tasks_rect
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = None;
         }
         unsafe fn occupied(
             automation: &IUIAutomation,
@@ -621,6 +786,18 @@ mod native {
                 });
                 return;
             }
+            if model.segments.is_empty() {
+                self.destroy_host();
+                self.controller.set_status(Status {
+                    message: if model.companion_taskbar {
+                        "当前无活跃桌面任务，且未启用平台显示。".into()
+                    } else {
+                        "未启用任何平台，可在设置中开启。".into()
+                    },
+                    ..Default::default()
+                });
+                return;
+            }
             let parent = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
             let Some(bounds) = window_rect(parent).filter(|r| r.width() > 0 && r.height() > 0)
             else {
@@ -631,8 +808,8 @@ mod native {
                 });
                 return;
             };
-            let dpi = GetDpiForWindow(parent).max(96);
-            let px = |value: i32| ((value as i64 * dpi as i64) / 96) as i32;
+            let dpi = taskbar_dpi(parent);
+            let px = |value: i32| ((value as i64 * dpi as i64 + 48) / 96) as i32;
             let vertical = bounds.height() > bounds.width();
             let layout = self
                 .controller
@@ -656,12 +833,13 @@ mod native {
             // waiting for the accessibility snapshot to catch up.
             occupied.extend(foreign_windows(parent, bounds, px(8)));
             let count = model.segments.len().max(1) as i32;
+            let gap = super::segment_gap(dpi);
             let widths: Vec<i32> = model
                 .segments
                 .iter()
                 .map(|s| crate::taskbar_render::label_width(s, dpi))
                 .collect();
-            let total_width = widths.iter().sum::<i32>() + px(7) * (count - 1);
+            let total_width = widths.iter().sum::<i32>() + gap * (count - 1);
             let intervals: Vec<_> = occupied
                 .iter()
                 .map(|r| {
@@ -676,8 +854,8 @@ mod native {
                 (
                     bounds.top + px(4),
                     bounds.bottom - px(4),
-                    px(32) * count,
-                    px(32) * count,
+                    px(36) * count,
+                    px(36) * count,
                 )
             } else {
                 (
@@ -687,8 +865,16 @@ mod native {
                     total_width,
                 )
             };
-            let Some((position, extent)) =
-                free_slot(start, end, &intervals, desired, minimum, model.left)
+            let Some((position, extent)) = free_slot(
+                start,
+                end,
+                &intervals,
+                desired,
+                minimum,
+                model.position,
+                px(4),
+                px(48),
+            )
             else {
                 self.destroy_host();
                 self.controller.set_status(Status {
@@ -706,18 +892,19 @@ mod native {
                     bottom: position + extent,
                 }
             } else {
-                let height = px(32).min(bounds.height());
+                let max_h = (bounds.height() - px(6)).max(px(30)).min(bounds.height());
+                let height = px(38).min(max_h);
+                let top = bounds.top + (bounds.height() - height) / 2;
                 Rect {
                     left: position,
                     right: position + extent,
-                    top: bounds.bottom - (bounds.height() + height) / 2,
-                    bottom: bounds.bottom - (bounds.height() - height) / 2,
+                    top,
+                    bottom: top + height,
                 }
             };
             if !self.own_host() || parent != self.parent {
                 self.destroy_host();
-                // Match Explorer's DPI context before creating a cross-process child.
-                SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(parent));
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
                 let mut context = Box::new(Host {
                     controller: self.controller.clone(),
                     app: self.app.clone(),
@@ -765,8 +952,8 @@ mod native {
                     .last_model
                     .segments
                     .iter()
-                    .map(|s| &s.platform)
-                    .ne(model.segments.iter().map(|s| &s.platform));
+                    .map(|s| &s.kind)
+                    .ne(model.segments.iter().map(|s| &s.kind));
             if rebuild {
                 self.controller.0.paint_mask.store(0, Ordering::Release);
                 for button in self.buttons.drain(..) {
@@ -823,6 +1010,7 @@ mod native {
                     },
             );
             let light = light_theme();
+            let mut found_tasks_rect = None;
             for (index, (button, segment)) in self.buttons.iter().zip(&model.segments).enumerate() {
                 let (x, y, w, h) = if vertical {
                     (
@@ -833,9 +1021,9 @@ mod native {
                     )
                 } else {
                     (
-                        widths[..index].iter().sum::<i32>() + px(7) * index as i32,
+                        widths[..index].iter().sum::<i32>() + gap * index as i32,
                         0,
-                        widths[index] + if index + 1 < widths.len() { px(7) } else { 0 },
+                        widths[index] + if index + 1 < widths.len() { gap } else { 0 },
                         area.height(),
                     )
                 };
@@ -848,22 +1036,16 @@ mod native {
                     h,
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 );
+                if matches!(segment.kind, SegmentKind::Tasks) {
+                    found_tasks_rect = window_rect(*button).map(|mut r| {
+                        if !vertical {
+                            r.right = (r.left + widths[index]).min(r.right);
+                        }
+                        r
+                    });
+                }
                 if rebuild || model != self.last_model {
-                    SetWindowTextW(
-                        *button,
-                        wide(&format!(
-                            "{} 今日 {} tokens，周额度剩余 {}{}；点击展开",
-                            segment.title,
-                            segment.today,
-                            segment.quota,
-                            if segment.stale {
-                                "（上次结果）"
-                            } else {
-                                ""
-                            }
-                        ))
-                        .as_ptr(),
-                    );
+                    SetWindowTextW(*button, wide(&segment.accessible).as_ptr());
                 }
                 if rebuild
                     || model != self.last_model
@@ -873,9 +1055,16 @@ mod native {
                     InvalidateRect(*button, null(), 0);
                 }
             }
+            *self
+                .controller
+                .0
+                .tasks_rect
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = found_tasks_rect;
             if rebuild
                 || model != self.last_model
                 || self.last_rect != Some(area)
+                || self.last_dpi != dpi
                 || self.light != light
                 || self.controller.0.paint_mask.load(Ordering::Acquire) != (1 << count) - 1
             {
@@ -894,6 +1083,7 @@ mod native {
                 );
             }
             self.light = light;
+            self.last_dpi = dpi;
             self.last_model = model;
             self.last_rect = Some(area);
             let painted = self.controller.0.paint_mask.load(Ordering::Acquire) & ((1 << count) - 1)
@@ -972,14 +1162,48 @@ mod native {
                         .clone();
                     if let Some(segment) = model.segments.get(index) {
                         if let Some(area) = window_rect(l as HWND) {
-                            let platform = segment.platform.clone();
+                            let kind = segment.kind.clone();
                             let app = host.app.clone();
-                            let _ = host.app.run_on_main_thread(move || {
-                                crate::toggle_panel(&app, &platform, area)
+                            let _ = host.app.run_on_main_thread(move || match kind {
+                                SegmentKind::Tasks => crate::toggle_taskbar_companion(&app, area),
+                                SegmentKind::Platform(platform) => {
+                                    crate::handle_taskbar_platform_click(&app, &platform, area)
+                                }
                             });
                         }
                     }
                     return 0;
+                }
+                WM_CONTEXTMENU => {
+                    let target = w as HWND;
+                    let ctrl_id = if target.is_null() {
+                        0
+                    } else {
+                        GetDlgCtrlID(target)
+                    };
+                    if ctrl_id >= 100 {
+                        let index = (ctrl_id - 100) as usize;
+                        let model = host
+                            .controller
+                            .0
+                            .model
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        if let Some(segment) = model.segments.get(index) {
+                            if let Some(area) = window_rect(target) {
+                                let kind = segment.kind.clone();
+                                let app = host.app.clone();
+                                let _ = host.app.run_on_main_thread(move || match kind {
+                                    SegmentKind::Tasks => crate::toggle_taskbar_companion(&app, area),
+                                    SegmentKind::Platform(platform) => {
+                                        crate::toggle_panel(&app, &platform, area)
+                                    }
+                                });
+                                return 0;
+                            }
+                        }
+                    }
                 }
                 WM_NCDESTROY => {
                     crate::diagnostics::record("taskbar-host-destroyed", serde_json::json!({}));
@@ -1003,5 +1227,124 @@ mod native {
             &mut bytes,
         );
         light != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{quota::Quotas, settings::Settings};
+    use tokenbar_helper::desktop_tasks::{
+        DesktopRecentTask, DesktopRunningTask, DesktopTaskSnapshot, DesktopUnreadTask,
+    };
+
+    fn sample_dashboard() -> Dashboard {
+        let mut settings = Settings::default();
+        settings.show_codex = false;
+        settings.show_claude = false;
+        settings.show_grok = false;
+        settings.show_antigravity = true;
+        settings.show_companion = true;
+        settings.companion_mode = "taskbar".into();
+        Dashboard {
+            settings,
+            snapshot: None,
+            quotas: Quotas::default(),
+            refreshing: false,
+            error: None,
+            memory_status: String::new(),
+            remote_snapshots: Vec::new(),
+            sync_status: String::new(),
+            desktop_tasks: DesktopTaskSnapshot::default(),
+        }
+    }
+
+    #[test]
+    fn model_hides_tasks_capsule_when_idle_and_shows_when_active() {
+        let mut dashboard = sample_dashboard();
+        dashboard.desktop_tasks.recent.push(DesktopRecentTask {
+            id: "conv-recent".into(),
+            platform: "antigravity".into(),
+            title: "Recent session".into(),
+            workspace_path: None,
+            workspace_label: None,
+            read_at_ms: 1_000,
+        });
+
+        let idle = model(&dashboard);
+        assert_eq!(
+            idle.segments
+                .iter()
+                .map(|s| s.kind.clone())
+                .collect::<Vec<_>>(),
+            vec![SegmentKind::Platform("antigravity".into())]
+        );
+
+        dashboard.desktop_tasks.running.push(DesktopRunningTask {
+            id: "conv-run".into(),
+            platform: "antigravity".into(),
+            title: "Running session".into(),
+            workspace_path: None,
+            workspace_label: None,
+            started_at_ms: 2_000,
+            current_step: None,
+            is_background: false,
+            blocks_completion: true,
+        });
+        let running = model(&dashboard);
+        assert_eq!(running.segments.len(), 2);
+        assert_eq!(running.segments[0].kind, SegmentKind::Tasks);
+        assert_eq!(running.segments[0].line1, "任务 1 运行");
+        assert_eq!(running.segments[0].line2, "点击直达会话");
+
+        dashboard.desktop_tasks.running.clear();
+        dashboard.desktop_tasks.unread.push(DesktopUnreadTask {
+            id: "conv-done".into(),
+            platform: "antigravity".into(),
+            title: "Finished session".into(),
+            workspace_path: None,
+            workspace_label: None,
+            completed_at_ms: 3_000,
+            turn_duration_ms: None,
+            last_user_prompt: None,
+            last_reply_preview: Some("是否继续？".into()),
+            parent_id: None,
+        });
+        let unread = model(&dashboard);
+        assert_eq!(unread.segments.len(), 2);
+        assert_eq!(unread.segments[0].kind, SegmentKind::Tasks);
+        assert_eq!(unread.segments[0].line1, "待回答 1");
+
+        dashboard.desktop_tasks.unread.clear();
+        dashboard.desktop_tasks.assistant = Some(
+            tokenbar_helper::desktop_tasks::DesktopPinnedAssistant {
+                id: "agy-assistant".into(),
+                platform: "antigravity".into(),
+                title: "AGY助手".into(),
+                workspace_path: None,
+                workspace_label: None,
+                is_running: true,
+                is_background: false,
+                started_at_ms: Some(4_000),
+                current_step: Some("调度中".into()),
+            },
+        );
+        let with_assistant = model(&dashboard);
+        assert_eq!(
+            with_assistant
+                .segments
+                .iter()
+                .map(|s| s.kind.clone())
+                .collect::<Vec<_>>(),
+            vec![SegmentKind::Platform("antigravity".into())]
+        );
+        assert_eq!(with_assistant.segments[0].dot_rgb, (52, 211, 153));
+        assert!(with_assistant.segments[0].accessible.contains("左键打开AGY助手"));
+
+        dashboard.desktop_tasks.assistant = None;
+        dashboard.settings.show_antigravity = false;
+        let all_empty = model(&dashboard);
+        assert!(all_empty.segments.is_empty());
+        assert!(all_empty.companion_taskbar);
     }
 }

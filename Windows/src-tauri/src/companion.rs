@@ -9,12 +9,13 @@ use tauri_plugin_opener::OpenerExt;
 
 /// Calls the local Antigravity Language Server (`daemon/hub_*.json` or `ls_*.json`) to update
 /// `lastUserViewTime` and clear `markedAsUnread` so Antigravity's own UI also marks the
-/// conversation as read.
+/// conversation as read. Only targets live verified `language_server` processes.
 pub fn sync_antigravity_read_annotation(antigravity_root: &Path, conversation_id: &str) {
     let daemon_dir = antigravity_root.join("daemon");
-    let Ok(entries) = fs::read_dir(&daemon_dir) else {
+    let endpoints = crate::quota::active_daemon_endpoints(&daemon_dir);
+    if endpoints.is_empty() {
         return;
-    };
+    }
     let now_rfc3339 = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let body = serde_json::json!({
         "cascadeId": conversation_id,
@@ -26,50 +27,56 @@ pub fn sync_antigravity_read_annotation(antigravity_root: &Path, conversation_id
     })
     .to_string();
 
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+    for endpoint in endpoints {
+        let Some(port) = endpoint.http_port else {
             continue;
         };
-        if !(name.starts_with("hub_") || name.starts_with("ls_")) || !name.ends_with(".json") {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&path) else {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
             continue;
         };
-        let Ok(info) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            continue;
-        };
-        let Some(port) = info.get("httpPort").and_then(|v| v.as_u64()) else {
-            continue;
-        };
-        let Some(csrf) = info.get("csrfToken").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if port == 0 || port > 65535 || csrf.is_empty() {
-            continue;
-        }
-        let addr = SocketAddr::from(([127, 0, 0, 1], port as u16));
-        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) {
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-            let request = format!(
-                "POST /exa.language_server_pb.LanguageServerService/UpdateConversationAnnotations HTTP/1.1\r\n\
-                 Host: 127.0.0.1:{port}\r\n\
-                 Content-Type: application/json\r\n\
-                 Connect-Protocol-Version: 1\r\n\
-                 x-codeium-csrf-token: {csrf}\r\n\
-                 Content-Length: {}\r\n\
-                 Connection: close\r\n\r\n\
-                 {body}",
-                body.len()
-            );
-            if stream.write_all(request.as_bytes()).is_ok() {
-                let mut resp = [0u8; 128];
-                let _ = stream.read(&mut resp);
-            }
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+        let request = format!(
+            "POST /exa.language_server_pb.LanguageServerService/UpdateConversationAnnotations HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Content-Type: application/json\r\n\
+             Connect-Protocol-Version: 1\r\n\
+             x-codeium-csrf-token: {}\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n\
+             {body}",
+            endpoint.token,
+            body.len()
+        );
+        if stream.write_all(request.as_bytes()).is_ok() {
+            let mut resp = [0u8; 128];
+            let _ = stream.read(&mut resp);
         }
     }
+}
+
+fn is_uuid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => *byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
+pub fn codex_thread_id(session_id: &str) -> Option<&str> {
+    let suffix = session_id.get(session_id.len().checked_sub(36)?..)?;
+    if !is_uuid(suffix) {
+        return None;
+    }
+    let prefix = &session_id[..session_id.len() - 36];
+    if session_id.starts_with("rollout-") && prefix.ends_with('_') {
+        let before_sep = &prefix[..prefix.len() - 1];
+        let thread_id = before_sep.get(before_sep.len().checked_sub(36)?..)?;
+        return is_uuid(thread_id).then_some(thread_id);
+    }
+    Some(suffix)
 }
 
 pub fn open_task_session(
@@ -82,12 +89,7 @@ pub fn open_task_session(
 ) -> Result<(), String> {
     match platform {
         "codex" => {
-            let id = task_id
-                .get(task_id.len().saturating_sub(36)..)
-                .ok_or("会话标识无效。")?;
-            if id.len() != 36 || !id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
-                return Err("会话标识无效。".into());
-            }
+            let id = codex_thread_id(task_id).ok_or("会话标识无效。")?;
             app.opener()
                 .open_url(format!("codex://threads/{id}"), None::<&str>)
                 .map_err(|_| "无法打开 Codex，请确认已安装并注册应用链接。".into())
@@ -157,38 +159,7 @@ pub fn open_task_session(
 }
 
 fn resolve_claude_desktop_session_id(cli_session_id: &str) -> Option<String> {
-    let appdata = std::env::var_os("APPDATA")?;
-    let root = Path::new(&appdata).join("Claude/claude-code-sessions");
-    if !root.is_dir() {
-        return None;
-    }
-    let mut stack = vec![root];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().is_some_and(|e| e == "json") {
-                let Ok(bytes) = fs::read(&path) else {
-                    continue;
-                };
-                let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-                    continue;
-                };
-                let cli_id = val.get("cliSessionId").and_then(|v| v.as_str());
-                let sess_id = val.get("sessionId").and_then(|v| v.as_str());
-                if cli_id == Some(cli_session_id) || sess_id == Some(cli_session_id) {
-                    if let Some(id) = sess_id {
-                        return Some(id.to_string());
-                    }
-                }
-            }
-        }
-    }
-    None
+    tokenbar_helper::claude::resolve_claude_desktop_session_id(cli_session_id, None)
 }
 
 #[cfg(windows)]
@@ -233,7 +204,8 @@ mod win {
                 GetShellWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
                 IsWindowVisible, IsZoomed, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage,
                 EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
-                SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WINEVENT_OUTOFCONTEXT, WS_CAPTION, WS_EX_TRANSPARENT,
+                SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT,
+                WS_CAPTION, WS_EX_TRANSPARENT,
             },
         },
     };
@@ -263,6 +235,18 @@ mod win {
         Some(String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase())
     }
 
+    fn is_claude_desktop_path(path_lower: &str) -> bool {
+        let stem = Path::new(path_lower)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        (stem == "claude" || path_lower.contains("anthropic.claude"))
+            && !path_lower.contains("\\claude-code\\")
+            && !path_lower.contains("\\.claude\\")
+            && !path_lower.contains("\\.local\\")
+            && !path_lower.contains("\\node_modules\\")
+    }
+
     unsafe fn platform_of_window(hwnd: HWND) -> Option<&'static str> {
         if hwnd.is_null() {
             return None;
@@ -278,7 +262,7 @@ mod win {
             Some("antigravity")
         } else if stem == "codex" || stem == "chatgpt" || path.contains("openai.codex") {
             Some("codex")
-        } else if stem == "claude" || path.contains("anthropic.claude") {
+        } else if is_claude_desktop_path(&path) {
             Some("claude")
         } else {
             None
@@ -387,6 +371,19 @@ mod win {
         }
     }
 
+    pub fn show_window_no_activate(hwnd_raw: isize) {
+        unsafe {
+            ShowWindow(hwnd_raw as HWND, SW_SHOWNOACTIVATE);
+            raise_window_no_activate(hwnd_raw);
+        }
+    }
+
+    pub fn hide_window_native(hwnd_raw: isize) {
+        unsafe {
+            ShowWindow(hwnd_raw as HWND, SW_HIDE);
+        }
+    }
+
     pub fn set_window_rect_no_activate(hwnd_raw: isize, x: i32, y: i32, width: i32, height: i32) {
         unsafe {
             let _ = SetWindowPos(
@@ -461,9 +458,24 @@ mod win {
         (ticks / 10_000) as i64 - 11_644_473_600_000
     }
 
+    static APP_STATE_CACHE: Mutex<Option<std::collections::HashMap<String, (i64, bool, Option<i64>)>>> =
+        Mutex::new(None);
+
     /// Whether a process with this executable name runs, and the earliest start time among them.
     pub fn app_process_state(exe_name: &str) -> (bool, Option<i64>) {
-        unsafe {
+        let now = now_ms();
+        let cache_key = exe_name.to_ascii_lowercase();
+        if let Ok(guard) = APP_STATE_CACHE.lock() {
+            if let Some(map) = &*guard {
+                if let Some((cached_at, running, earliest)) = map.get(&cache_key) {
+                    if now - *cached_at < 15_000 {
+                        return (*running, *earliest);
+                    }
+                }
+            }
+        }
+        let filter_claude_desktop = exe_name.eq_ignore_ascii_case("claude.exe");
+        let result = unsafe {
             let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snapshot.is_null() || snapshot as isize == -1 {
                 return (true, None);
@@ -477,14 +489,27 @@ mod win {
                 let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
                 let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
                 if name.eq_ignore_ascii_case(exe_name) {
-                    running = true;
                     let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
-                    if !process.is_null() {
-                        let (mut created, mut exited, mut kernel, mut user) = (zeroed(), zeroed(), zeroed(), zeroed());
-                        if GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) != 0 {
-                            let at = filetime_ms(created);
-                            earliest = Some(earliest.map_or(at, |e: i64| e.min(at)));
+                    let mut matches = !filter_claude_desktop;
+                    if filter_claude_desktop && !process.is_null() {
+                        let mut buf = [0u16; 1024];
+                        let mut plen = buf.len() as u32;
+                        if QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut plen) != 0 {
+                            let path_lower = String::from_utf16_lossy(&buf[..plen as usize]).to_ascii_lowercase();
+                            matches = is_claude_desktop_path(&path_lower);
                         }
+                    }
+                    if matches {
+                        running = true;
+                        if !process.is_null() {
+                            let (mut created, mut exited, mut kernel, mut user) = (zeroed(), zeroed(), zeroed(), zeroed());
+                            if GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) != 0 {
+                                let at = filetime_ms(created);
+                                earliest = Some(earliest.map_or(at, |e: i64| e.min(at)));
+                            }
+                        }
+                    }
+                    if !process.is_null() {
                         CloseHandle(process);
                     }
                 }
@@ -492,7 +517,12 @@ mod win {
             }
             CloseHandle(snapshot);
             (running, earliest)
+        };
+        if let Ok(mut guard) = APP_STATE_CACHE.lock() {
+            let map = guard.get_or_insert_with(std::collections::HashMap::new);
+            map.insert(cache_key, (now, result.0, result.1));
         }
+        result
     }
 
     /// Visible top-level windows owned by Antigravity, with their titles.
@@ -664,9 +694,9 @@ mod win {
 
 #[cfg(windows)]
 pub use win::{
-    app_process_state, drain_foreground_events, foreground_platform, is_foreground_fullscreen,
-    is_left_button_down, raise_window_no_activate, set_window_rect_no_activate,
-    start_foreground_hook,
+    app_process_state, drain_foreground_events, foreground_platform, hide_window_native,
+    is_foreground_fullscreen, is_left_button_down, raise_window_no_activate,
+    set_window_rect_no_activate, show_window_no_activate, start_foreground_hook,
 };
 
 #[cfg(not(windows))]
@@ -679,6 +709,10 @@ pub fn is_foreground_fullscreen() -> bool {
 }
 #[cfg(not(windows))]
 pub fn raise_window_no_activate(_hwnd_raw: isize) {}
+#[cfg(not(windows))]
+pub fn show_window_no_activate(_hwnd_raw: isize) {}
+#[cfg(not(windows))]
+pub fn hide_window_native(_hwnd_raw: isize) {}
 #[cfg(not(windows))]
 pub fn set_window_rect_no_activate(_hwnd_raw: isize, _x: i32, _y: i32, _width: i32, _height: i32) {}
 #[cfg(not(windows))]
@@ -704,6 +738,142 @@ pub struct CompanionAnchor {
 
 static COMPANION_ANCHOR: std::sync::Mutex<Option<CompanionAnchor>> = std::sync::Mutex::new(None);
 static DRAG_WATCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn taskbar_companion_origin(
+    anchor: crate::taskbar::Rect,
+    work: crate::taskbar::Rect,
+    width: i32,
+    height: i32,
+) -> (i32, i32) {
+    let x = (anchor.left + (anchor.width() - width) / 2)
+        .clamp(work.left + 8, (work.right - width - 8).max(work.left + 8));
+    let y = (anchor.top - height - 8)
+        .clamp(work.top + 8, (work.bottom - height - 8).max(work.top + 8));
+    (x, y)
+}
+
+fn pick_taskbar_anchor(
+    explicit: Option<crate::taskbar::Rect>,
+    tasks_rect: Option<crate::taskbar::Rect>,
+    taskbar_host_rect: Option<crate::taskbar::Rect>,
+) -> Option<crate::taskbar::Rect> {
+    explicit
+        .filter(|r| r.width() > 0 && r.height() > 0)
+        .or_else(|| tasks_rect.filter(|r| r.width() > 0 && r.height() > 0))
+        .or_else(|| taskbar_host_rect.filter(|r| r.width() > 0 && r.height() > 0))
+}
+
+fn resolve_taskbar_anchor_and_work(
+    app: &tauri::AppHandle,
+    window: &tauri::WebviewWindow,
+    anchor: Option<crate::taskbar::Rect>,
+) -> (crate::taskbar::Rect, crate::taskbar::Rect) {
+    let (tasks_rect, host_rect) = app
+        .try_state::<std::sync::Arc<crate::AppState>>()
+        .map(|s| (s.taskbar.tasks_anchor_rect(), s.taskbar.status().rect))
+        .unwrap_or((None, None));
+    let chosen_anchor = pick_taskbar_anchor(anchor, tasks_rect, host_rect);
+    let monitor = chosen_anchor
+        .and_then(|a| {
+            let cx = ((a.left + a.right) / 2) as f64;
+            let cy = ((a.top + a.bottom) / 2) as f64;
+            window.monitor_from_point(cx, cy).ok().flatten()
+        })
+        .or_else(|| window.primary_monitor().ok().flatten())
+        .or_else(|| window.current_monitor().ok().flatten());
+    let work = if let Some(m) = monitor {
+        let a = m.work_area();
+        crate::taskbar::Rect {
+            left: a.position.x,
+            top: a.position.y,
+            right: a.position.x + a.size.width as i32,
+            bottom: a.position.y + a.size.height as i32,
+        }
+    } else {
+        crate::taskbar::Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        }
+    };
+    let effective_anchor = chosen_anchor.unwrap_or(crate::taskbar::Rect {
+        left: work.left + 12,
+        top: work.bottom,
+        right: work.left + 96,
+        bottom: work.bottom + 48,
+    });
+    (effective_anchor, work)
+}
+
+pub fn position_companion_at_taskbar(
+    app: &tauri::AppHandle,
+    window: &tauri::WebviewWindow,
+    anchor: Option<crate::taskbar::Rect>,
+) -> Result<(), String> {
+    let size = window.outer_size().map_err(|e| e.to_string())?;
+    let (anchor_rect, work) = resolve_taskbar_anchor_and_work(app, window, anchor);
+    let (target_x, target_y) =
+        taskbar_companion_origin(anchor_rect, work, size.width as i32, size.height as i32);
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        set_window_rect_no_activate(
+            hwnd.0 as isize,
+            target_x,
+            target_y,
+            size.width as i32,
+            size.height as i32,
+        );
+    } else {
+        let _ = window.set_position(tauri::PhysicalPosition::new(target_x, target_y));
+    }
+    #[cfg(not(windows))]
+    let _ = window.set_position(tauri::PhysicalPosition::new(target_x, target_y));
+    Ok(())
+}
+
+pub fn resize_companion_taskbar(
+    app: &tauri::AppHandle,
+    window: &tauri::WebviewWindow,
+    width: f64,
+    height: f64,
+    anchor: Option<crate::taskbar::Rect>,
+) -> Result<(), String> {
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
+    let position = window.outer_position().map_err(|e| e.to_string())?;
+    let size = window.outer_size().map_err(|e| e.to_string())?;
+    let new_width = (width.clamp(40.0, 640.0) * scale).round() as u32;
+    let new_height = (height.clamp(40.0, 900.0) * scale).round() as u32;
+    let (anchor_rect, work) = resolve_taskbar_anchor_and_work(app, window, anchor);
+    let (target_x, target_y) =
+        taskbar_companion_origin(anchor_rect, work, new_width as i32, new_height as i32);
+    if new_width == size.width
+        && new_height == size.height
+        && position.x == target_x
+        && position.y == target_y
+    {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        set_window_rect_no_activate(
+            hwnd.0 as isize,
+            target_x,
+            target_y,
+            new_width as i32,
+            new_height as i32,
+        );
+    } else {
+        let _ = window.set_size(tauri::PhysicalSize::new(new_width, new_height));
+        let _ = window.set_position(tauri::PhysicalPosition::new(target_x, target_y));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window.set_size(tauri::PhysicalSize::new(new_width, new_height));
+        let _ = window.set_position(tauri::PhysicalPosition::new(target_x, target_y));
+    }
+    Ok(())
+}
 
 fn anchor_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     app.path().app_local_data_dir().ok().map(|d| d.join("companion-position.json"))
@@ -887,43 +1057,9 @@ pub fn resize_companion_anchored(
 const COMPANION_WIDTH: f64 = 150.0;
 const COMPANION_HEIGHT: f64 = 104.0;
 
-pub async fn ensure_companion_window(
-    app: &tauri::AppHandle,
-    visible: bool,
-    focus: bool,
-) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window("companion") {
-        if visible {
-            if let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) {
-                let raw_anchor = load_or_cached_anchor(app).unwrap_or(CompanionAnchor {
-                    right: pos.x + size.width as i32,
-                    bottom: pos.y + size.height as i32,
-                });
-                let anchor = clamp_anchor_to_monitors(&window, raw_anchor);
-                persist_anchor(app, anchor);
-                let _ = window.set_position(tauri::PhysicalPosition::new(
-                    anchor.right - size.width as i32,
-                    anchor.bottom - size.height as i32,
-                ));
-            }
-            let _ = window.show();
-            #[cfg(windows)]
-            if let Ok(hwnd) = window.hwnd() {
-                raise_window_no_activate(hwnd.0 as isize);
-            }
-            if focus {
-                let _ = window.set_focus();
-            }
-        } else {
-            let _ = window.hide();
-        }
-        return Ok(());
-    }
-    if !visible {
-        return Ok(());
-    }
+async fn build_companion_window(app: &tauri::AppHandle) -> Result<tauri::WebviewWindow, String> {
     let build_app = app.clone();
-    let window = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         tauri::WebviewWindowBuilder::new(
             &build_app,
             "companion",
@@ -943,7 +1079,77 @@ pub async fn ensure_companion_window(
         .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| e.to_string())?
+}
+
+/// Hides the companion window reliably even when it was shown via raw Win32
+/// `ShowWindow(SW_SHOWNOACTIVATE)` (which leaves tao's cached `WindowFlags::VISIBLE`
+/// as `false`, causing `window.hide()` alone to no-op). Also enables cursor
+/// passthrough so a hidden companion window can never intercept mouse events.
+pub fn hide_companion_window(window: &tauri::WebviewWindow) {
+    let _ = window.hide();
+    let _ = window.set_ignore_cursor_events(true);
+    #[cfg(windows)]
+    {
+        let native_win = window.clone();
+        let _ = window.app_handle().run_on_main_thread(move || {
+            if let Ok(hwnd) = native_win.hwnd() {
+                hide_window_native(hwnd.0 as isize);
+            }
+        });
+    }
+}
+
+/// Pre-creates or returns the companion window while keeping it hidden for taskbar flyout mode.
+pub async fn ensure_companion_ready_hidden(
+    app: &tauri::AppHandle,
+) -> Result<tauri::WebviewWindow, String> {
+    if let Some(window) = app.get_webview_window("companion") {
+        return Ok(window);
+    }
+    let window = build_companion_window(app).await?;
+    let _ = position_companion_at_taskbar(app, &window, None);
+    hide_companion_window(&window);
+    Ok(window)
+}
+
+pub async fn ensure_companion_window(
+    app: &tauri::AppHandle,
+    visible: bool,
+    focus: bool,
+) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("companion") {
+        if visible {
+            if let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) {
+                let raw_anchor = load_or_cached_anchor(app).unwrap_or(CompanionAnchor {
+                    right: pos.x + size.width as i32,
+                    bottom: pos.y + size.height as i32,
+                });
+                let anchor = clamp_anchor_to_monitors(&window, raw_anchor);
+                persist_anchor(app, anchor);
+                let _ = window.set_position(tauri::PhysicalPosition::new(
+                    anchor.right - size.width as i32,
+                    anchor.bottom - size.height as i32,
+                ));
+            }
+            let _ = window.set_ignore_cursor_events(false);
+            let _ = window.show();
+            #[cfg(windows)]
+            if let Ok(hwnd) = window.hwnd() {
+                raise_window_no_activate(hwnd.0 as isize);
+            }
+            if focus {
+                let _ = window.set_focus();
+            }
+        } else {
+            hide_companion_window(&window);
+        }
+        return Ok(());
+    }
+    if !visible {
+        return Ok(());
+    }
+    let window = build_companion_window(app).await?;
 
     if let Ok(size) = window.outer_size() {
         let anchor = if let Some(saved) = load_or_cached_anchor(app) {
@@ -978,4 +1184,247 @@ pub async fn ensure_companion_window(
         let _ = window.set_focus();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::taskbar::Rect;
+
+    #[test]
+    fn taskbar_anchor_falls_back_to_platform_capsule_when_idle() {
+        let tasks = Rect { left: 700, top: 1032, right: 790, bottom: 1070 };
+        let host = Rect { left: 796, top: 1032, right: 896, bottom: 1070 };
+        assert_eq!(pick_taskbar_anchor(None, Some(tasks), Some(host)), Some(tasks));
+        assert_eq!(pick_taskbar_anchor(None, None, Some(host)), Some(host));
+        assert_eq!(pick_taskbar_anchor(None, None, None), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "creates real Win32/WebView2 windows to verify tao/Win32 hit-testing"]
+    fn toast_hide_clears_topmost_hit_test() {
+        use std::sync::mpsc;
+        use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GA_ROOT, GWL_EXSTYLE, GetAncestor, GetWindowLongW, GetWindowRect, IsWindowVisible,
+            WS_EX_TOPMOST, WS_EX_TRANSPARENT, WindowFromPoint,
+        };
+
+        fn inspect_on_ui(
+            handle: &tauri::AppHandle,
+            comp_raw: isize,
+            back_raw: isize,
+        ) -> (bool, bool, bool, isize) {
+            // Wait briefly for Win32/DWM to apply pending messages, then flush behind
+            // any queued main-thread work so we observe the settled Win32 state.
+            std::thread::sleep(Duration::from_millis(120));
+            let (tx, rx) = mpsc::channel();
+            handle
+                .run_on_main_thread(move || {
+                    let state = unsafe {
+                        let comp = comp_raw as HWND;
+                        let visible = IsWindowVisible(comp) != 0;
+                        let ex = GetWindowLongW(comp, GWL_EXSTYLE) as u32;
+                        let topmost = (ex & WS_EX_TOPMOST) != 0;
+                        let transparent = (ex & WS_EX_TRANSPARENT) != 0;
+                        let mut rc = std::mem::zeroed::<RECT>();
+                        GetWindowRect(comp, &mut rc);
+                        let pt = POINT {
+                            x: (rc.left + rc.right) / 2,
+                            y: (rc.top + rc.bottom) / 2,
+                        };
+                        let hit = WindowFromPoint(pt);
+                        let hit_root = if hit.is_null() {
+                            std::ptr::null_mut()
+                        } else {
+                            GetAncestor(hit, GA_ROOT)
+                        };
+                        let _ = back_raw;
+                        (visible, topmost, transparent, hit_root as isize)
+                    };
+                    let _ = tx.send(state);
+                })
+                .expect("queue inspect on main thread");
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("inspect timed out")
+        }
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "tokenbar-companion-hit-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).expect("create temp webview2 dir");
+
+        let mut ctx = tauri::generate_context!();
+        ctx.config_mut().app.windows.clear();
+        ctx.config_mut().identifier = "com.wuruoye.tokenbar.windows.test".into();
+
+        let app = tauri::Builder::default()
+            .any_thread()
+            .build(ctx)
+            .expect("build tauri test app");
+
+        let backdrop = tauri::WebviewWindowBuilder::new(
+            &app,
+            "backdrop",
+            tauri::WebviewUrl::External("about:blank".parse().unwrap()),
+        )
+        .data_directory(temp_dir.clone())
+        .title("TokenBar HitTest Backdrop")
+        .position(120.0, 120.0)
+        .inner_size(640.0, 420.0)
+        .decorations(false)
+        .visible(true)
+        .build()
+        .expect("build backdrop window");
+
+        let companion = tauri::WebviewWindowBuilder::new(
+            &app,
+            "companion",
+            tauri::WebviewUrl::External("about:blank".parse().unwrap()),
+        )
+        .data_directory(temp_dir.clone())
+        .title("TokenBar Test Companion")
+        .position(180.0, 180.0)
+        .inner_size(328.0, 101.0)
+        .transparent(true)
+        .shadow(false)
+        .decorations(false)
+        .resizable(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .focused(false)
+        .visible(false)
+        .build()
+        .expect("build companion window");
+
+        let comp_id = companion.hwnd().expect("companion hwnd").0 as isize;
+        let back_id = backdrop.hwnd().expect("backdrop hwnd").0 as isize;
+        let handle = app.handle().clone();
+        let (done_tx, done_rx) = mpsc::channel::<Result<(), String>>();
+
+        let driver = std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                std::thread::sleep(Duration::from_millis(400));
+
+                // Stage 0: initial hidden state after hide_companion_window
+                hide_companion_window(&companion);
+                let (vis, _top, trans, hit_root) = inspect_on_ui(&handle, comp_id, back_id);
+                println!(
+                    "[Stage 0 initial-hidden] visible={vis} transparent={trans} hit_is_backdrop={}",
+                    hit_root == back_id
+                );
+                assert!(!vis, "initial companion must be hidden");
+                assert!(trans, "initial companion must enable WS_EX_TRANSPARENT");
+                assert_eq!(hit_root, back_id, "initial hidden companion must not block backdrop");
+
+                // Stage 1: show toast via production sequence (set_ignore_cursor_events(false) -> run_on_main_thread(show_window_no_activate))
+                let _ = companion.set_ignore_cursor_events(false);
+                let show_win = companion.clone();
+                let _ = handle.run_on_main_thread(move || {
+                    if let Ok(hwnd) = show_win.hwnd() {
+                        show_window_no_activate(hwnd.0 as isize);
+                    }
+                });
+                let (vis, top, trans, hit_root) = inspect_on_ui(&handle, comp_id, back_id);
+                println!(
+                    "[Stage 1 toast-shown] visible={vis} topmost={top} transparent={trans} hit_is_companion={}",
+                    hit_root == comp_id
+                );
+                assert!(vis, "toast must be visible after show_window_no_activate");
+                assert!(top, "toast must stay topmost while shown");
+                assert!(!trans, "toast must be clickable while shown");
+                assert_eq!(hit_root, comp_id, "visible toast must receive pointer hits");
+
+                // Stage 2: reproduce the pre-fix tao bug using bare window.hide()
+                let _ = companion.hide();
+                let (vis_bug, top_bug, trans_bug, hit_bug) =
+                    inspect_on_ui(&handle, comp_id, back_id);
+                println!(
+                    "[Stage 2 bare-window-hide-repro] visible={vis_bug} topmost={top_bug} transparent={trans_bug} still_blocking={}",
+                    hit_bug == comp_id
+                );
+                assert!(
+                    vis_bug && !trans_bug && hit_bug == comp_id,
+                    "bare window.hide() reproduces the stale tao WindowFlags::VISIBLE bug"
+                );
+
+                // Stage 3: verify our fix hide_companion_window clears visibility & click-blocking
+                hide_companion_window(&companion);
+                let (vis, _top, trans, hit_root) = inspect_on_ui(&handle, comp_id, back_id);
+                println!(
+                    "[Stage 3 hide_companion_window] visible={vis} transparent={trans} hit_is_backdrop={}",
+                    hit_root == back_id
+                );
+                assert!(!vis, "hide_companion_window must clear WS_VISIBLE");
+                assert!(trans, "hide_companion_window must set WS_EX_TRANSPARENT");
+                assert_eq!(hit_root, back_id, "hidden companion must pass clicks through to backdrop");
+
+                // Stage 4: second toast cycle (show -> hide_companion_window)
+                let _ = companion.set_ignore_cursor_events(false);
+                let show_win2 = companion.clone();
+                let _ = handle.run_on_main_thread(move || {
+                    if let Ok(hwnd) = show_win2.hwnd() {
+                        show_window_no_activate(hwnd.0 as isize);
+                    }
+                });
+                let (vis, _top, trans, hit_root) = inspect_on_ui(&handle, comp_id, back_id);
+                println!(
+                    "[Stage 4a second-toast-shown] visible={vis} transparent={trans} hit_is_companion={}",
+                    hit_root == comp_id
+                );
+                assert!(vis && !trans && hit_root == comp_id);
+
+                hide_companion_window(&companion);
+                let (vis, _top, trans, hit_root) = inspect_on_ui(&handle, comp_id, back_id);
+                println!(
+                    "[Stage 4b second-toast-hidden] visible={vis} transparent={trans} hit_is_backdrop={}",
+                    hit_root == back_id
+                );
+                assert!(!vis && trans && hit_root == back_id);
+
+                // Stage 5: normal flyout / floating window.show() restores interactivity, then hide_companion_window hides cleanly
+                let _ = companion.set_ignore_cursor_events(false);
+                let _ = companion.show();
+                let (vis, _top, trans, hit_root) = inspect_on_ui(&handle, comp_id, back_id);
+                println!(
+                    "[Stage 5a flyout-show] visible={vis} transparent={trans} hit_is_companion={}",
+                    hit_root == comp_id
+                );
+                assert!(vis && !trans && hit_root == comp_id);
+
+                hide_companion_window(&companion);
+                let (vis, _top, trans, hit_root) = inspect_on_ui(&handle, comp_id, back_id);
+                println!(
+                    "[Stage 5b flyout-hidden] visible={vis} transparent={trans} hit_is_backdrop={}",
+                    hit_root == back_id
+                );
+                assert!(!vis && trans && hit_root == back_id);
+
+                let _ = companion.destroy();
+                let _ = backdrop.destroy();
+            }));
+            let res = outcome.map_err(|payload| {
+                if let Some(msg) = payload.downcast_ref::<&str>() {
+                    (*msg).to_string()
+                } else if let Some(msg) = payload.downcast_ref::<String>() {
+                    msg.clone()
+                } else {
+                    "panic in hit-test driver".to_string()
+                }
+            });
+            let _ = done_tx.send(res);
+            handle.exit(0);
+        });
+
+        let exit_code = app.run_return(|_, _| {});
+        let _ = driver.join();
+        let _ = fs::remove_dir_all(&temp_dir);
+        assert_eq!(exit_code, 0);
+        if let Err(err) = done_rx.recv().expect("driver result") {
+            panic!("{err}");
+        }
+    }
 }

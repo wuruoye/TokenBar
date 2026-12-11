@@ -137,6 +137,51 @@ struct DesktopFocusChange: Codable, Equatable, Sendable {
 
 typealias ClaudeFocusChange = DesktopFocusChange
 
+struct AssistantGateMeta: Codable, Equatable, Sendable {
+    var enabled: Bool = false
+    var provider: String?
+    var sessionId: String?
+}
+
+struct AssistantGateEntry: Codable, Equatable, Sendable {
+    var platform: String = ""
+    var sessionId: String = ""
+    var status: String = ""
+    var activity: String?
+    var turnCompletedAtMs: Int64?
+    var updatedAtMs: Int64 = 0
+    var expiresAtMs: Int64 = 0
+}
+
+struct AssistantGateSnapshot: Codable, Equatable, Sendable {
+    var assistant = AssistantGateMeta()
+    var gates: [String: AssistantGateEntry] = [:]
+
+    static func defaultURL(environment: [String: String]) -> URL {
+        if let custom = environment["TOKENBAR_ASSISTANT_GATE_PATH"], !custom.isEmpty {
+            return URL(fileURLWithPath: custom, isDirectory: false)
+        }
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support", isDirectory: true)
+        return base
+            .appendingPathComponent("TokenBar", isDirectory: true)
+            .appendingPathComponent("assistant-gate.json", isDirectory: false)
+    }
+
+    static func load(from url: URL) -> AssistantGateSnapshot {
+        guard let info = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+              info.isRegularFile == true,
+              (info.fileSize ?? .max) <= 256 * 1024,
+              let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(AssistantGateSnapshot.self, from: data)
+        else {
+            return AssistantGateSnapshot()
+        }
+        return decoded
+    }
+}
+
 /// Tracks finished desktop tasks that each app's sidebar still marks as unread,
 /// along with foreground running turns and true background tasks.
 @MainActor
@@ -205,8 +250,11 @@ public final class DesktopUnreadTaskMonitor {
     /// Sessions opened from TokenBar per platform, oldest first. Claude and
     /// Antigravity record the switch to one like a switch the user makes.
     @ObservationIgnored private var opens: [TokenPlatform: [(id: String, at: Date)]] = [:]
+    @ObservationIgnored private var rawRunning: [TokenPlatform: [DesktopRunningTask]] = [:]
+    @ObservationIgnored private var assistantGate = AssistantGateSnapshot()
     @ObservationIgnored private var releaseChecks: [TokenPlatform: Task<Void, Never>] = [:]
     @ObservationIgnored private var openLagChecks: [TokenPlatform: Task<Void, Never>] = [:]
+    @ObservationIgnored private var gateExpiryChecks: [TokenPlatform: Task<Void, Never>] = [:]
 
     public init(
         environment: [String: String] = ProcessInfo.processInfo.environment,
@@ -280,6 +328,7 @@ public final class DesktopUnreadTaskMonitor {
         for platform in disabled {
             self.tasks.removeValue(forKey: platform)
             self.running.removeValue(forKey: platform)
+            self.rawRunning.removeValue(forKey: platform)
             self.hiddenFromRecent.removeValue(forKey: platform)
             self.reported.removeValue(forKey: platform)
             self.held.removeValue(forKey: platform)
@@ -289,6 +338,7 @@ public final class DesktopUnreadTaskMonitor {
             self.visits.removeValue(forKey: platform)
             self.releaseChecks.removeValue(forKey: platform)?.cancel()
             self.openLagChecks.removeValue(forKey: platform)?.cancel()
+            self.gateExpiryChecks.removeValue(forKey: platform)?.cancel()
             if platform == .antigravity {
                 self.antigravityFocus = []
             } else if platform == .claude {
@@ -371,6 +421,7 @@ public final class DesktopUnreadTaskMonitor {
 
     public func start() {
         guard self.watcher == nil else { return }
+        self.assistantGate = AssistantGateSnapshot.load(from: self.reader.assistantGateURL)
         let watcher = DesktopUnreadTaskWatcher(
             reader: self.reader,
             enabledPlatforms: self.enabledPlatforms,
@@ -405,6 +456,11 @@ public final class DesktopUnreadTaskMonitor {
                 Task { @MainActor [weak self] in
                     self?.cacheExpiryAlertHandler?(alerts)
                 }
+            },
+            publishGate: { [weak self] gate in
+                Task { @MainActor [weak self] in
+                    self?.acceptAssistantGate(gate)
+                }
             })
         self.watcher = watcher
         watcher.setAppActive(self.isClaudeActive, for: .claude)
@@ -431,12 +487,14 @@ public final class DesktopUnreadTaskMonitor {
         self.watcher = nil
         self.tasks = [:]
         self.running = [:]
+        self.rawRunning = [:]
         self.hiddenFromRecent = [:]
         self.pinnedAssistant = nil
         self.assistantManagedTasks = []
         self.pinnedAssistantsByPlatform = [:]
         self.assistantTasksByPlatform = [:]
         self.openedAssistantAt = [:]
+        self.assistantGate = AssistantGateSnapshot()
         self.reported = [:]
         self.held = [:]
         self.existing = [:]
@@ -452,6 +510,10 @@ public final class DesktopUnreadTaskMonitor {
             check.cancel()
         }
         self.openLagChecks = [:]
+        for check in self.gateExpiryChecks.values {
+            check.cancel()
+        }
+        self.gateExpiryChecks = [:]
     }
 
     public func refresh() {
@@ -487,12 +549,20 @@ public final class DesktopUnreadTaskMonitor {
     private func acceptRunning(_ tasks: [DesktopRunningTask], for platform: TokenPlatform) {
         guard self.watcher != nil,
               self.enabledPlatforms.contains(platform),
-              self.running[platform] != tasks
+              self.rawRunning[platform] != tasks
         else {
             return
         }
-        self.running[platform] = tasks
+        self.rawRunning[platform] = tasks
         self.publishTasks(for: platform)
+    }
+
+    private func acceptAssistantGate(_ gate: AssistantGateSnapshot) {
+        guard self.watcher != nil, self.assistantGate != gate else { return }
+        self.assistantGate = gate
+        for platform in self.enabledPlatforms {
+            self.publishTasks(for: platform)
+        }
     }
 
     private func acceptHiddenFromRecent(_ ids: Set<String>, for platform: TokenPlatform) {
@@ -679,6 +749,7 @@ public final class DesktopUnreadTaskMonitor {
     private func publishTasks(for platform: TokenPlatform) {
         guard self.enabledPlatforms.contains(platform) else { return }
         let now = Date()
+        let nowMs = Int64((now.timeIntervalSince1970 * 1_000).rounded())
         let opened = (self.openedAt[platform] ?? [:]).filter {
             now.timeIntervalSince($0.value) < Self.readLag
         }
@@ -690,11 +761,12 @@ public final class DesktopUnreadTaskMonitor {
             guard let openedAt = opened[task.id] else { return true }
             return (task.updatedAt ?? .distantPast) > openedAt
         }
-        let foregroundRunningIDs = (self.running[platform] ?? [])
+        let baseRunning = self.rawRunning[platform] ?? []
+        let foregroundRunningIDs = baseRunning
             .filter { !$0.isInBackground }
             .map(\.id)
         let activeRunningIDs = Set(
-            (self.running[platform] ?? [])
+            baseRunning
                 .filter(\.blocksTurnCompletion)
                 .map(\.id))
         let excluded = Set((self.reported[platform] ?? []).map(\.id) + foregroundRunningIDs)
@@ -703,14 +775,72 @@ public final class DesktopUnreadTaskMonitor {
         let combined = held.isEmpty ? reported : (reported + held.values.map(\.task)).sorted {
             ($0.updatedAt ?? .distantPast, $0.id) > ($1.updatedAt ?? .distantPast, $1.id)
         }
-        let tasks = combined.filter {
+        var tasks = combined.filter {
             $0.askQuestion != nil || !activeRunningIDs.contains($0.id)
         }
         if !held.isEmpty {
             self.scheduleReleaseCheck(for: platform)
         }
-        guard self.tasks[platform] != tasks else { return }
-        self.tasks[platform] = tasks
+
+        var syntheticRunning: [DesktopRunningTask] = []
+        var earliestExpiryMs: Int64?
+        if self.assistantGate.assistant.enabled {
+            let fgSet = Set(foregroundRunningIDs)
+            tasks = tasks.filter { task in
+                let key = "\(platform.rawValue)/\(task.id)"
+                guard let entry = self.assistantGate.gates[key] else { return true }
+                let taskMs = task.updatedAt.map { Int64(($0.timeIntervalSince1970 * 1_000).rounded()) } ?? 0
+                if entry.status == "silent", taskMs <= entry.updatedAtMs + 30_000 {
+                    return false
+                }
+                let isReviewing = entry.status == "reviewing"
+                    && nowMs < entry.expiresAtMs
+                    && taskMs <= entry.updatedAtMs + 30_000
+                    && task.askQuestion == nil
+                guard isReviewing else { return true }
+                earliestExpiryMs = earliestExpiryMs.map { min($0, entry.expiresAtMs) } ?? entry.expiresAtMs
+                if !fgSet.contains(task.id) {
+                    let startedAt = entry.turnCompletedAtMs.map {
+                        Date(timeIntervalSince1970: TimeInterval($0) / 1_000)
+                    } ?? task.updatedAt
+                    let trimmedActivity = entry.activity?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let activity = (trimmedActivity?.isEmpty == false ? trimmedActivity : nil) ?? "助手审阅中…"
+                    syntheticRunning.append(DesktopRunningTask(
+                        platform: platform,
+                        id: task.id,
+                        title: task.title,
+                        startedAt: startedAt,
+                        activity: activity,
+                        isInBackground: false))
+                }
+                return false
+            }
+        }
+        self.scheduleGateExpiryCheck(for: platform, earliestExpiryMs: earliestExpiryMs, nowMs: nowMs)
+
+        let effectiveRunning = syntheticRunning.isEmpty
+            ? baseRunning
+            : (baseRunning + syntheticRunning).sorted {
+                ($0.startedAt ?? .distantPast, $0.id) > ($1.startedAt ?? .distantPast, $1.id)
+            }
+        if self.running[platform] != effectiveRunning {
+            self.running[platform] = effectiveRunning
+        }
+        if self.tasks[platform] != tasks {
+            self.tasks[platform] = tasks
+        }
+    }
+
+    private func scheduleGateExpiryCheck(for platform: TokenPlatform, earliestExpiryMs: Int64?, nowMs: Int64) {
+        self.gateExpiryChecks.removeValue(forKey: platform)?.cancel()
+        guard let earliestExpiryMs else { return }
+        let delay = max(0.1, TimeInterval(earliestExpiryMs - nowMs) / 1_000 + 0.1)
+        self.gateExpiryChecks[platform] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self, self.enabledPlatforms.contains(platform) else { return }
+            self.gateExpiryChecks[platform] = nil
+            self.publishTasks(for: platform)
+        }
     }
 
     private func scheduleOpenLagCheck(for platform: TokenPlatform) {
@@ -933,6 +1063,7 @@ typealias DesktopPlatformPublishRunning = @Sendable (TokenPlatform, [DesktopRunn
 typealias DesktopPlatformPublishHidden = @Sendable (TokenPlatform, Set<String>) -> Void
 typealias DesktopPlatformPublishPinnedAssistant = @Sendable (TokenPlatform, DesktopPinnedAssistant?) -> Void
 typealias DesktopPlatformPublishAssistantTasks = @Sendable (TokenPlatform, [DesktopAssistantManagedTask]) -> Void
+typealias DesktopAssistantGatePublish = @Sendable (AssistantGateSnapshot) -> Void
 
 enum DesktopEventMatch: Comparable {
     case none
@@ -972,6 +1103,9 @@ final class DesktopUnreadTaskWatcher: @unchecked Sendable {
     private var stream: FSEventStreamRef?
     private var backgroundTasksRoot: String?
     private var backgroundTasksPrefix: String?
+    private var assistantGateDirectoryRoot: String?
+    private var assistantGatePath: String?
+    private var publishGate: DesktopAssistantGatePublish?
     private var externalTaskFilePlatforms: [String: TokenPlatform] = [:]
 
     private var refreshGeneration: UInt64 = 0
@@ -989,9 +1123,11 @@ final class DesktopUnreadTaskWatcher: @unchecked Sendable {
         publishHiddenFromRecent: @escaping DesktopPlatformPublishHidden = { _, _ in },
         publishPinnedAssistant: @escaping DesktopPlatformPublishPinnedAssistant = { _, _ in },
         publishAssistantTasks: @escaping DesktopPlatformPublishAssistantTasks = { _, _ in },
-        publishCacheExpiryAlerts: @escaping DesktopPlatformPublishCacheExpiry = { _ in })
+        publishCacheExpiryAlerts: @escaping DesktopPlatformPublishCacheExpiry = { _ in },
+        publishGate: DesktopAssistantGatePublish? = nil)
     {
         self.reader = reader
+        self.publishGate = publishGate
         self.enabledPlatforms = enabledPlatforms.intersection(DesktopUnreadTaskReader.platforms)
         let antigravitySource = AntigravityDesktopTaskSource(
             queue: self.queue,
@@ -1098,6 +1234,7 @@ final class DesktopUnreadTaskWatcher: @unchecked Sendable {
     func refresh() {
         self.queue.async {
             guard !self.isStopped, self.isStarted else { return }
+            self.publishGate?(AssistantGateSnapshot.load(from: self.reader.assistantGateURL))
             for platform in DesktopUnreadTaskReader.platforms where self.enabledPlatforms.contains(platform) {
                 self.sources[platform]?.recountFull()
             }
@@ -1147,6 +1284,8 @@ final class DesktopUnreadTaskWatcher: @unchecked Sendable {
         self.stopStream()
         self.backgroundTasksRoot = nil
         self.backgroundTasksPrefix = nil
+        self.assistantGateDirectoryRoot = nil
+        self.assistantGatePath = nil
         self.externalTaskFilePlatforms = [:]
 
         guard !self.enabledPlatforms.isEmpty else { return }
@@ -1166,6 +1305,18 @@ final class DesktopUnreadTaskWatcher: @unchecked Sendable {
             }
         } catch {
             NSLog("TokenBar could not watch background task snapshots: %@", String(describing: error))
+        }
+        let gateDirectory = self.reader.assistantGateURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(
+            at: gateDirectory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+        if let canonicalGateDir = Self.canonicalPath(gateDirectory) {
+            if !roots.contains(canonicalGateDir) {
+                roots.append(canonicalGateDir)
+            }
+            self.assistantGateDirectoryRoot = canonicalGateDir
+            self.assistantGatePath = canonicalGateDir + "/" + self.reader.assistantGateURL.lastPathComponent
         }
 
         for platform in DesktopUnreadTaskReader.platforms where self.enabledPlatforms.contains(platform) {
@@ -1224,6 +1375,7 @@ final class DesktopUnreadTaskWatcher: @unchecked Sendable {
 
         var matches: [TokenPlatform: DesktopEventMatch] = [:]
         var externalChanged = Set<TokenPlatform>()
+        var gateChanged = false
 
         for (index, path) in paths.enumerated() {
             if index < flags.count, flags[index] & rescanFlags != 0 {
@@ -1232,7 +1384,12 @@ final class DesktopUnreadTaskWatcher: @unchecked Sendable {
                 }
                 self.externalTaskFilePlatforms = ExternalBackgroundTaskReader(
                     directory: self.reader.backgroundTasksDirectory).filePlatforms()
+                gateChanged = true
                 break
+            }
+
+            if path == self.assistantGatePath || path == self.assistantGateDirectoryRoot {
+                gateChanged = true
             }
 
             if let prefix = self.backgroundTasksPrefix,
@@ -1264,6 +1421,10 @@ final class DesktopUnreadTaskWatcher: @unchecked Sendable {
             }
         }
 
+        if gateChanged {
+            self.publishGate?(AssistantGateSnapshot.load(from: self.reader.assistantGateURL))
+        }
+
         for platform in DesktopUnreadTaskReader.platforms where self.enabledPlatforms.contains(platform) {
             guard let source = self.sources[platform] else { continue }
             if let match = matches[platform], match != .none {
@@ -1287,6 +1448,7 @@ final class DesktopUnreadTaskWatcher: @unchecked Sendable {
                 return
             }
             self.refreshScheduled = false
+            self.publishGate?(AssistantGateSnapshot.load(from: self.reader.assistantGateURL))
             for platform in DesktopUnreadTaskReader.platforms where self.enabledPlatforms.contains(platform) {
                 self.sources[platform]?.recountPeriodic()
             }
