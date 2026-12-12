@@ -1,9 +1,10 @@
 //! Direct2D + DirectWrite high-DPI taskbar capsule renderer on a premultiplied-alpha DIB surface.
 use crate::taskbar::{segment_gap, Rect, Segment};
 use std::{
+    collections::HashMap,
     mem::{size_of, zeroed},
     ptr::{null, null_mut},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
 };
 use windows::{
     core::w,
@@ -40,13 +41,23 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA},
 };
 
+struct SendTextFormat(IDWriteTextFormat);
+// DirectWrite text formats created by a shared factory are immutable after setup.
+unsafe impl Send for SendTextFormat {}
+unsafe impl Sync for SendTextFormat {}
+
 struct D2DContext {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
+    formats: Mutex<HashMap<(u32, i32), SendTextFormat>>,
+    width_cache: Mutex<HashMap<(u32, String, String), i32>>,
 }
 // Direct2D multi-threaded factory and DirectWrite shared factory are thread-safe COM singletons.
 unsafe impl Send for D2DContext {}
 unsafe impl Sync for D2DContext {}
+
+const MAX_TEXT_FORMAT_CACHE: usize = 32;
+const MAX_LABEL_WIDTH_CACHE: usize = 256;
 
 fn context() -> Option<&'static D2DContext> {
     static CTX: OnceLock<Option<D2DContext>> = OnceLock::new();
@@ -54,9 +65,36 @@ fn context() -> Option<&'static D2DContext> {
         let d2d: ID2D1Factory =
             D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None).ok()?;
         let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
-        Some(D2DContext { d2d, dwrite })
+        Some(D2DContext {
+            d2d,
+            dwrite,
+            formats: Mutex::new(HashMap::new()),
+            width_cache: Mutex::new(HashMap::new()),
+        })
     })
     .as_ref()
+}
+
+unsafe fn cached_text_format(
+    ctx: &D2DContext,
+    font_px: f32,
+    weight: DWRITE_FONT_WEIGHT,
+) -> Option<IDWriteTextFormat> {
+    let px = font_px.max(10.0).round();
+    let key = (px as u32, weight.0);
+    if let Ok(cache) = ctx.formats.lock() {
+        if let Some(found) = cache.get(&key) {
+            return Some(found.0.clone());
+        }
+    }
+    let created = make_text_format(&ctx.dwrite, px, weight)?;
+    if let Ok(mut cache) = ctx.formats.lock() {
+        if cache.len() >= MAX_TEXT_FORMAT_CACHE {
+            cache.clear();
+        }
+        cache.insert(key, SendTextFormat(created.clone()));
+    }
+    Some(created)
 }
 
 fn px_dpi(value: i32, dpi: u32) -> i32 {
@@ -138,19 +176,32 @@ pub unsafe fn label_width(segment: &Segment, dpi: u32) -> i32 {
     let Some(ctx) = context() else {
         return px_dpi(96, dpi);
     };
+    let key = (dpi, segment.line1.clone(), segment.line2.clone());
+    if let Ok(cache) = ctx.width_cache.lock() {
+        if let Some(&width) = cache.get(&key) {
+            return width;
+        }
+    }
     let size1 = (12.0 * scale).round();
     let size2 = (11.0 * scale).round();
-    let Some(fmt1) = make_text_format(&ctx.dwrite, size1, DWRITE_FONT_WEIGHT_SEMI_BOLD) else {
+    let Some(fmt1) = cached_text_format(ctx, size1, DWRITE_FONT_WEIGHT_SEMI_BOLD) else {
         return px_dpi(96, dpi);
     };
     // Measure line 2 with MEDIUM (500) so light/dark mode switches never clip glyphs.
-    let Some(fmt2) = make_text_format(&ctx.dwrite, size2, DWRITE_FONT_WEIGHT_MEDIUM) else {
+    let Some(fmt2) = cached_text_format(ctx, size2, DWRITE_FONT_WEIGHT_MEDIUM) else {
         return px_dpi(96, dpi);
     };
     let w1 = measure_text_width(&ctx.dwrite, &fmt1, &segment.line1);
     let w2 = measure_text_width(&ctx.dwrite, &fmt2, &segment.line2);
     // Left dot column (21px) + right padding (10px) + 2px slack.
-    (w1.max(w2) + (33.0 * scale).round()) as i32
+    let width = (w1.max(w2) + (33.0 * scale).round()) as i32;
+    if let Ok(mut cache) = ctx.width_cache.lock() {
+        if cache.len() >= MAX_LABEL_WIDTH_CACHE {
+            cache.clear();
+        }
+        cache.insert(key, width);
+    }
+    width
 }
 
 struct Surface {
@@ -414,11 +465,8 @@ pub unsafe fn render(
         return false;
     }
     let scale = dpi as f32 / 96.0;
-    let Some(fmt1) = make_text_format(
-        &ctx.dwrite,
-        (12.0 * scale).round(),
-        DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    ) else {
+    let Some(fmt1) = cached_text_format(ctx, (12.0 * scale).round(), DWRITE_FONT_WEIGHT_SEMI_BOLD)
+    else {
         return false;
     };
     let line2_weight = if light {
@@ -426,7 +474,7 @@ pub unsafe fn render(
     } else {
         DWRITE_FONT_WEIGHT_REGULAR
     };
-    let Some(fmt2) = make_text_format(&ctx.dwrite, (11.0 * scale).round(), line2_weight) else {
+    let Some(fmt2) = cached_text_format(ctx, (11.0 * scale).round(), line2_weight) else {
         return false;
     };
 

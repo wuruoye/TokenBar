@@ -3,8 +3,8 @@
 use crate::Dashboard;
 use serde::Serialize;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc, RwLock,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+    Arc, Condvar, Mutex, RwLock,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -76,13 +76,16 @@ pub struct Status {
 }
 struct Shared {
     model: RwLock<Model>,
+    model_gen: AtomicU64,
     status: RwLock<Status>,
     manager: AtomicUsize,
     layout: RwLock<Option<Layout>>,
+    layout_gen: AtomicU64,
+    layout_wake: (Mutex<u64>, Condvar),
     paint_mask: AtomicUsize,
     tasks_rect: RwLock<Option<Rect>>,
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Layout {
     parent: usize,
     bounds: Rect,
@@ -94,12 +97,22 @@ impl Controller {
     pub fn new() -> Self {
         Self(Arc::new(Shared {
             model: RwLock::new(Model::default()),
+            model_gen: AtomicU64::new(0),
             status: RwLock::new(Status::default()),
             manager: AtomicUsize::new(0),
             layout: RwLock::new(None),
+            layout_gen: AtomicU64::new(0),
+            layout_wake: (Mutex::new(0), Condvar::new()),
             paint_mask: AtomicUsize::new(0),
             tasks_rect: RwLock::new(None),
         }))
+    }
+    fn notify_layout_worker(&self) {
+        let (lock, cvar) = &self.0.layout_wake;
+        if let Ok(mut seq) = lock.lock() {
+            *seq = seq.wrapping_add(1);
+            cvar.notify_all();
+        }
     }
     pub fn tasks_anchor_rect(&self) -> Option<Rect> {
         *self.0.tasks_rect.read().unwrap_or_else(|e| e.into_inner())
@@ -111,9 +124,25 @@ impl Controller {
         let _ = app;
     }
     pub fn update(&self, dashboard: &Dashboard) {
-        *self.0.model.write().unwrap_or_else(|e| e.into_inner()) = model(dashboard);
-        #[cfg(windows)]
-        native::wake(self.0.manager.load(Ordering::Acquire));
+        let next = model(dashboard);
+        let (changed, reenabled) = {
+            let mut current = self.0.model.write().unwrap_or_else(|e| e.into_inner());
+            if *current == next {
+                (false, false)
+            } else {
+                let reenabled = !current.enabled && next.enabled;
+                *current = next;
+                self.0.model_gen.fetch_add(1, Ordering::AcqRel);
+                (true, reenabled)
+            }
+        };
+        if reenabled {
+            self.notify_layout_worker();
+        }
+        if changed {
+            #[cfg(windows)]
+            native::wake(self.0.manager.load(Ordering::Acquire));
+        }
     }
     pub fn status(&self) -> Status {
         self.0
@@ -142,6 +171,7 @@ impl Controller {
         }
     }
     pub fn stop(&self) {
+        self.notify_layout_worker();
         #[cfg(windows)]
         native::stop(self.0.manager.load(Ordering::Acquire));
     }
@@ -397,6 +427,7 @@ mod native {
     use std::{
         mem::{size_of, zeroed},
         ptr::{null, null_mut},
+        time::{Duration, Instant},
     };
     use windows::Win32::{
         System::Com::{
@@ -404,9 +435,10 @@ mod native {
             COINIT_MULTITHREADED,
         },
         UI::Accessibility::{
-            CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_BoundingRectanglePropertyId,
-            UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_EditControlTypeId,
-            UIA_IsOffscreenPropertyId, UIA_ListItemControlTypeId, UIA_ProcessIdPropertyId,
+            CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition,
+            TreeScope_Descendants, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
+            UIA_ControlTypePropertyId, UIA_EditControlTypeId, UIA_IsOffscreenPropertyId,
+            UIA_ListItemControlTypeId, UIA_ProcessIdPropertyId,
         },
     };
     use windows_sys::Win32::{
@@ -424,6 +456,10 @@ mod native {
     };
     const UPDATE: u32 = WM_APP + 20;
     const TIMER: usize = 41;
+    const TICK_FALLBACK_MS: u32 = 15_000;
+    const LAYOUT_PROBE_INTERVAL: Duration = Duration::from_millis(2_000);
+    const LAYOUT_UIA_FALLBACK_INTERVAL: Duration = Duration::from_secs(15);
+    const LAYOUT_CHANGE_SETTLE: Duration = Duration::from_millis(220);
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(Some(0)).collect()
     }
@@ -488,7 +524,13 @@ mod native {
                     buttons: vec![],
                     host_context: None,
                     last_model: Model::default(),
+                    last_model_gen: u64::MAX,
+                    last_layout_gen: u64::MAX,
                     last_rect: None,
+                    last_bounds: None,
+                    last_host_origin: None,
+                    last_button_rects: vec![],
+                    last_foreign: vec![],
                     last_dpi: 0,
                     light: true,
                 });
@@ -518,7 +560,7 @@ mod native {
                         .manager
                         .store(manager as usize, Ordering::Release);
                     start_layout_worker(controller.clone());
-                    SetTimer(manager, TIMER, 1500, None);
+                    SetTimer(manager, TIMER, TICK_FALLBACK_MS, None);
                     PostMessageW(manager, UPDATE, 0, 0);
                     let mut message = zeroed();
                     while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
@@ -527,6 +569,7 @@ mod native {
                     }
                     crate::diagnostics::record("taskbar-loop-ended", serde_json::json!({}));
                     controller.0.manager.store(0, Ordering::Release);
+                    controller.notify_layout_worker();
                 }
                 context.destroy_host();
                 drop(context);
@@ -538,6 +581,131 @@ mod native {
             });
         }
     }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct TaskbarProbe {
+        parent: usize,
+        bounds: Rect,
+        dpi: u32,
+        shell_hash: u64,
+        windows_hash: u64,
+    }
+
+    fn mix_u64(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+
+    fn fnv_step(hash: &mut u64, value: u64) {
+        *hash ^= value;
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    /// Commutative hash of visible taskbar-eligible top-level windows so Alt-Tab Z-order
+    /// changes produce the same hash while opening/closing app windows triggers a UIA scan.
+    unsafe fn taskbar_windows_signature() -> u64 {
+        struct Acc {
+            xor: u64,
+            sum: u64,
+            count: u64,
+        }
+        unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> i32 {
+            if IsWindowVisible(hwnd) == 0 || !GetWindow(hwnd, GW_OWNER).is_null() {
+                return 1;
+            }
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex & WS_EX_TOOLWINDOW) != 0 {
+                return 1;
+            }
+            let acc = &mut *(lparam as *mut Acc);
+            let h = mix_u64(hwnd as usize as u64);
+            acc.xor ^= h;
+            acc.sum = acc.sum.wrapping_add(h);
+            acc.count += 1;
+            1
+        }
+        let mut acc = Acc {
+            xor: 0,
+            sum: 0,
+            count: 0,
+        };
+        EnumWindows(Some(visit), (&mut acc as *mut Acc) as LPARAM);
+        let mut out = 0xcbf2_9ce4_8422_2325u64;
+        fnv_step(&mut out, acc.xor);
+        fnv_step(&mut out, acc.sum);
+        fnv_step(&mut out, acc.count);
+        out
+    }
+
+    unsafe fn probe_taskbar(parent: HWND, bounds: Rect, dpi: u32) -> TaskbarProbe {
+        let mut shell_hash = 0xcbf2_9ce4_8422_2325u64;
+        for class in ["TrayNotifyWnd", "Start", "ReBarWindow32"] {
+            let child = FindWindowExW(parent, null_mut(), wide(class).as_ptr(), null());
+            if let Some(r) = window_rect(child) {
+                fnv_step(&mut shell_hash, (r.left as u32 as u64) | ((r.top as u32 as u64) << 32));
+                fnv_step(&mut shell_hash, (r.right as u32 as u64) | ((r.bottom as u32 as u64) << 32));
+            } else {
+                fnv_step(&mut shell_hash, 0);
+            }
+        }
+        let mut foreign = foreign_windows(parent, bounds, (5 * dpi / 96) as i32);
+        foreign.sort_unstable_by_key(|r| (r.left, r.top, r.right, r.bottom));
+        for r in foreign {
+            fnv_step(&mut shell_hash, (r.left as u32 as u64) | ((r.top as u32 as u64) << 32));
+            fnv_step(&mut shell_hash, (r.right as u32 as u64) | ((r.bottom as u32 as u64) << 32));
+        }
+        TaskbarProbe {
+            parent: parent as usize,
+            bounds,
+            dpi,
+            shell_hash,
+            windows_hash: taskbar_windows_signature(),
+        }
+    }
+
+    struct UiaQuery {
+        condition: IUIAutomationCondition,
+        cache: IUIAutomationCacheRequest,
+    }
+
+    unsafe fn build_uia_query(automation: &IUIAutomation) -> Option<UiaQuery> {
+        let condition = automation
+            .ControlViewCondition()
+            .or_else(|_| automation.CreateTrueCondition())
+            .ok()?;
+        let cache = automation.CreateCacheRequest().ok()?;
+        for property in [
+            UIA_ProcessIdPropertyId,
+            UIA_ControlTypePropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_BoundingRectanglePropertyId,
+        ] {
+            cache.AddProperty(property).ok()?;
+        }
+        Some(UiaQuery { condition, cache })
+    }
+
+    fn wait_layout_wake(controller: &Controller, seen_seq: &mut u64, timeout: Duration) -> bool {
+        let (lock, cvar) = &controller.0.layout_wake;
+        let Ok(guard) = lock.lock() else {
+            std::thread::sleep(timeout);
+            return false;
+        };
+        if *guard != *seen_seq {
+            *seen_seq = *guard;
+            return true;
+        }
+        let Ok((guard, _)) = cvar.wait_timeout(guard, timeout) else {
+            return false;
+        };
+        if *guard != *seen_seq {
+            *seen_seq = *guard;
+            true
+        } else {
+            false
+        }
+    }
+
     fn start_layout_worker(controller: Controller) {
         // UIA must run on an MTA thread that owns no windows. Querying our
         // taskbar buttons on their message-loop thread can deadlock Win32 focus.
@@ -550,27 +718,119 @@ mod native {
                 }
                 let automation: Option<IUIAutomation> =
                     CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+                let uia_query = automation.as_ref().and_then(|a| build_uia_query(a));
+                let mut last_probe: Option<TaskbarProbe> = None;
+                let mut last_uia_at: Option<Instant> = None;
+                let mut has_layout = false;
+                let mut wake_seq = 0u64;
                 while controller.0.manager.load(Ordering::Acquire) != 0 {
-                    let parent = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
-                    let layout = automation.as_ref().and_then(|automation| {
-                        let bounds = window_rect(parent)?;
-                        let dpi = taskbar_dpi(parent);
-                        let occupied =
-                            Native::occupied(automation, parent, bounds, (5 * dpi / 96) as i32)?;
-                        Some(Layout {
-                            parent: parent as usize,
-                            bounds,
-                            occupied,
-                        })
-                    });
-                    *controller
+                    let enabled = controller
                         .0
-                        .layout
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner()) = layout;
-                    wake(controller.0.manager.load(Ordering::Acquire));
-                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                        .model
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .enabled;
+                    if !enabled {
+                        if wait_layout_wake(
+                            &controller,
+                            &mut wake_seq,
+                            LAYOUT_UIA_FALLBACK_INTERVAL,
+                        ) {
+                            last_uia_at = None;
+                        }
+                        continue;
+                    }
+                    let parent = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
+                    let bounds = window_rect(parent).filter(|r| r.width() > 0 && r.height() > 0);
+                    let Some(bounds) = bounds else {
+                        let changed = {
+                            let mut slot = controller
+                                .0
+                                .layout
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if slot.is_some() {
+                                *slot = None;
+                                controller.0.layout_gen.fetch_add(1, Ordering::AcqRel);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        has_layout = false;
+                        last_probe = None;
+                        if changed {
+                            wake(controller.0.manager.load(Ordering::Acquire));
+                        }
+                        wait_layout_wake(&controller, &mut wake_seq, LAYOUT_PROBE_INTERVAL);
+                        continue;
+                    };
+                    let dpi = taskbar_dpi(parent);
+                    let probe = probe_taskbar(parent, bounds, dpi);
+                    let geometry_changed = last_probe.is_none_or(|prev| {
+                        prev.parent != probe.parent
+                            || prev.bounds != probe.bounds
+                            || prev.dpi != probe.dpi
+                            || prev.shell_hash != probe.shell_hash
+                    });
+                    let windows_changed =
+                        last_probe.is_some_and(|prev| prev.windows_hash != probe.windows_hash);
+                    let fallback_due = last_uia_at
+                        .is_none_or(|at| at.elapsed() >= LAYOUT_UIA_FALLBACK_INTERVAL);
+                    let should_scan = !has_layout || geometry_changed || windows_changed || fallback_due;
+                    if should_scan {
+                        // Let Explorer finish animating a newly opened/closed taskbar button.
+                        if has_layout && windows_changed && !geometry_changed {
+                            wait_layout_wake(&controller, &mut wake_seq, LAYOUT_CHANGE_SETTLE);
+                            if controller.0.manager.load(Ordering::Acquire) == 0 {
+                                break;
+                            }
+                        }
+                        let layout = automation
+                            .as_ref()
+                            .zip(uia_query.as_ref())
+                            .and_then(|(automation, query)| {
+                                let occupied = Native::occupied(
+                                    automation,
+                                    query,
+                                    parent,
+                                    bounds,
+                                    (5 * dpi / 96) as i32,
+                                )?;
+                                Some(Layout {
+                                    parent: parent as usize,
+                                    bounds,
+                                    occupied,
+                                })
+                            });
+                        has_layout = layout.is_some();
+                        last_probe = Some(probe_taskbar(parent, bounds, dpi));
+                        last_uia_at = Some(Instant::now());
+                        let changed = {
+                            let mut slot = controller
+                                .0
+                                .layout
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if *slot == layout {
+                                false
+                            } else {
+                                *slot = layout;
+                                controller.0.layout_gen.fetch_add(1, Ordering::AcqRel);
+                                true
+                            }
+                        };
+                        if changed {
+                            wake(controller.0.manager.load(Ordering::Acquire));
+                        }
+                    }
+                    let woke = wait_layout_wake(&controller, &mut wake_seq, LAYOUT_PROBE_INTERVAL);
+                    if woke {
+                        // Force an immediate re-scan when explicitly woken (e.g. taskbar bounds mismatch).
+                        last_uia_at = None;
+                    }
                 }
+                drop(uia_query);
                 drop(automation);
                 CoUninitialize();
             });
@@ -611,7 +871,13 @@ mod native {
         buttons: Vec<HWND>,
         host_context: Option<Box<Host>>,
         last_model: Model,
+        last_model_gen: u64,
+        last_layout_gen: u64,
         last_rect: Option<Rect>,
+        last_bounds: Option<Rect>,
+        last_host_origin: Option<(i32, i32)>,
+        last_button_rects: Vec<(i32, i32, i32, i32)>,
+        last_foreign: Vec<Rect>,
         last_dpi: u32,
         light: bool,
     }
@@ -677,7 +943,13 @@ mod native {
             self.host = null_mut();
             self.buttons.clear();
             self.last_model = Model::default();
+            self.last_model_gen = u64::MAX;
+            self.last_layout_gen = u64::MAX;
             self.last_rect = None;
+            self.last_bounds = None;
+            self.last_host_origin = None;
+            self.last_button_rects.clear();
+            self.last_foreign.clear();
             self.controller.0.paint_mask.store(0, Ordering::Release);
             *self
                 .controller
@@ -688,6 +960,7 @@ mod native {
         }
         unsafe fn occupied(
             automation: &IUIAutomation,
+            query: &UiaQuery,
             taskbar: HWND,
             bounds: Rect,
             padding: i32,
@@ -695,25 +968,16 @@ mod native {
             let root = automation
                 .ElementFromHandle(windows::Win32::Foundation::HWND(taskbar))
                 .ok()?;
-            let condition = automation.CreateTrueCondition().ok()?;
-            let cache = automation.CreateCacheRequest().ok()?;
-            for property in [
-                UIA_ProcessIdPropertyId,
-                UIA_ControlTypePropertyId,
-                UIA_IsOffscreenPropertyId,
-                UIA_BoundingRectanglePropertyId,
-            ] {
-                cache.AddProperty(property).ok()?;
-            }
             let elements = root
-                .FindAllBuildCache(TreeScope_Descendants, &condition, &cache)
+                .FindAllBuildCache(TreeScope_Descendants, &query.condition, &query.cache)
                 .ok()?;
+            let own_pid = std::process::id() as i32;
             let mut occupied = Vec::new();
             for index in 0..elements.Length().ok()?.min(512) {
                 let Ok(element) = elements.GetElement(index) else {
                     continue;
                 };
-                if element.CachedProcessId().ok() == Some(std::process::id() as i32)
+                if element.CachedProcessId().ok() == Some(own_pid)
                     || element
                         .CachedIsOffscreen()
                         .map(|v| v.as_bool())
@@ -767,10 +1031,54 @@ mod native {
             if occupied.is_empty() {
                 None
             } else {
+                occupied.sort_unstable_by_key(|r| (r.left, r.top, r.right, r.bottom));
+                occupied.dedup();
                 Some(occupied)
             }
         }
         unsafe fn tick(&mut self) {
+            let model_gen = self.controller.0.model_gen.load(Ordering::Acquire);
+            let layout_gen = self.controller.0.layout_gen.load(Ordering::Acquire);
+            if self.last_model_gen == model_gen
+                && (!self.last_model.enabled || self.last_model.segments.is_empty())
+                && self.host.is_null()
+            {
+                return;
+            }
+            if self.last_model_gen == model_gen
+                && self.last_layout_gen == layout_gen
+                && self.last_model.enabled
+                && !self.last_model.segments.is_empty()
+            {
+                let parent = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
+                if !parent.is_null() && parent == self.parent {
+                    if let Some(bounds) =
+                        window_rect(parent).filter(|r| r.width() > 0 && r.height() > 0)
+                    {
+                        let dpi = taskbar_dpi(parent);
+                        let light = light_theme();
+                        let count = self.last_model.segments.len().max(1);
+                        let mask = (1usize << count) - 1;
+                        let painted =
+                            self.controller.0.paint_mask.load(Ordering::Acquire) & mask == mask;
+                        if self.last_bounds == Some(bounds)
+                            && self.last_dpi == dpi
+                            && self.light == light
+                            && painted
+                            && self.own_host()
+                            && IsWindowVisible(self.host) != 0
+                            && window_rect(self.host) == self.last_rect
+                        {
+                            let px8 = ((8 * dpi as i64 + 48) / 96) as i32;
+                            let mut foreign = foreign_windows(parent, bounds, px8);
+                            foreign.sort_unstable_by_key(|r| (r.left, r.top, r.right, r.bottom));
+                            if foreign == self.last_foreign {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
             let model = self
                 .controller
                 .0
@@ -780,6 +1088,7 @@ mod native {
                 .clone();
             if !model.enabled {
                 self.destroy_host();
+                self.last_model_gen = model_gen;
                 self.controller.set_status(Status {
                     message: "任务栏用量已关闭".into(),
                     ..Default::default()
@@ -788,6 +1097,7 @@ mod native {
             }
             if model.segments.is_empty() {
                 self.destroy_host();
+                self.last_model_gen = model_gen;
                 self.controller.set_status(Status {
                     message: if model.companion_taskbar {
                         "当前无活跃桌面任务，且未启用平台显示。".into()
@@ -821,6 +1131,7 @@ mod native {
             let Some(layout) = layout.filter(|l| l.parent == parent as usize && l.bounds == bounds)
             else {
                 self.destroy_host();
+                self.controller.notify_layout_worker();
                 self.controller.set_status(Status {
                     message: "暂时无法读取任务栏布局，稍后自动重试。".into(),
                     taskbar_rect: Some(bounds),
@@ -831,7 +1142,9 @@ mod native {
             let mut occupied = layout.occupied;
             // Recheck custom windows immediately before placement instead of
             // waiting for the accessibility snapshot to catch up.
-            occupied.extend(foreign_windows(parent, bounds, px(8)));
+            let mut foreign = foreign_windows(parent, bounds, px(8));
+            foreign.sort_unstable_by_key(|r| (r.left, r.top, r.right, r.bottom));
+            occupied.extend(foreign.iter().copied());
             let count = model.segments.len().max(1) as i32;
             let gap = super::segment_gap(dpi);
             let widths: Vec<i32> = model
@@ -990,29 +1303,37 @@ mod native {
                 y: area.top,
             };
             ScreenToClient(parent, &mut origin);
-            SetWindowPos(
-                self.host,
-                if self.last_rect.is_none() {
-                    HWND_TOP
-                } else {
-                    null_mut()
-                },
-                origin.x,
-                origin.y,
-                area.width(),
-                area.height(),
-                SWP_NOACTIVATE
-                    | SWP_SHOWWINDOW
-                    | if self.last_rect.is_some() {
-                        SWP_NOZORDER
+            let host_origin = (origin.x, origin.y);
+            let host_moved = self.last_rect != Some(area)
+                || self.last_host_origin != Some(host_origin)
+                || IsWindowVisible(self.host) == 0;
+            if host_moved {
+                SetWindowPos(
+                    self.host,
+                    if self.last_rect.is_none() {
+                        HWND_TOP
                     } else {
-                        0
+                        null_mut()
                     },
-            );
+                    origin.x,
+                    origin.y,
+                    area.width(),
+                    area.height(),
+                    SWP_NOACTIVATE
+                        | SWP_SHOWWINDOW
+                        | if self.last_rect.is_some() {
+                            SWP_NOZORDER
+                        } else {
+                            0
+                        },
+                );
+            }
             let light = light_theme();
+            let model_changed = model != self.last_model;
             let mut found_tasks_rect = None;
+            let mut next_button_rects = Vec::with_capacity(self.buttons.len());
             for (index, (button, segment)) in self.buttons.iter().zip(&model.segments).enumerate() {
-                let (x, y, w, h) = if vertical {
+                let rect_tuple = if vertical {
                     (
                         0,
                         index as i32 * area.height() / count,
@@ -1027,15 +1348,19 @@ mod native {
                         area.height(),
                     )
                 };
-                SetWindowPos(
-                    *button,
-                    null_mut(),
-                    x,
-                    y,
-                    w,
-                    h,
-                    SWP_NOACTIVATE | SWP_NOZORDER,
-                );
+                next_button_rects.push(rect_tuple);
+                if rebuild || self.last_button_rects.get(index) != Some(&rect_tuple) {
+                    let (x, y, w, h) = rect_tuple;
+                    SetWindowPos(
+                        *button,
+                        null_mut(),
+                        x,
+                        y,
+                        w,
+                        h,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
+                }
                 if matches!(segment.kind, SegmentKind::Tasks) {
                     found_tasks_rect = window_rect(*button).map(|mut r| {
                         if !vertical {
@@ -1044,14 +1369,10 @@ mod native {
                         r
                     });
                 }
-                if rebuild || model != self.last_model {
+                if rebuild || model_changed {
                     SetWindowTextW(*button, wide(&segment.accessible).as_ptr());
                 }
-                if rebuild
-                    || model != self.last_model
-                    || self.last_rect != Some(area)
-                    || self.light != light
-                {
+                if rebuild || model_changed || self.last_rect != Some(area) || self.light != light {
                     InvalidateRect(*button, null(), 0);
                 }
             }
@@ -1062,7 +1383,7 @@ mod native {
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = found_tasks_rect;
             if rebuild
-                || model != self.last_model
+                || model_changed
                 || self.last_rect != Some(area)
                 || self.last_dpi != dpi
                 || self.light != light
@@ -1085,7 +1406,13 @@ mod native {
             self.light = light;
             self.last_dpi = dpi;
             self.last_model = model;
+            self.last_model_gen = model_gen;
+            self.last_layout_gen = layout_gen;
             self.last_rect = Some(area);
+            self.last_bounds = Some(bounds);
+            self.last_host_origin = Some(host_origin);
+            self.last_button_rects = next_button_rects;
+            self.last_foreign = foreign;
             let painted = self.controller.0.paint_mask.load(Ordering::Acquire) & ((1 << count) - 1)
                 == (1 << count) - 1;
             self.controller.set_status(Status {

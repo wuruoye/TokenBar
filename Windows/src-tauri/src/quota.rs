@@ -2,7 +2,7 @@ use crate::settings::Settings;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -500,7 +500,13 @@ fn parse_codex(limits: &Value, sampled_at_ms: i64) -> Option<Quota> {
     Some(quota)
 }
 
-fn codex_files(root: &Path, files: &mut Vec<(PathBuf, SystemTime)>) {
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn codex_files(root: &Path, files: &mut Vec<(PathBuf, u64, SystemTime)>) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
@@ -512,13 +518,20 @@ fn codex_files(root: &Path, files: &mut Vec<(PathBuf, SystemTime)>) {
             codex_files(&entry.path(), files);
         } else if kind.is_file() && entry.path().extension().is_some_and(|e| e == "jsonl") {
             if let Ok(meta) = entry.metadata() {
-                files.push((entry.path(), meta.modified().unwrap_or(UNIX_EPOCH)));
+                files.push((
+                    entry.path(),
+                    meta.len(),
+                    meta.modified().unwrap_or(UNIX_EPOCH),
+                ));
             }
         }
     }
 }
 
 fn codex_record(line: &[u8], now_ms: i64) -> Option<Quota> {
+    if !contains_bytes(line, b"token_count") || !contains_bytes(line, b"rate_limits") {
+        return None;
+    }
     let entry: Value = serde_json::from_slice(line).ok()?;
     if entry["type"] != "event_msg" || entry["payload"]["type"] != "token_count" {
         return None;
@@ -528,6 +541,40 @@ fn codex_record(line: &[u8], now_ms: i64) -> Option<Quota> {
         return None;
     }
     parse_codex(&entry["payload"]["rate_limits"], sampled_at)
+}
+
+fn codex_file_quota_cached(
+    path: &Path,
+    len: u64,
+    modified: SystemTime,
+    now_ms: i64,
+) -> Option<Quota> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, u128, Option<Quota>)>>> = OnceLock::new();
+    let mtime_ns = modified
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_len, cached_mtime, cached_quota)) = guard.get(path) {
+            if *cached_len == len
+                && *cached_mtime == mtime_ns
+                && cached_quota
+                    .as_ref()
+                    .is_none_or(|q| q.updated_at_ms <= now_ms + 60_000)
+            {
+                return cached_quota.clone();
+            }
+        }
+    }
+    let parsed = codex_file_quota(path, now_ms);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 512 {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf(), (len, mtime_ns, parsed.clone()));
+    }
+    parsed
 }
 
 fn codex_file_quota(path: &Path, now_ms: i64) -> Option<Quota> {
@@ -569,9 +616,9 @@ async fn codex(settings: &Settings) -> Result<Quota, String> {
         for folder in ["sessions", "archived_sessions"] {
             codex_files(&root.join(folder), &mut files);
         }
-        files.sort_by(|a, b| b.1.cmp(&a.1));
+        files.sort_by(|a, b| b.2.cmp(&a.2));
         let mut latest: Option<Quota> = None;
-        for (path, modified) in files {
+        for (path, len, modified) in files {
             let modified_ms = modified
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -582,7 +629,7 @@ async fn codex(settings: &Settings) -> Result<Quota, String> {
             {
                 break;
             }
-            if let Some(quota) = codex_file_quota(&path, now_ms) {
+            if let Some(quota) = codex_file_quota_cached(&path, len, modified, now_ms) {
                 if latest
                     .as_ref()
                     .is_none_or(|old| quota.updated_at_ms > old.updated_at_ms)
@@ -721,6 +768,7 @@ async fn grok(settings: &Settings) -> Result<Quota, String> {
     let record = bytes
         .split(|b| *b == b'\n')
         .rev()
+        .filter(|line| contains_bytes(line, b"billing: fetched credits config"))
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
         .find(|v| v["msg"] == "billing: fetched credits config")
         .ok_or("Grok 日志中没有近期额度，请运行 /usage。")?;
@@ -1165,6 +1213,16 @@ fn build_loopback_client(accept_loopback_self_signed: bool) -> Result<reqwest::C
         .map_err(|_| "无法初始化额度请求。".to_string())
 }
 
+fn loopback_clients() -> Result<(&'static reqwest::Client, &'static reqwest::Client), String> {
+    static CLIENTS: OnceLock<Result<(reqwest::Client, reqwest::Client), String>> = OnceLock::new();
+    match CLIENTS.get_or_init(|| {
+        Ok((build_loopback_client(true)?, build_loopback_client(false)?))
+    }) {
+        Ok((https, http)) => Ok((https, http)),
+        Err(err) => Err(err.clone()),
+    }
+}
+
 async fn antigravity(settings: &Settings) -> Result<Quota, String> {
     let file_identity = read_antigravity_account_from_files();
     let attach_identity = |mut quota: Quota| {
@@ -1175,8 +1233,7 @@ async fn antigravity(settings: &Settings) -> Result<Quota, String> {
         quota
     };
 
-    let https_client = build_loopback_client(true)?;
-    let http_client = build_loopback_client(false)?;
+    let (https_client, http_client) = loopback_clients()?;
 
     let daemon_dir = settings.root("antigravity").join("daemon");
     let endpoints = active_daemon_endpoints(&daemon_dir);
@@ -1186,7 +1243,7 @@ async fn antigravity(settings: &Settings) -> Result<Quota, String> {
     );
     let mut daemon_error: Option<String> = None;
     for endpoint in &endpoints {
-        match fetch_antigravity_daemon_endpoint(&https_client, &http_client, endpoint).await {
+        match fetch_antigravity_daemon_endpoint(https_client, http_client, endpoint).await {
             Ok(quota) => return Ok(attach_identity(quota)),
             Err(AntigravityAttemptError::ServerUnavailable) => continue,
             Err(AntigravityAttemptError::RequestFailed(err)) => {
@@ -1243,7 +1300,7 @@ async fn antigravity(settings: &Settings) -> Result<Quota, String> {
         token,
     };
 
-    match fetch_antigravity_daemon_endpoint(&https_client, &http_client, &fallback_endpoint).await {
+    match fetch_antigravity_daemon_endpoint(https_client, http_client, &fallback_endpoint).await {
         Ok(quota) => Ok(attach_identity(quota)),
         Err(AntigravityAttemptError::ServerUnavailable) => {
             Err("Antigravity 本地服务未运行，请打开 Antigravity 以刷新额度。".into())

@@ -1,6 +1,7 @@
+use std::cell::Cell;
 use std::str::FromStr;
 
-use chrono::{Local, NaiveDate, TimeZone, Utc};
+use chrono::{Datelike, Local, NaiveDate, Offset, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
 const CONTENT_PREVIEW_MAX_CHARS: usize = 160;
@@ -22,11 +23,11 @@ impl StatisticsTimeZone {
     }
 
     pub fn date_at_ms(self, timestamp_ms: i64) -> Option<NaiveDate> {
-        let timestamp = chrono::DateTime::<Utc>::from_timestamp_millis(timestamp_ms)?;
-        Some(match self {
-            Self::Utc => timestamp.date_naive(),
-            Self::Local => timestamp.with_timezone(&Local).date_naive(),
-        })
+        match self {
+            Self::Utc => chrono::DateTime::<Utc>::from_timestamp_millis(timestamp_ms)
+                .map(|timestamp| timestamp.date_naive()),
+            Self::Local => fast_local_date_at_ms(timestamp_ms),
+        }
     }
 
     pub fn snapshot_name(self) -> String {
@@ -46,7 +47,7 @@ impl StatisticsTimeZone {
         for message in messages {
             message.date = self
                 .date_at_ms(message.timestamp)
-                .map(|date| date.format("%Y-%m-%d").to_string())
+                .map(format_naive_date)
                 .unwrap_or_default();
         }
     }
@@ -539,9 +540,117 @@ pub(crate) fn strip_date_snapshot(model_id: &str) -> Option<&str> {
     None
 }
 
+pub(crate) fn format_naive_date_buf(date: NaiveDate) -> [u8; 10] {
+    let year = date.year().clamp(0, 9999) as u32;
+    let month = date.month();
+    let day = date.day();
+    [
+        b'0' + ((year / 1000) % 10) as u8,
+        b'0' + ((year / 100) % 10) as u8,
+        b'0' + ((year / 10) % 10) as u8,
+        b'0' + (year % 10) as u8,
+        b'-',
+        b'0' + (month / 10) as u8,
+        b'0' + (month % 10) as u8,
+        b'-',
+        b'0' + (day / 10) as u8,
+        b'0' + (day % 10) as u8,
+    ]
+}
+
+pub(crate) fn format_naive_date(date: NaiveDate) -> String {
+    let buf = format_naive_date_buf(date);
+    String::from_utf8(buf.to_vec()).expect("ASCII YYYY-MM-DD")
+}
+
+pub(crate) fn local_date_in_range(
+    timestamp_ms: i64,
+    since: Option<&str>,
+    until: Option<&str>,
+) -> bool {
+    if since.is_none() && until.is_none() {
+        return true;
+    }
+    let Some(date) = StatisticsTimeZone::Local.date_at_ms(timestamp_ms) else {
+        return since.is_none_or(|s| "" >= s) && until.is_none_or(|u| "" <= u);
+    };
+    let buf = format_naive_date_buf(date);
+    let date_str = std::str::from_utf8(&buf).expect("ASCII YYYY-MM-DD");
+    since.is_none_or(|s| date_str >= s) && until.is_none_or(|u| date_str <= u)
+}
+
+/// Fast `YYYY-MM-DD` parser avoiding `chrono::NaiveDate::parse_from_str` format
+/// string interpretation on hot aggregation loops.
+pub(crate) fn parse_ymd_fast(s: &str) -> Option<NaiveDate> {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return NaiveDate::parse_from_str(s, "%Y-%m-%d").ok();
+    }
+    let digit = |c: u8| -> Option<u32> {
+        c.is_ascii_digit().then(|| u32::from(c - b'0'))
+    };
+    let year = (digit(b[0])? * 1000 + digit(b[1])? * 100 + digit(b[2])? * 10 + digit(b[3])?) as i32;
+    let month = digit(b[5])? * 10 + digit(b[6])?;
+    let day = digit(b[8])? * 10 + digit(b[9])?;
+    NaiveDate::from_ymd_opt(year, month, day)
+}
+
+/// Thread-local 64-slot direct-mapped cache of local UTC offsets keyed by
+/// 30-minute UTC buckets. On Windows, calling `chrono::Local` per message
+/// invokes Win32 timezone APIs tens of thousands of times; verifying both ends
+/// of a 30-minute bucket guarantees exact DST handling while cutting calls by
+/// ~1000x.
+fn fast_local_date_at_ms(timestamp_ms: i64) -> Option<NaiveDate> {
+    const BUCKET_SECS: i64 = 1_800;
+    const EMPTY_KEY: i64 = i64::MIN;
+    const DST_TRANSITION: i32 = i32::MIN;
+
+    thread_local! {
+        static OFFSET_CACHE: Cell<[(i64, i32); 64]> = const { Cell::new([(EMPTY_KEY, 0); 64]) };
+    }
+
+    let secs = timestamp_ms.div_euclid(1_000);
+    let bucket = secs.div_euclid(BUCKET_SECS);
+    let slot = (bucket as usize) & 63;
+
+    let cached_offset = OFFSET_CACHE.with(|cell| {
+        let mut table = cell.get();
+        if table[slot].0 == bucket {
+            return table[slot].1;
+        }
+        let start_secs = bucket.saturating_mul(BUCKET_SECS);
+        let end_secs = start_secs.saturating_add(BUCKET_SECS - 1);
+        let offset = match (
+            chrono::DateTime::<Utc>::from_timestamp(start_secs, 0),
+            chrono::DateTime::<Utc>::from_timestamp(end_secs, 0),
+        ) {
+            (Some(s), Some(e)) => {
+                let os = s.with_timezone(&Local).offset().fix().local_minus_utc();
+                let oe = e.with_timezone(&Local).offset().fix().local_minus_utc();
+                if os == oe {
+                    os
+                } else {
+                    DST_TRANSITION
+                }
+            }
+            _ => DST_TRANSITION,
+        };
+        table[slot] = (bucket, offset);
+        cell.set(table);
+        offset
+    });
+
+    if cached_offset == DST_TRANSITION {
+        return chrono::DateTime::<Utc>::from_timestamp_millis(timestamp_ms)
+            .map(|dt| dt.with_timezone(&Local).date_naive());
+    }
+    let local_secs = secs.checked_add(i64::from(cached_offset))?;
+    chrono::DateTime::<Utc>::from_timestamp(local_secs, 0).map(|dt| dt.date_naive())
+}
+
 fn timestamp_to_date(timestamp_ms: i64) -> String {
     StatisticsTimeZone::Local
         .date_at_ms(timestamp_ms)
-        .map(|date| date.format("%Y-%m-%d").to_string())
+        .map(format_naive_date)
         .unwrap_or_default()
 }

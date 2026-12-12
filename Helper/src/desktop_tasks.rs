@@ -17,6 +17,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use chrono::{Local, TimeZone, Timelike};
@@ -47,6 +48,21 @@ const LEVELDB_TABLE_MAGIC: u64 = 0xDB47_7524_8B80_FB57;
 const LEVELDB_LOG_BLOCK_SIZE: usize = 32_768;
 const LEVELDB_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const CLAUDE_LOG_TAIL_BYTES: u64 = 256 * 1024;
+const SQLITE_RECENT_WRITE_GUARD_MS: i64 = 2_000;
+const AGY_SMALL_ROOT_SET_LIMIT: usize = 32;
+const AGY_HOT_PBTXT_BG_WINDOW_MS: i64 = 15 * 60 * 1000;
+const AGY_COLD_PBTXT_BATCH_BG: usize = 8;
+const AGY_COLD_PBTXT_BATCH_FG: usize = 32;
+const AGY_HOT_CONV_DB_WINDOW_MS: i64 = 10 * 60 * 1000;
+const AGY_COLD_CONV_DB_BATCH: usize = 1;
+const AGY_COLD_STRIDE_BG: u64 = 4;
+const AGY_CONV_DB_CACHE_MAX: usize = 256;
+const CODEX_SMALL_THREAD_SET_LIMIT: usize = 8;
+const CODEX_HOT_ROLLOUT_WINDOW_MS: i64 = 10 * 60 * 1000;
+const CODEX_COLD_ROLLOUT_STRIDE: u64 = 4;
+const CODEX_DIR_AND_AUTH_TTL_MS: i64 = 15_000;
+const CLAUDE_SUPPORT_DIRS_TTL_MS: i64 = 60_000;
+const EXTERNAL_BG_DIR_TTL_MS: i64 = 15_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -285,10 +301,15 @@ struct PendingOpen {
 #[derive(Debug, Default)]
 struct AgyTracker {
     state: AgyTrackerState,
+    dirty: bool,
     has_baseline: bool,
     pending_open: Option<PendingOpen>,
     waiting: HashSet<String>,
-    sessions: HashMap<String, AgySession>,
+    last_active_running: HashSet<String>,
+    last_unread_ids: HashSet<String>,
+    unread_cache_valid: bool,
+    next_no_annotation_expiry_ms: Option<i64>,
+    sessions: Arc<HashMap<String, AgySession>>,
 }
 
 impl AgyTracker {
@@ -339,7 +360,11 @@ impl AgyTracker {
             .focus_changes
             .last()
             .is_none_or(|c| c.session_id.as_deref() != Some(id) || at_ms > c.at_ms);
-        self.state.shown_session_id = Some(id.to_string());
+        if changed {
+            self.state.shown_session_id = Some(id.to_string());
+            self.dirty = true;
+            self.unread_cache_valid = false;
+        }
         if !(changed || force || newer_than_last || self.state.focus_changes.is_empty()) {
             return;
         }
@@ -348,6 +373,7 @@ impl AgyTracker {
             session_id: Some(id.to_string()),
             at_ms,
         });
+        self.dirty = true;
     }
 
     fn is_explicitly_read(&self, id: &str) -> bool {
@@ -364,6 +390,7 @@ impl AgyTracker {
         annotation_s > 0 && annotation_s >= session.last_modified_s
     }
 
+    #[cfg(test)]
     fn update(
         &mut self,
         sessions: &HashMap<String, AgySession>,
@@ -372,6 +399,49 @@ impl AgyTracker {
         antigravity_active: bool,
         now_ms: i64,
     ) -> HashSet<String> {
+        let shared = Arc::new(sessions.clone());
+        self.update_shared(&shared, active_running, waiting, antigravity_active, now_ms)
+    }
+
+    fn update_shared(
+        &mut self,
+        sessions: &Arc<HashMap<String, AgySession>>,
+        active_running: &HashSet<String>,
+        waiting: &HashSet<String>,
+        antigravity_active: bool,
+        now_ms: i64,
+    ) -> HashSet<String> {
+        let same_sessions = self.has_baseline && Arc::ptr_eq(&self.sessions, sessions);
+        let same_running = self.has_baseline && self.last_active_running == *active_running;
+        let same_waiting = self.has_baseline && self.waiting == *waiting;
+
+        if same_sessions
+            && same_running
+            && same_waiting
+            && self.pending_open.is_none()
+            && !antigravity_active
+            && self.unread_cache_valid
+            && self
+                .next_no_annotation_expiry_ms
+                .is_none_or(|expiry| now_ms < expiry)
+        {
+            if self
+                .state
+                .focus_changes
+                .iter()
+                .any(|c| now_ms - c.at_ms >= VISIT_HISTORY_MS)
+            {
+                let before = self.state.focus_changes.len();
+                self.state
+                    .focus_changes
+                    .retain(|c| now_ms - c.at_ms < VISIT_HISTORY_MS);
+                if self.state.focus_changes.len() != before {
+                    self.dirty = true;
+                }
+            }
+            return self.last_unread_ids.clone();
+        }
+
         if let Some(pending) = self.pending_open.as_mut() {
             if now_ms - pending.at_ms >= OPEN_SWITCH_LAG_MS {
                 self.pending_open = None;
@@ -399,12 +469,13 @@ impl AgyTracker {
             if self.state.shown_session_id.is_none() {
                 if let Some((id, at)) = Self::initial_shown(sessions) {
                     self.state.shown_session_id = Some(id.clone());
+                    self.dirty = true;
                     if self.state.focus_changes.is_empty() {
                         self.state.focus_changes.push(FocusChange { session_id: Some(id), at_ms: at });
                     }
                 }
             }
-        } else {
+        } else if !same_sessions {
             let progress = &self.state.progress;
             let did_advance_in_background = |target_id: &str| -> bool {
                 if antigravity_active {
@@ -447,16 +518,26 @@ impl AgyTracker {
                     if is_open_switch_side_effect(switch_check_id, current_view) || advanced_in_background {
                         if had_unread_turn {
                             let entry = self.state.unseen_view_millis.entry(id.clone()).or_insert(0);
-                            *entry = (*entry).max(current_view);
+                            let next_val = (*entry).max(current_view);
+                            if next_val != *entry {
+                                *entry = next_val;
+                                self.dirty = true;
+                            }
                         }
                     } else {
-                        self.state.unseen_view_millis.remove(id);
-                        if !session.marked_as_unread {
-                            self.state.waiting_unread_ids.remove(id);
+                        if self.state.unseen_view_millis.remove(id).is_some() {
+                            self.dirty = true;
+                        }
+                        if !session.marked_as_unread && self.state.waiting_unread_ids.remove(id) {
+                            self.dirty = true;
                         }
                         if !is_working && session.last_modified_s > 0 {
-                            let viewed = self.state.viewed_seconds.entry(id.clone()).or_insert(0);
-                            *viewed = (*viewed).max(session.last_modified_s);
+                            let prev = self.state.viewed_seconds.get(id).copied();
+                            let next_val = prev.unwrap_or(0).max(session.last_modified_s);
+                            if prev != Some(next_val) {
+                                self.state.viewed_seconds.insert(id.clone(), next_val);
+                                self.dirty = true;
+                            }
                         }
                     }
                 }
@@ -504,29 +585,44 @@ impl AgyTracker {
             };
             session.id == shown_id || session.parent_conversation_id.as_deref() == Some(shown_id)
         };
-        for id in waiting.difference(&self.waiting) {
-            if sessions.get(id).is_some_and(|s| !is_shown_in_foreground(s)) {
-                self.state.waiting_unread_ids.insert(id.clone());
+        if !same_waiting {
+            for id in waiting.difference(&self.waiting) {
+                if sessions.get(id).is_some_and(|s| !is_shown_in_foreground(s))
+                    && self.state.waiting_unread_ids.insert(id.clone())
+                {
+                    self.dirty = true;
+                }
             }
         }
-        let unseen_for_waiting = self.state.unseen_view_millis.clone();
-        self.state.waiting_unread_ids.retain(|id| {
-            let Some(session) = sessions.get(id) else {
-                return false;
-            };
-            if !waiting.contains(id) || is_shown_in_foreground(session) {
-                return false;
+        if !self.state.waiting_unread_ids.is_empty() {
+            let before = self.state.waiting_unread_ids.len();
+            let AgyTrackerState {
+                waiting_unread_ids,
+                unseen_view_millis,
+                viewed_seconds,
+                ..
+            } = &mut self.state;
+            waiting_unread_ids.retain(|id| {
+                let Some(session) = sessions.get(id) else {
+                    return false;
+                };
+                if !waiting.contains(id) || is_shown_in_foreground(session) {
+                    return false;
+                }
+                if session.marked_as_unread {
+                    return true;
+                }
+                let annotation_s = Self::effective_annotation_view_s(
+                    session,
+                    unseen_view_millis.get(id).copied(),
+                );
+                let viewed = annotation_s.max(viewed_seconds.get(id).copied().unwrap_or(0));
+                viewed < session.last_modified_s
+            });
+            if self.state.waiting_unread_ids.len() != before {
+                self.dirty = true;
             }
-            if session.marked_as_unread {
-                return true;
-            }
-            let annotation_s = Self::effective_annotation_view_s(
-                session,
-                unseen_for_waiting.get(id).copied(),
-            );
-            let viewed = annotation_s.max(self.state.viewed_seconds.get(id).copied().unwrap_or(0));
-            viewed < session.last_modified_s
-        });
+        }
 
         if self.has_baseline && antigravity_active && active_shown.is_some() {
             for (id, session) in sessions.iter().filter(|(_, s)| !s.archived) {
@@ -534,49 +630,104 @@ impl AgyTracker {
                     && !active_running.contains(id)
                     && session.last_modified_s > 0
                 {
-                    let viewed = self.state.viewed_seconds.entry(id.clone()).or_insert(0);
-                    *viewed = (*viewed).max(session.last_modified_s);
-                    self.state.unseen_view_millis.remove(id);
+                    let prev = self.state.viewed_seconds.get(id).copied();
+                    let next_val = prev.unwrap_or(0).max(session.last_modified_s);
+                    if prev != Some(next_val) {
+                        self.state.viewed_seconds.insert(id.clone(), next_val);
+                        self.dirty = true;
+                    }
+                    if self.state.unseen_view_millis.remove(id).is_some() {
+                        self.dirty = true;
+                    }
                 }
             }
         }
 
-        self.sessions = sessions.clone();
-        self.waiting = waiting.clone();
-        self.state.progress = sessions
-            .iter()
-            .map(|(id, s)| {
-                (
-                    id.clone(),
-                    AgyProgress {
-                        last_modified_seconds: s.last_modified_s,
-                        is_working: active_running.contains(id),
-                        last_focus_millis: Some(s.focus_ms(true)),
-                    },
-                )
-            })
-            .collect();
-        let viewed_snapshot = self.state.viewed_seconds.clone();
-        self.state.unseen_view_millis.retain(|id, unseen| {
-            let Some(session) = sessions.get(id).filter(|s| !s.archived) else {
-                return false;
-            };
-            let view = session.focus_ms(false);
-            view > 0
-                && view <= *unseen
-                && viewed_snapshot.get(id).copied().unwrap_or(0) < session.last_modified_s
-        });
-        let unseen_snapshot = self.state.unseen_view_millis.clone();
-        self.state.viewed_seconds.retain(|id, viewed| {
-            let Some(session) = sessions.get(id).filter(|s| !s.archived) else {
-                return false;
-            };
-            Self::effective_annotation_view_s(session, unseen_snapshot.get(id).copied()) < *viewed
-        });
-        self.state.focus_changes.retain(|c| now_ms - c.at_ms < VISIT_HISTORY_MS);
+        if !same_sessions {
+            self.sessions = Arc::clone(sessions);
+        }
+        if !same_waiting {
+            self.waiting = waiting.clone();
+        }
+        if !(same_sessions && same_running) {
+            if !same_running {
+                self.last_active_running = active_running.clone();
+            }
+            if !same_sessions {
+                let before = self.state.progress.len();
+                self.state.progress.retain(|id, _| sessions.contains_key(id));
+                if self.state.progress.len() != before {
+                    self.dirty = true;
+                }
+            }
+            for (id, s) in sessions.iter() {
+                let next_prog = AgyProgress {
+                    last_modified_seconds: s.last_modified_s,
+                    is_working: active_running.contains(id),
+                    last_focus_millis: Some(s.focus_ms(true)),
+                };
+                match self.state.progress.get_mut(id) {
+                    Some(existing) if *existing == next_prog => {}
+                    Some(existing) => {
+                        *existing = next_prog;
+                        self.dirty = true;
+                    }
+                    None => {
+                        self.state.progress.insert(id.clone(), next_prog);
+                        self.dirty = true;
+                    }
+                }
+            }
+        }
+
+        if !self.state.unseen_view_millis.is_empty() {
+            let before = self.state.unseen_view_millis.len();
+            let AgyTrackerState {
+                unseen_view_millis,
+                viewed_seconds,
+                ..
+            } = &mut self.state;
+            unseen_view_millis.retain(|id, unseen| {
+                let Some(session) = sessions.get(id).filter(|s| !s.archived) else {
+                    return false;
+                };
+                let view = session.focus_ms(false);
+                view > 0
+                    && view <= *unseen
+                    && viewed_seconds.get(id).copied().unwrap_or(0) < session.last_modified_s
+            });
+            if self.state.unseen_view_millis.len() != before {
+                self.dirty = true;
+            }
+        }
+        if !self.state.viewed_seconds.is_empty() {
+            let before = self.state.viewed_seconds.len();
+            let AgyTrackerState {
+                unseen_view_millis,
+                viewed_seconds,
+                ..
+            } = &mut self.state;
+            viewed_seconds.retain(|id, viewed| {
+                let Some(session) = sessions.get(id).filter(|s| !s.archived) else {
+                    return false;
+                };
+                Self::effective_annotation_view_s(session, unseen_view_millis.get(id).copied()) < *viewed
+            });
+            if self.state.viewed_seconds.len() != before {
+                self.dirty = true;
+            }
+        }
+        if !self.state.focus_changes.is_empty() {
+            let before = self.state.focus_changes.len();
+            self.state.focus_changes.retain(|c| now_ms - c.at_ms < VISIT_HISTORY_MS);
+            if self.state.focus_changes.len() != before {
+                self.dirty = true;
+            }
+        }
         self.has_baseline = true;
 
-        sessions
+        let mut next_no_annotation_expiry: Option<i64> = None;
+        let unread_ids: HashSet<String> = sessions
             .iter()
             .filter(|(_, s)| !s.archived)
             .filter_map(|(id, session)| {
@@ -596,6 +747,11 @@ impl AgyTracker {
                     if !recent {
                         return None;
                     }
+                    if let Some(m) = session.last_modified_ms {
+                        let exp = m.saturating_add(NO_ANNOTATION_WINDOW_MS);
+                        next_no_annotation_expiry =
+                            Some(next_no_annotation_expiry.map_or(exp, |cur| cur.min(exp)));
+                    }
                 }
                 let annotation_s = Self::effective_annotation_view_s(
                     session,
@@ -604,16 +760,30 @@ impl AgyTracker {
                 let viewed = annotation_s.max(self.state.viewed_seconds.get(id).copied().unwrap_or(0));
                 (session.last_modified_s > viewed).then(|| id.clone())
             })
-            .collect()
+            .collect();
+        self.last_unread_ids = unread_ids.clone();
+        self.next_no_annotation_expiry_ms = next_no_annotation_expiry;
+        self.unread_cache_valid = true;
+        unread_ids
     }
 
     /// The user opened (or dismissed) the conversation from TokenBar.
     fn mark_viewed(&mut self, id: &str, effective_ms: i64, now_ms: i64, open_switch: bool) {
         let modified = self.sessions.get(id).map_or(0, |s| s.last_modified_s);
-        let viewed = self.state.viewed_seconds.entry(id.to_string()).or_insert(0);
-        *viewed = (*viewed).max(modified.max(effective_ms.div_euclid(1000)));
-        self.state.unseen_view_millis.remove(id);
-        self.state.waiting_unread_ids.remove(id);
+        let target = modified.max(effective_ms.div_euclid(1000));
+        let prev = self.state.viewed_seconds.get(id).copied();
+        let next_val = prev.unwrap_or(0).max(target);
+        if prev != Some(next_val) {
+            self.state.viewed_seconds.insert(id.to_string(), next_val);
+            self.dirty = true;
+        }
+        if self.state.unseen_view_millis.remove(id).is_some() {
+            self.dirty = true;
+        }
+        if self.state.waiting_unread_ids.remove(id) {
+            self.dirty = true;
+        }
+        self.unread_cache_valid = false;
         if open_switch {
             let focus_id = self
                 .sessions
@@ -686,6 +856,7 @@ enum ClaudeShownSession {
 #[derive(Debug, Default)]
 struct ClaudeTracker {
     state: ClaudeTrackerState,
+    dirty: bool,
     has_baseline: bool,
     waiting: HashSet<String>,
     sessions: HashMap<String, ClaudeSession>,
@@ -734,46 +905,65 @@ impl ClaudeTracker {
                             until_seen: None,
                         },
                     );
+                    self.dirty = true;
                 }
             }
         }
 
         self.sessions = sessions.clone();
-        self.state.progress = sessions
-            .iter()
-            .map(|(id, s)| {
-                (
-                    id.clone(),
-                    ClaudeProgress {
-                        completed_turns: s.completed_turns,
-                        last_focused_at: s.last_focused_at,
-                    },
-                )
-            })
-            .collect();
-        self.has_baseline = true;
-        self.waiting = waiting.clone();
-
-        self.state.overrides.retain(|id, o| {
-            if o.until_seen == Some(true) {
-                return sessions.contains_key(id);
-            }
-            if o.is_unread == store.contains(id) {
-                return false;
-            }
-            if waiting.contains(id) {
-                return true;
-            }
-            if now_ms >= o.since_ms + CLAUDE_OVERRIDE_LIFETIME_MS {
-                return false;
-            }
-            if let Some(recorded) = o.recorded_turns {
-                if sessions.get(id).map_or(i64::MAX, |s| s.completed_turns) <= recorded {
-                    return true;
+        let before_prog = self.state.progress.len();
+        self.state.progress.retain(|id, _| sessions.contains_key(id));
+        if self.state.progress.len() != before_prog {
+            self.dirty = true;
+        }
+        for (id, s) in sessions {
+            let next_prog = ClaudeProgress {
+                completed_turns: s.completed_turns,
+                last_focused_at: s.last_focused_at,
+            };
+            match self.state.progress.get_mut(id) {
+                Some(existing) if *existing == next_prog => {}
+                Some(existing) => {
+                    *existing = next_prog;
+                    self.dirty = true;
+                }
+                None => {
+                    self.state.progress.insert(id.clone(), next_prog);
+                    self.dirty = true;
                 }
             }
-            store_committed_at_ms <= o.since_ms + CLAUDE_STORE_COMMIT_MARGIN_MS
-        });
+        }
+        self.has_baseline = true;
+        if self.waiting != *waiting {
+            self.waiting = waiting.clone();
+        }
+
+        if !self.state.overrides.is_empty() {
+            let before = self.state.overrides.len();
+            self.state.overrides.retain(|id, o| {
+                if o.until_seen == Some(true) {
+                    return sessions.contains_key(id);
+                }
+                if o.is_unread == store.contains(id) {
+                    return false;
+                }
+                if waiting.contains(id) {
+                    return true;
+                }
+                if now_ms >= o.since_ms + CLAUDE_OVERRIDE_LIFETIME_MS {
+                    return false;
+                }
+                if let Some(recorded) = o.recorded_turns {
+                    if sessions.get(id).map_or(i64::MAX, |s| s.completed_turns) <= recorded {
+                        return true;
+                    }
+                }
+                store_committed_at_ms <= o.since_ms + CLAUDE_STORE_COMMIT_MARGIN_MS
+            });
+            if self.state.overrides.len() != before {
+                self.dirty = true;
+            }
+        }
 
         store
             .iter()
@@ -819,37 +1009,40 @@ impl ClaudeTracker {
                 continue;
             };
             if session.last_focused_at > previous.last_focused_at {
-                self.state.overrides.insert(
-                    id.clone(),
-                    ClaudeOverride {
-                        is_unread: false,
-                        since_ms: session.last_focused_at,
-                        recorded_turns: None,
-                        until_seen: None,
-                    },
-                );
+                let next_ov = ClaudeOverride {
+                    is_unread: false,
+                    since_ms: session.last_focused_at,
+                    recorded_turns: None,
+                    until_seen: None,
+                };
+                if self.state.overrides.get(id) != Some(&next_ov) {
+                    self.state.overrides.insert(id.clone(), next_ov);
+                    self.dirty = true;
+                }
             }
             let is_unseen = shown_id.as_deref() == Some(id.as_str()) && !is_claude_active;
             if session.completed_turns > previous.completed_turns {
-                self.state.overrides.insert(
-                    id.clone(),
-                    ClaudeOverride {
-                        is_unread: shown_id.as_deref() != Some(id.as_str()) || is_unseen,
-                        since_ms: session.modified_ms,
-                        recorded_turns: None,
-                        until_seen: is_unseen.then_some(true),
-                    },
-                );
+                let next_ov = ClaudeOverride {
+                    is_unread: shown_id.as_deref() != Some(id.as_str()) || is_unseen,
+                    since_ms: session.modified_ms,
+                    recorded_turns: None,
+                    until_seen: is_unseen.then_some(true),
+                };
+                if self.state.overrides.get(id) != Some(&next_ov) {
+                    self.state.overrides.insert(id.clone(), next_ov);
+                    self.dirty = true;
+                }
             } else if finished_turns.contains(id) {
-                self.state.overrides.insert(
-                    id.clone(),
-                    ClaudeOverride {
-                        is_unread: shown_id.as_deref() != Some(id.as_str()) || is_unseen,
-                        since_ms: now_ms,
-                        recorded_turns: Some(session.completed_turns),
-                        until_seen: is_unseen.then_some(true),
-                    },
-                );
+                let next_ov = ClaudeOverride {
+                    is_unread: shown_id.as_deref() != Some(id.as_str()) || is_unseen,
+                    since_ms: now_ms,
+                    recorded_turns: Some(session.completed_turns),
+                    until_seen: is_unseen.then_some(true),
+                };
+                if self.state.overrides.get(id) != Some(&next_ov) {
+                    self.state.overrides.insert(id.clone(), next_ov);
+                    self.dirty = true;
+                }
             }
         }
     }
@@ -888,6 +1081,17 @@ struct PersistedState {
     agy_cache_notified: BTreeMap<String, i64>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedStateRef<'a> {
+    antigravity: Option<&'a AgyTrackerState>,
+    claude: Option<&'a ClaudeTrackerState>,
+    dismissed: &'a BTreeMap<String, i64>,
+    read_history: &'a [DesktopRecentTask],
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    agy_cache_notified: &'a BTreeMap<String, i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileStamp {
     modified_ms: i64,
@@ -915,7 +1119,7 @@ struct CodexThread {
     updated_at_ms: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct AgyDbRow {
     id: String,
     title: Option<String>,
@@ -933,14 +1137,95 @@ struct AgyDbRow {
     killed: bool,
 }
 
+#[derive(Debug)]
+struct AgyDbSnapshot {
+    archived_ids: HashSet<String>,
+    extra_parents: HashMap<String, String>,
+    raws: BTreeMap<String, AgyDbRow>,
+    root_ids: Vec<String>,
+    eligible_root_ids: Vec<String>,
+    active_raw_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 struct AgyDbCache {
     db_path: PathBuf,
     db_stamp: FileStamp,
     wal_stamp: Option<FileStamp>,
-    archived_ids: HashSet<String>,
-    extra_parents: HashMap<String, String>,
-    raws: BTreeMap<String, AgyDbRow>,
+    change_counter: Option<u32>,
+    wal_sig: Option<[u8; 48]>,
+    needs_post_tick_verify: bool,
+    generation: u64,
+    snapshot: Arc<AgyDbSnapshot>,
+}
+
+#[derive(Debug, Clone)]
+struct AgyConvDbEntry {
+    db_stamp: FileStamp,
+    wal_stamp: Option<FileStamp>,
+    change_counter: Option<u32>,
+    wal_sig: Option<[u8; 48]>,
+    needs_post_tick_verify: bool,
+    latest_mtime_ms: Option<i64>,
+    last_step_status: Option<i64>,
+    running_steps: BTreeMap<i64, Option<i64>>,
+}
+
+#[derive(Debug, Clone)]
+enum AgyConvDbSlot {
+    Missing,
+    Present(AgyConvDbEntry),
+}
+
+#[derive(Debug, Clone)]
+struct CachedSideBase {
+    id: String,
+    parent_id: String,
+    title: String,
+    workspace_path: Option<String>,
+    last_modified_ms: Option<i64>,
+    last_user_input_ms: Option<i64>,
+    last_user_input_step_index: Option<i64>,
+    killed: bool,
+    active_status: bool,
+    not_fully_idle: bool,
+    transcript_path: PathBuf,
+    transcript_stamp: Option<FileStamp>,
+    side_pbtxt_stamp: Option<FileStamp>,
+    step_summary: Option<(bool, Option<i64>, Option<i64>)>,
+}
+
+#[derive(Debug, Default)]
+struct AgySessionCache {
+    root: PathBuf,
+    db_generation: u64,
+    initialized: bool,
+    annotations_dir_stamp: Option<FileStamp>,
+    root_annotations: HashMap<String, (Option<Arc<PbtxtAnnotation>>, Option<FileStamp>)>,
+    pbtxt_side_parents: HashMap<String, String>,
+    root_swarms: HashMap<String, (FileStamp, Arc<AgySwarmManifest>)>,
+    /// `None` caches skipped/archived/empty side candidates to avoid repeated `stat()` storms.
+    side_sessions: HashMap<String, Option<CachedSideBase>>,
+    child_created_ms: HashMap<String, Option<i64>>,
+    cold_pbtxt_cursor: usize,
+    cold_swarm_cursor: usize,
+    cold_swarm_tick: u64,
+    cold_side_cursor: usize,
+    cold_side_tick: u64,
+    sessions: Arc<HashMap<String, AgySession>>,
+    sessions_generation: u64,
+    next_quiet_expiry_ms: Option<i64>,
+    delegating_ids: HashSet<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ExternalBgTaskRecord {
+    platform: String,
+    thread_id: String,
+    task_id: String,
+    created_ms: i64,
+    started_ms: i64,
+    activity: String,
 }
 
 #[derive(Debug, Clone)]
@@ -948,16 +1233,19 @@ struct CodexDbCache {
     db_path: PathBuf,
     db_stamp: FileStamp,
     wal_stamp: Option<FileStamp>,
-    legacy_unread_ids: HashSet<String>,
-    unread_ids: HashSet<String>,
-    threads: Vec<CodexThread>,
+    change_counter: Option<u32>,
+    wal_sig: Option<[u8; 48]>,
+    needs_post_tick_verify: bool,
+    legacy_unread_gen: u64,
+    unread_ids: Arc<HashSet<String>>,
+    threads: Arc<Vec<CodexThread>>,
 }
 
 #[derive(Debug, Clone)]
 struct ClaudeLevelDbCache {
     dir: PathBuf,
     stamp: BTreeMap<PathBuf, FileStamp>,
-    unread_ids: HashSet<String>,
+    unread_ids: Arc<HashSet<String>>,
     committed_at_ms: i64,
 }
 
@@ -1025,45 +1313,61 @@ fn default_assistant_gate_path() -> Option<PathBuf> {
 pub struct DesktopTaskMonitor {
     state_path: Option<PathBuf>,
     assistant_gate_path_override: Option<PathBuf>,
-    assistant_gate_cache: Option<(PathBuf, Option<FileStamp>, AssistantGateSnapshot)>,
+    assistant_gate_cache: Option<(PathBuf, Option<FileStamp>, Arc<AssistantGateSnapshot>)>,
     agy: AgyTracker,
     claude: ClaudeTracker,
     claude_support_dirs_override: Option<Vec<PathBuf>>,
+    claude_support_dirs_cache: Option<(i64, Vec<PathBuf>)>,
     dismissed: BTreeMap<String, i64>,
     read_history: Vec<DesktopRecentTask>,
     last_saved: Vec<u8>,
+    persisted_dirty: bool,
 
     foreground_platform: Option<String>,
     apps: HashMap<String, AppState>,
     visits: HashMap<String, Vec<Visit>>,
     reported: HashMap<String, Vec<DesktopUnreadTask>>,
     held: HashMap<String, HashMap<String, HeldTask>>,
-    existing: HashMap<String, Option<HashSet<String>>>,
+    existing: HashMap<String, Option<Arc<HashSet<String>>>>,
     opened_at: HashMap<String, HashMap<String, i64>>,
     opens: HashMap<String, Vec<(String, i64)>>,
     running_ids: HashMap<String, HashSet<String>>,
     previous: DesktopTaskSnapshot,
     finished_turns: HashMap<String, (DesktopRecentTask, i64)>,
 
-    pbtxt_cache: HashMap<PathBuf, (FileStamp, PbtxtAnnotation)>,
+    pbtxt_cache: HashMap<PathBuf, (FileStamp, Arc<PbtxtAnnotation>)>,
     agy_db_cache: Option<AgyDbCache>,
+    agy_db_gen: u64,
+    agy_session_cache: AgySessionCache,
+    agy_conv_db_cache: HashMap<PathBuf, AgyConvDbSlot>,
+    agy_cold_conv_db_cursor: usize,
+    agy_cold_conv_db_tick: u64,
+    agy_last_sessions_gen: u64,
+    agy_existing_cache: Option<(u64, Option<String>, Arc<HashSet<String>>)>,
     agy_turns: HashMap<PathBuf, AgyTurnProgress>,
     agy_backgrounds: HashMap<PathBuf, AgyBackgroundProgress>,
     agy_background_ids: HashSet<String>,
     agy_subagent_cache: HashMap<PathBuf, (FileStamp, AgySubagentMeta)>,
-    agy_swarm_cache: HashMap<PathBuf, (FileStamp, AgySwarmManifest)>,
-    agy_assistant_cache: Option<(PathBuf, Option<FileStamp>, AgyAssistantParsedState)>,
+    agy_swarm_cache: HashMap<PathBuf, (FileStamp, Arc<AgySwarmManifest>)>,
+    agy_assistant_cache: Option<(PathBuf, Option<FileStamp>, Arc<AgyAssistantParsedState>)>,
+    external_bg_dir_cache: Option<(PathBuf, i64, Option<PathBuf>)>,
+    external_bg_cache: HashMap<PathBuf, (FileStamp, Option<ExternalBgTaskRecord>)>,
     active_agy_assistant_id: Option<String>,
     agy_cache_notified: BTreeMap<String, i64>,
     agy_cache_in_flight: HashMap<String, (i64, i64)>,
     agy_cache_signals: HashMap<PathBuf, (FileStamp, AgyCacheSignals)>,
     last_agy_cache_scan_ms: Option<i64>,
+    codex_state_db_cache: Option<(PathBuf, i64, Option<FileStamp>, Option<PathBuf>)>,
     codex_db_cache: Option<CodexDbCache>,
     codex_turns: HashMap<PathBuf, CodexTurnProgress>,
+    codex_rollout_stamps: HashMap<PathBuf, Option<FileStamp>>,
+    codex_cold_rollout_cursor: usize,
+    codex_cold_rollout_tick: u64,
     codex_previews: HashMap<PathBuf, (FileStamp, CodexPreview)>,
-    codex_unread_cache: Option<(PathBuf, FileStamp, HashSet<String>)>,
+    codex_unread_cache: Option<(PathBuf, FileStamp, Option<String>, u64, Arc<HashSet<String>>)>,
+    codex_unread_gen: u64,
     codex_activity_ms: HashMap<String, i64>,
-    codex_identity_cache: Option<(PathBuf, Option<FileStamp>, Option<String>)>,
+    codex_identity_cache: Option<(PathBuf, i64, Option<FileStamp>, Option<String>)>,
 
     claude_turns: HashMap<PathBuf, (FileStamp, ClaudeTurnStatus)>,
     claude_activities: HashMap<PathBuf, ClaudeActivityProgress>,
@@ -1101,9 +1405,11 @@ impl DesktopTaskMonitor {
             agy: AgyTracker::restore(persisted.antigravity),
             claude: ClaudeTracker::restore(persisted.claude),
             claude_support_dirs_override: None,
+            claude_support_dirs_cache: None,
             dismissed: persisted.dismissed,
             read_history: persisted.read_history,
             last_saved,
+            persisted_dirty: true,
             foreground_platform: None,
             apps: HashMap::new(),
             visits: HashMap::new(),
@@ -1117,21 +1423,35 @@ impl DesktopTaskMonitor {
             finished_turns: HashMap::new(),
             pbtxt_cache: HashMap::new(),
             agy_db_cache: None,
+            agy_db_gen: 0,
+            agy_session_cache: AgySessionCache::default(),
+            agy_conv_db_cache: HashMap::new(),
+            agy_cold_conv_db_cursor: 0,
+            agy_cold_conv_db_tick: 0,
+            agy_last_sessions_gen: 0,
+            agy_existing_cache: None,
             agy_turns: HashMap::new(),
             agy_backgrounds: HashMap::new(),
             agy_background_ids: HashSet::new(),
             agy_subagent_cache: HashMap::new(),
             agy_swarm_cache: HashMap::new(),
             agy_assistant_cache: None,
+            external_bg_dir_cache: None,
+            external_bg_cache: HashMap::new(),
             active_agy_assistant_id: None,
             agy_cache_notified: persisted.agy_cache_notified,
             agy_cache_in_flight: HashMap::new(),
             agy_cache_signals: HashMap::new(),
             last_agy_cache_scan_ms: None,
+            codex_state_db_cache: None,
             codex_db_cache: None,
             codex_turns: HashMap::new(),
+            codex_rollout_stamps: HashMap::new(),
+            codex_cold_rollout_cursor: 0,
+            codex_cold_rollout_tick: 0,
             codex_previews: HashMap::new(),
             codex_unread_cache: None,
+            codex_unread_gen: 0,
             codex_activity_ms: HashMap::new(),
             codex_identity_cache: None,
             claude_turns: HashMap::new(),
@@ -1181,29 +1501,29 @@ impl DesktopTaskMonitor {
         self.assistant_gate_cache = None;
     }
 
-    fn load_assistant_gate(&mut self) -> AssistantGateSnapshot {
+    fn load_assistant_gate(&mut self) -> Arc<AssistantGateSnapshot> {
         let Some(path) = self
             .assistant_gate_path_override
             .clone()
             .or_else(default_assistant_gate_path)
         else {
-            return AssistantGateSnapshot::default();
+            return Arc::new(AssistantGateSnapshot::default());
         };
         let stamp = file_stamp(&path);
         if let Some((cached_path, cached_stamp, cached_doc)) = &self.assistant_gate_cache {
             if cached_path == &path && cached_stamp == &stamp {
-                return cached_doc.clone();
+                return Arc::clone(cached_doc);
             }
         }
-        let doc = if stamp.is_some() {
+        let doc = Arc::new(if stamp.is_some() {
             fs::read(&path)
                 .ok()
                 .and_then(|b| serde_json::from_slice::<AssistantGateSnapshot>(&b).ok())
                 .unwrap_or_default()
         } else {
             AssistantGateSnapshot::default()
-        };
-        self.assistant_gate_cache = Some((path, stamp, doc.clone()));
+        });
+        self.assistant_gate_cache = Some((path, stamp, Arc::clone(&doc)));
         doc
     }
 
@@ -1287,7 +1607,10 @@ impl DesktopTaskMonitor {
     /// Hides a task without opening it, until a newer turn finishes.
     pub fn dismiss(&mut self, platform: &str, id: &str, now_ms: i64) {
         let completed = self.known_task(platform, id).map_or(now_ms, |t| t.completed_at_ms);
-        self.dismissed.insert(task_key(platform, id), completed);
+        let key = task_key(platform, id);
+        if self.dismissed.insert(key, completed) != Some(completed) {
+            self.persisted_dirty = true;
+        }
         if platform == "antigravity" {
             self.agy.mark_viewed(id, now_ms, now_ms, false);
         }
@@ -1338,7 +1661,7 @@ impl DesktopTaskMonitor {
                 pinned_assistant = assistant;
                 assistant_tasks = managed_tasks;
                 active.extend(running);
-                self.accept("antigravity", unread, Some(existing), now_ms);
+                self.accept_shared("antigravity", unread, Some(existing), now_ms);
             }
         }
         if self.is_platform_enabled("codex") {
@@ -1348,7 +1671,7 @@ impl DesktopTaskMonitor {
                     running.iter().filter(|t| !t.is_background).map(|t| t.id.clone()).collect(),
                 );
                 active.extend(running);
-                self.accept("codex", unread, None, now_ms);
+                self.accept_shared("codex", unread, None, now_ms);
             }
         }
         if self.is_platform_enabled("claude") {
@@ -1358,7 +1681,7 @@ impl DesktopTaskMonitor {
                     running.iter().filter(|t| !t.is_background).map(|t| t.id.clone()).collect(),
                 );
                 active.extend(running);
-                self.accept("claude", unread, Some(existing), now_ms);
+                self.accept_shared("claude", unread, Some(existing), now_ms);
             }
         }
 
@@ -1372,12 +1695,14 @@ impl DesktopTaskMonitor {
                 }
             })
             .collect();
-        let dismissed = &self.dismissed;
-        unread.retain(|t| {
-            dismissed
-                .get(&task_key(&t.platform, &t.id))
-                .is_none_or(|&at| t.completed_at_ms > at)
-        });
+        if !self.dismissed.is_empty() {
+            let dismissed = &self.dismissed;
+            unread.retain(|t| {
+                dismissed
+                    .get(&task_key(&t.platform, &t.id))
+                    .is_none_or(|&at| t.completed_at_ms > at)
+            });
+        }
 
         let blocking_keys: HashSet<String> = active
             .iter()
@@ -1392,50 +1717,52 @@ impl DesktopTaskMonitor {
             !blocking_keys.contains(&key) && assistant_key.as_deref() != Some(key.as_str())
         });
 
-        let gate_doc = self.load_assistant_gate();
-        if gate_doc.assistant.enabled {
-            let mut gated_unread = Vec::with_capacity(unread.len());
-            for task in unread {
-                let key = task_key(&task.platform, &task.id);
-                let Some(entry) = gate_doc.gates.get(&key) else {
-                    gated_unread.push(task);
-                    continue;
-                };
-                if entry.status == "silent" && task.completed_at_ms <= entry.updated_at_ms.saturating_add(30_000) {
-                    continue;
+        if !unread.is_empty() {
+            let gate_doc = self.load_assistant_gate();
+            if gate_doc.assistant.enabled {
+                let mut gated_unread = Vec::with_capacity(unread.len());
+                for task in unread {
+                    let key = task_key(&task.platform, &task.id);
+                    let Some(entry) = gate_doc.gates.get(&key) else {
+                        gated_unread.push(task);
+                        continue;
+                    };
+                    if entry.status == "silent" && task.completed_at_ms <= entry.updated_at_ms.saturating_add(30_000) {
+                        continue;
+                    }
+                    let is_reviewing = entry.status == "reviewing"
+                        && now_ms < entry.expires_at_ms
+                        && task.completed_at_ms <= entry.updated_at_ms.saturating_add(30_000)
+                        && !self.is_task_waiting_for_user(&task.platform, &task.id);
+                    if !is_reviewing {
+                        gated_unread.push(task);
+                        continue;
+                    }
+                    let already_fg = active
+                        .iter()
+                        .any(|r| !r.is_background && r.platform == task.platform && r.id == task.id);
+                    if !already_fg {
+                        active.push(DesktopRunningTask {
+                            id: task.id.clone(),
+                            platform: task.platform.clone(),
+                            title: task.title.clone(),
+                            workspace_path: task.workspace_path.clone(),
+                            workspace_label: task.workspace_label.clone(),
+                            started_at_ms: entry.turn_completed_at_ms.unwrap_or(task.completed_at_ms),
+                            current_step: Some(
+                                entry
+                                    .activity
+                                    .clone()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| "助手审阅中…".to_string()),
+                            ),
+                            is_background: false,
+                            blocks_completion: true,
+                        });
+                    }
                 }
-                let is_reviewing = entry.status == "reviewing"
-                    && now_ms < entry.expires_at_ms
-                    && task.completed_at_ms <= entry.updated_at_ms.saturating_add(30_000)
-                    && !self.is_task_waiting_for_user(&task.platform, &task.id);
-                if !is_reviewing {
-                    gated_unread.push(task);
-                    continue;
-                }
-                let already_fg = active
-                    .iter()
-                    .any(|r| !r.is_background && r.platform == task.platform && r.id == task.id);
-                if !already_fg {
-                    active.push(DesktopRunningTask {
-                        id: task.id.clone(),
-                        platform: task.platform.clone(),
-                        title: task.title.clone(),
-                        workspace_path: task.workspace_path.clone(),
-                        workspace_label: task.workspace_label.clone(),
-                        started_at_ms: entry.turn_completed_at_ms.unwrap_or(task.completed_at_ms),
-                        current_step: Some(
-                            entry
-                                .activity
-                                .clone()
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or_else(|| "助手审阅中…".to_string()),
-                        ),
-                        is_background: false,
-                        blocks_completion: true,
-                    });
-                }
+                unread = gated_unread;
             }
-            unread = gated_unread;
         }
 
         active.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms).then_with(|| a.id.cmp(&b.id)));
@@ -1453,15 +1780,21 @@ impl DesktopTaskMonitor {
             .collect();
 
         // Drop dismissals that no longer match a reported or held task.
-        let live: HashSet<String> = PLATFORMS
-            .iter()
-            .flat_map(|p| {
-                let reported = self.reported.get(*p).into_iter().flatten().map(move |t| task_key(p, &t.id));
-                let held = self.held.get(*p).into_iter().flat_map(|h| h.keys()).map(move |id| task_key(p, id));
-                reported.chain(held).collect::<Vec<_>>()
-            })
-            .collect();
-        self.dismissed.retain(|key, _| live.contains(key));
+        if !self.dismissed.is_empty() {
+            let live: HashSet<String> = PLATFORMS
+                .iter()
+                .flat_map(|p| {
+                    let reported = self.reported.get(*p).into_iter().flatten().map(move |t| task_key(p, &t.id));
+                    let held = self.held.get(*p).into_iter().flat_map(|h| h.keys()).map(move |id| task_key(p, id));
+                    reported.chain(held).collect::<Vec<_>>()
+                })
+                .collect();
+            let before = self.dismissed.len();
+            self.dismissed.retain(|key, _| live.contains(key));
+            if self.dismissed.len() != before {
+                self.persisted_dirty = true;
+            }
+        }
 
         let mut by_platform = BTreeMap::new();
         for platform in PLATFORMS {
@@ -1519,10 +1852,15 @@ impl DesktopTaskMonitor {
             return;
         }
         let cutoff = now_ms - AGY_CACHE_RETENTION_MS;
+        let before = self.agy_cache_notified.len();
         self.agy_cache_notified.retain(|_, &mut ms| ms >= cutoff);
+        if self.agy_cache_notified.len() != before {
+            self.persisted_dirty = true;
+        }
         let prev = self.agy_cache_notified.get(session_id).copied().unwrap_or(0);
         if last_turn_ms > prev {
             self.agy_cache_notified.insert(session_id.to_string(), last_turn_ms);
+            self.persisted_dirty = true;
             self.save_if_changed();
         }
     }
@@ -1567,11 +1905,11 @@ impl DesktopTaskMonitor {
         let agy_in_front = self.foreground_platform.as_deref() == Some("antigravity");
         let shown_id = self.agy.state.shown_session_id.clone();
         let brain = antigravity_root.join("brain");
-        let sessions = self.agy.sessions.clone();
+        let sessions = Arc::clone(&self.agy.sessions);
         let mut repo_cache = HashMap::new();
         let mut alerts = Vec::new();
 
-        for (id, session) in &sessions {
+        for (id, session) in sessions.iter() {
             if session.archived
                 || session.killed
                 || session.parent_conversation_id.is_some()
@@ -1692,7 +2030,18 @@ impl DesktopTaskMonitor {
     }
 
     /// Holds the tasks the app no longer reports, unless opened from TokenBar.
+    #[cfg(test)]
     fn accept(&mut self, platform: &str, tasks: Vec<DesktopUnreadTask>, existing: Option<HashSet<String>>, now_ms: i64) {
+        self.accept_shared(platform, tasks, existing.map(Arc::new), now_ms);
+    }
+
+    fn accept_shared(
+        &mut self,
+        platform: &str,
+        tasks: Vec<DesktopUnreadTask>,
+        existing: Option<Arc<HashSet<String>>>,
+        now_ms: i64,
+    ) {
         let ids: HashSet<String> = tasks.iter().map(|t| t.id.clone()).collect();
         let opened = self.opened_at.entry(platform.to_string()).or_default();
         opened.retain(|_, at| now_ms - *at < READ_LAG_MS);
@@ -1728,7 +2077,7 @@ impl DesktopTaskMonitor {
         } else {
             None
         };
-        let existing = self.existing.get(platform).cloned().flatten();
+        let existing = self.existing.get(platform).and_then(|e| e.as_ref().map(Arc::clone));
         let keep: HashMap<String, HeldTask> = held
             .iter()
             .filter(|(id, hold)| {
@@ -1917,7 +2266,10 @@ impl DesktopTaskMonitor {
                     .cloned(),
             );
             history.truncate(READ_HISTORY_LIMIT);
-            self.read_history = history;
+            if self.read_history != history {
+                self.read_history = history;
+                self.persisted_dirty = true;
+            }
         }
         self.read_history
             .iter()
@@ -1931,19 +2283,28 @@ impl DesktopTaskMonitor {
     }
 
     fn save_if_changed(&mut self) {
-        let Some(path) = self.state_path.clone() else {
+        let Some(path) = self.state_path.as_ref() else {
+            self.persisted_dirty = false;
+            self.agy.dirty = false;
+            self.claude.dirty = false;
             return;
         };
-        let persisted = PersistedState {
-            antigravity: Some(self.agy.state.clone()),
-            claude: Some(self.claude.state.clone()),
-            dismissed: self.dismissed.clone(),
-            read_history: self.read_history.clone(),
-            agy_cache_notified: self.agy_cache_notified.clone(),
+        if !self.persisted_dirty && !self.agy.dirty && !self.claude.dirty {
+            return;
+        }
+        let persisted = PersistedStateRef {
+            antigravity: Some(&self.agy.state),
+            claude: Some(&self.claude.state),
+            dismissed: &self.dismissed,
+            read_history: &self.read_history,
+            agy_cache_notified: &self.agy_cache_notified,
         };
         let Ok(bytes) = serde_json::to_vec(&persisted) else {
             return;
         };
+        self.persisted_dirty = false;
+        self.agy.dirty = false;
+        self.claude.dirty = false;
         if bytes == self.last_saved {
             return;
         }
@@ -1951,7 +2312,7 @@ impl DesktopTaskMonitor {
             let _ = fs::create_dir_all(parent);
         }
         let tmp = path.with_extension("tmp");
-        if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, &path).is_ok() {
+        if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, path).is_ok() {
             self.last_saved = bytes;
         }
     }
@@ -1966,17 +2327,24 @@ impl DesktopTaskMonitor {
         now_ms: i64,
     ) -> Option<(
         Vec<DesktopUnreadTask>,
-        HashSet<String>,
+        Arc<HashSet<String>>,
         Vec<DesktopRunningTask>,
         Option<DesktopPinnedAssistant>,
         Vec<DesktopAssistantTask>,
     )> {
         let mut followed = HashSet::new();
-        let sessions = self.read_antigravity_sessions(root, now_ms, &mut followed)?;
+        let (sessions, sessions_gen) = self.read_antigravity_sessions(root, now_ms, &mut followed)?;
+        let sessions_changed = sessions_gen != self.agy_last_sessions_gen;
+        self.agy_last_sessions_gen = sessions_gen;
         let brain = root.join("brain");
         let app = self.app("antigravity");
         let external_bg = if app.running {
-            self.read_external_background_tasks(root, "antigravity", now_ms)
+            self.read_external_background_tasks(
+                root,
+                "antigravity",
+                now_ms,
+                sessions.len() <= AGY_SMALL_ROOT_SET_LIMIT,
+            )
         } else {
             HashMap::new()
         };
@@ -1985,6 +2353,8 @@ impl DesktopTaskMonitor {
         let mut waiting = HashSet::new();
         let mut next_background_ids = HashSet::new();
         let mut blocking_background_ids = HashSet::new();
+        let mut cold_idle_conv_ids: Vec<&str> = Vec::new();
+        let check_all_conv_dbs = sessions_changed || sessions.len() <= AGY_SMALL_ROOT_SET_LIMIT;
 
         for session in sessions.values() {
             if session.archived || session.killed || !app.running {
@@ -2009,84 +2379,121 @@ impl DesktopTaskMonitor {
             if !wants_status_check {
                 continue;
             }
-            let transcript = agy_transcript(&brain, &session.id);
-            let stamp = file_stamp(&transcript);
-            let title = session_title(session.title.as_deref(), session.preview.as_deref(), "Antigravity 会话");
-            let workspace_label = session
-                .workspace_path
-                .as_deref()
-                .and_then(workspace_basename)
-                .map(str::to_string);
-            let mut activity = None;
-            if let Some(stamp) = &stamp {
-                followed.insert(transcript.clone());
-                let turn = self.agy_turn(&transcript, stamp.len);
-                if session.active_status && turn.waiting {
-                    waiting.insert(session.id.clone());
-                    if let Some((ext_started, ext_step)) = external_task {
-                        let ext_blocks = !session
+
+            if session.active_status || session.has_active_delegation {
+                let title = session_title(session.title.as_deref(), session.preview.as_deref(), "Antigravity 会话");
+                let workspace_label = session
+                    .workspace_path
+                    .as_deref()
+                    .and_then(workspace_basename)
+                    .map(str::to_string);
+                if !session.active_status && session.delegation_activity.is_some() {
+                    foreground_ids.insert(session.id.clone());
+                    running.push(DesktopRunningTask {
+                        id: session.id.clone(),
+                        platform: "antigravity".into(),
+                        title,
+                        workspace_path: session.workspace_path.clone(),
+                        workspace_label,
+                        started_at_ms: session
                             .last_user_input_ms
-                            .is_some_and(|u| *ext_started + 1_000 < u)
-                            && now_ms.saturating_sub(*ext_started) < AGY_BG_COMPLETION_HOLD_MS;
-                        next_background_ids.insert(session.id.clone());
-                        if ext_blocks {
-                            blocking_background_ids.insert(session.id.clone());
-                        }
-                        running.push(DesktopRunningTask {
-                            id: session.id.clone(),
-                            platform: "antigravity".into(),
-                            title,
-                            workspace_path: session.workspace_path.clone(),
-                            workspace_label,
-                            started_at_ms: *ext_started,
-                            current_step: (!ext_step.is_empty()).then(|| ext_step.clone()),
-                            is_background: true,
-                            blocks_completion: ext_blocks,
-                        });
-                    }
+                            .or(session.delegation_started_ms)
+                            .or(session.last_modified_ms)
+                            .unwrap_or(now_ms),
+                        current_step: session.delegation_activity.clone(),
+                        is_background: false,
+                        blocks_completion: true,
+                    });
                     continue;
                 }
-                if session.active_status || session.has_active_delegation {
-                    activity = turn.activity();
+                let transcript = agy_transcript(&brain, &session.id);
+                let stamp = file_stamp(&transcript);
+                let mut activity = None;
+                if let Some(stamp) = &stamp {
+                    followed.insert(transcript.clone());
+                    let (turn_waiting, turn_activity) = {
+                        let turn = self.agy_turn(&transcript, stamp.len);
+                        (turn.waiting, turn.activity())
+                    };
+                    if session.active_status && turn_waiting {
+                        waiting.insert(session.id.clone());
+                        if let Some((ext_started, ext_step)) = external_task {
+                            let ext_blocks = !session
+                                .last_user_input_ms
+                                .is_some_and(|u| *ext_started + 1_000 < u)
+                                && now_ms.saturating_sub(*ext_started) < AGY_BG_COMPLETION_HOLD_MS;
+                            next_background_ids.insert(session.id.clone());
+                            if ext_blocks {
+                                blocking_background_ids.insert(session.id.clone());
+                            }
+                            running.push(DesktopRunningTask {
+                                id: session.id.clone(),
+                                platform: "antigravity".into(),
+                                title,
+                                workspace_path: session.workspace_path.clone(),
+                                workspace_label,
+                                started_at_ms: *ext_started,
+                                current_step: (!ext_step.is_empty()).then(|| ext_step.clone()),
+                                is_background: true,
+                                blocks_completion: ext_blocks,
+                            });
+                        }
+                        continue;
+                    }
+                    activity = turn_activity;
                 }
-            }
 
-            let latest_activity = session
-                .last_modified_ms
-                .unwrap_or(0)
-                .max(stamp.as_ref().map_or(0, |s| s.modified_ms));
-            let root_running = session.active_status && now_ms - latest_activity < QUIET_LIMIT_MS;
-            if root_running || session.has_active_delegation {
-                foreground_ids.insert(session.id.clone());
-                let current_step = if root_running {
-                    activity.or_else(|| session.delegation_activity.clone())
-                } else {
-                    session.delegation_activity.clone().or(activity)
-                };
-                running.push(DesktopRunningTask {
-                    id: session.id.clone(),
-                    platform: "antigravity".into(),
-                    title,
-                    workspace_path: session.workspace_path.clone(),
-                    workspace_label,
-                    started_at_ms: session
-                        .last_user_input_ms
-                        .or(session.delegation_started_ms)
-                        .or(session.last_modified_ms)
-                        .unwrap_or(now_ms),
-                    current_step,
-                    is_background: false,
-                    blocks_completion: true,
-                });
-                continue;
+                let latest_activity = session
+                    .last_modified_ms
+                    .unwrap_or(0)
+                    .max(stamp.as_ref().map_or(0, |s| s.modified_ms));
+                let root_running = session.active_status && now_ms - latest_activity < QUIET_LIMIT_MS;
+                if root_running || session.has_active_delegation {
+                    foreground_ids.insert(session.id.clone());
+                    let current_step = if root_running {
+                        activity.or_else(|| session.delegation_activity.clone())
+                    } else {
+                        session.delegation_activity.clone().or(activity)
+                    };
+                    running.push(DesktopRunningTask {
+                        id: session.id.clone(),
+                        platform: "antigravity".into(),
+                        title,
+                        workspace_path: session.workspace_path.clone(),
+                        workspace_label,
+                        started_at_ms: session
+                            .last_user_input_ms
+                            .or(session.delegation_started_ms)
+                            .or(session.last_modified_ms)
+                            .unwrap_or(now_ms),
+                        current_step,
+                        is_background: false,
+                        blocks_completion: true,
+                    });
+                    continue;
+                }
             }
 
             // Do not gate behind `session.not_fully_idle`: `IsDaemon: true` tasks set
             // `not_fully_idle = 0` on the summary row while keeping `steps.status = 2`.
+            let is_hot_conv = check_all_conv_dbs
+                || session.not_fully_idle
+                || external_task.is_some()
+                || self.agy_background_ids.contains(&session.id)
+                || self.agy.waiting.contains(&session.id)
+                || session
+                    .last_modified_ms
+                    .is_some_and(|m| now_ms.saturating_sub(m) < AGY_HOT_CONV_DB_WINDOW_MS);
+            if !is_hot_conv && self.has_empty_cached_conv_db(root, &session.id) {
+                cold_idle_conv_ids.push(session.id.as_str());
+                continue;
+            }
             let db_running_steps = self.read_agy_running_steps(root, &session.id);
             let db_background = if db_running_steps.is_empty() {
                 None
             } else {
+                let transcript = agy_transcript(&brain, &session.id);
+                let stamp = file_stamp(&transcript);
                 if stamp.is_some() {
                     followed.insert(transcript.clone());
                 }
@@ -2102,6 +2509,12 @@ impl DesktopTaskMonitor {
                 )
             };
             if external_task.is_some() || db_background.is_some() {
+                let title = session_title(session.title.as_deref(), session.preview.as_deref(), "Antigravity 会话");
+                let workspace_label = session
+                    .workspace_path
+                    .as_deref()
+                    .and_then(workspace_basename)
+                    .map(str::to_string);
                 next_background_ids.insert(session.id.clone());
                 let mut started_candidates = Vec::new();
                 let mut parts: Vec<String> = Vec::new();
@@ -2151,6 +2564,65 @@ impl DesktopTaskMonitor {
                 });
             }
         }
+
+        // Low-frequency round-robin re-verification of older idle conv DBs verified empty.
+        if !cold_idle_conv_ids.is_empty() {
+            self.agy_cold_conv_db_tick = self.agy_cold_conv_db_tick.wrapping_add(1);
+            if self.agy_cold_conv_db_tick % AGY_COLD_STRIDE_BG == 0 {
+                cold_idle_conv_ids.sort_unstable();
+                let count = cold_idle_conv_ids.len();
+                let batch = AGY_COLD_CONV_DB_BATCH.min(count);
+                let start = self.agy_cold_conv_db_cursor % count;
+                self.agy_cold_conv_db_cursor = (start + batch) % count;
+                for offset in 0..batch {
+                    let id = cold_idle_conv_ids[(start + offset) % count];
+                    let db_running_steps = self.read_agy_running_steps(root, id);
+                    if db_running_steps.is_empty() {
+                        continue;
+                    }
+                    let Some(session) = sessions.get(id) else {
+                        continue;
+                    };
+                    let transcript = agy_transcript(&brain, id);
+                    let stamp = file_stamp(&transcript);
+                    if stamp.is_some() {
+                        followed.insert(transcript.clone());
+                    }
+                    if let Some((bg_started, bg_step, bg_blocks)) = self.agy_background_for_steps(
+                        &transcript,
+                        stamp.as_ref().map_or(0, |s| s.len),
+                        &db_running_steps,
+                        session.last_modified_ms,
+                        app.launched_at_ms,
+                        session.last_user_input_ms,
+                        session.last_user_input_step_index,
+                        now_ms,
+                    ) {
+                        let title = session_title(session.title.as_deref(), session.preview.as_deref(), "Antigravity 会话");
+                        let workspace_label = session
+                            .workspace_path
+                            .as_deref()
+                            .and_then(workspace_basename)
+                            .map(str::to_string);
+                        next_background_ids.insert(session.id.clone());
+                        if bg_blocks {
+                            blocking_background_ids.insert(session.id.clone());
+                        }
+                        running.push(DesktopRunningTask {
+                            id: session.id.clone(),
+                            platform: "antigravity".into(),
+                            title,
+                            workspace_path: session.workspace_path.clone(),
+                            workspace_label,
+                            started_at_ms: bg_started,
+                            current_step: bg_step,
+                            is_background: true,
+                            blocks_completion: bg_blocks,
+                        });
+                    }
+                }
+            }
+        }
         self.agy_background_ids = next_background_ids;
 
         let active_running_ids: HashSet<String> = foreground_ids
@@ -2158,18 +2630,21 @@ impl DesktopTaskMonitor {
             .cloned()
             .collect();
         let active = self.was_active_since("antigravity", self.previous.generated_at_ms);
-        let mut unread_ids = self.agy.update(&sessions, &active_running_ids, &waiting, active, now_ms);
-        let cancelled_ids: Vec<String> = unread_ids
-            .iter()
-            .filter(|id| {
-                !waiting.contains(*id)
-                    && !sessions.get(*id).is_some_and(|s| s.marked_as_unread)
-                    && self
-                        .read_agy_step_summary(root, id)
-                        .is_some_and(|(_, last_status, _)| matches!(last_status, Some(6 | 12)))
-            })
-            .cloned()
-            .collect();
+        let mut unread_ids = self
+            .agy
+            .update_shared(&sessions, &active_running_ids, &waiting, active, now_ms);
+        let mut cancelled_ids = Vec::new();
+        for id in &unread_ids {
+            if waiting.contains(id) || sessions.get(id).is_some_and(|s| s.marked_as_unread) {
+                continue;
+            }
+            if self
+                .read_agy_step_summary(root, id)
+                .is_some_and(|(_, last_status, _)| matches!(last_status, Some(6 | 12)))
+            {
+                cancelled_ids.push(id.clone());
+            }
+        }
         for id in cancelled_ids {
             let last_ms = sessions.get(&id).and_then(|s| s.last_modified_ms).unwrap_or(0);
             if last_ms > 0 {
@@ -2182,11 +2657,29 @@ impl DesktopTaskMonitor {
         self.active_agy_assistant_id = assistant_id.clone();
         if let Some(aid) = &assistant_id {
             unread_ids.remove(aid);
-            self.agy.mark_viewed(aid, now_ms, now_ms, false);
+            if let Some(session) = sessions.get(aid) {
+                let target_s = session.last_modified_s;
+                let already_covered = target_s > 0
+                    && !self.agy.state.unseen_view_millis.contains_key(aid)
+                    && !self.agy.state.waiting_unread_ids.contains(aid)
+                    && self
+                        .agy
+                        .state
+                        .viewed_seconds
+                        .get(aid)
+                        .copied()
+                        .unwrap_or(0)
+                        .max(session.last_user_view_s.unwrap_or(0))
+                        >= target_s;
+                if target_s > 0 && !already_covered {
+                    let last_ms = session.last_modified_ms.unwrap_or(target_s * 1_000);
+                    self.agy.mark_viewed(aid, last_ms, now_ms, false);
+                }
+            }
         }
-        let pinned_assistant = assistant_state.assistant.map(|(aid, configured_title)| {
-            let session = sessions.get(&aid);
-            let running_task = running.iter().find(|t| t.id == aid);
+        let pinned_assistant = assistant_state.assistant.as_ref().map(|(aid, configured_title)| {
+            let session = sessions.get(aid);
+            let running_task = running.iter().find(|t| &t.id == aid);
             let workspace_path = running_task
                 .and_then(|t| t.workspace_path.clone())
                 .or_else(|| session.and_then(|s| s.workspace_path.clone()));
@@ -2195,11 +2688,11 @@ impl DesktopTaskMonitor {
                 .and_then(workspace_basename)
                 .map(str::to_string);
             DesktopPinnedAssistant {
-                id: aid,
+                id: aid.clone(),
                 platform: "antigravity".into(),
                 title: session
                     .and_then(|s| s.title.clone())
-                    .or(configured_title)
+                    .or_else(|| configured_title.clone())
                     .unwrap_or_else(|| "AGY助手".into()),
                 workspace_path,
                 workspace_label,
@@ -2270,46 +2763,78 @@ impl DesktopTaskMonitor {
                 continue;
             };
             let transcript = agy_transcript(&brain, &id);
-            let turn = file_stamp(&transcript)
-                .map(|stamp| {
+            let (prompt, reply, user_input, last_ms, duration_ms) =
+                if let Some(stamp) = file_stamp(&transcript) {
                     followed.insert(transcript.clone());
-                    self.agy_turn(&transcript, stamp.len)
-                })
-                .unwrap_or_default();
+                    let turn = self.agy_turn(&transcript, stamp.len);
+                    (
+                        turn.prompt.clone(),
+                        turn.reply.clone(),
+                        turn.user_input.clone(),
+                        turn.last_ms,
+                        turn.duration_ms(),
+                    )
+                } else {
+                    (None, None, None, None, None)
+                };
             unread.push(DesktopUnreadTask {
                 id: id.clone(),
                 platform: "antigravity".into(),
-                title: session_title(session.title.as_deref(), turn.prompt.as_deref(), "Antigravity 会话"),
+                title: session_title(session.title.as_deref(), prompt.as_deref(), "Antigravity 会话"),
                 workspace_path: session.workspace_path.clone(),
                 workspace_label: session.workspace_path.as_deref().and_then(workspace_basename).map(str::to_string),
-                completed_at_ms: session.last_modified_ms.or(turn.last_ms).unwrap_or(0),
-                turn_duration_ms: turn.duration_ms(),
-                last_user_prompt: turn.prompt.clone(),
-                last_reply_preview: turn
-                    .reply
-                    .clone()
-                    .or_else(|| turn.user_input.clone())
-                    .or_else(|| session.preview.as_deref().and_then(|p| reply_summary(p))),
+                completed_at_ms: session.last_modified_ms.or(last_ms).unwrap_or(0),
+                turn_duration_ms: duration_ms,
+                last_user_prompt: prompt,
+                last_reply_preview: reply
+                    .or(user_input)
+                    .or_else(|| session.preview.as_deref().and_then(reply_summary)),
                 parent_id: session.parent_conversation_id.clone(),
             });
         }
         self.agy_turns.retain(|p, _| followed.contains(p));
         self.agy_backgrounds.retain(|p, _| followed.contains(p));
-        let existing = sessions
-            .values()
-            .filter(|s| !s.archived && assistant_id.as_deref() != Some(s.id.as_str()))
-            .map(|s| s.id.clone())
-            .collect();
+        let conv_db_limit = (sessions.len() + 64).max(AGY_CONV_DB_CACHE_MAX);
+        if sessions_changed || self.agy_conv_db_cache.len() > conv_db_limit {
+            let conv_dir = root.join("conversations");
+            self.agy_conv_db_cache.retain(|path, _| {
+                if !path.starts_with(&conv_dir) {
+                    return false;
+                }
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|id| sessions.get(id).is_some_and(|s| !s.archived))
+            });
+        }
+        let existing = match &self.agy_existing_cache {
+            Some((cached_gen, cached_aid, cached_set))
+                if *cached_gen == sessions_gen && *cached_aid == assistant_id =>
+            {
+                Arc::clone(cached_set)
+            }
+            _ => {
+                let set = Arc::new(
+                    sessions
+                        .values()
+                        .filter(|s| !s.archived && assistant_id.as_deref() != Some(s.id.as_str()))
+                        .map(|s| s.id.clone())
+                        .collect(),
+                );
+                self.agy_existing_cache = Some((sessions_gen, assistant_id, Arc::clone(&set)));
+                set
+            }
+        };
         Some((unread, existing, running, pinned_assistant, assistant_tasks))
     }
 
-    fn agy_turn(&mut self, path: &Path, len: u64) -> AgyTurn {
-        if let Some(known) = self.agy_turns.get(path) {
-            if known.offset == len {
-                return known.turn.clone();
-            }
-            if known.offset < len {
-                let next = advance_lines(path, known.offset, len, known.clone(), |progress, line| {
+    fn agy_turn(&mut self, path: &Path, len: u64) -> &AgyTurn {
+        let needs_reload = match self.agy_turns.get(path) {
+            Some(known) if known.offset == len => false,
+            _ => true,
+        };
+        if needs_reload {
+            if let Some(known) = self.agy_turns.get(path).filter(|k| k.offset < len).cloned() {
+                let next = advance_lines(path, known.offset, len, known, |progress, line| {
                     if line.contains("\"USER_INPUT\"")
                         || line.contains("\"PLANNER_RESPONSE\"")
                         || line.contains("\"GENERIC\"")
@@ -2317,29 +2842,29 @@ impl DesktopTaskMonitor {
                         progress.turn.apply(line);
                     }
                 });
-                self.agy_turns.insert(path.to_path_buf(), next.clone());
-                return next.turn;
+                self.agy_turns.insert(path.to_path_buf(), next);
+            } else {
+                // Collect lines back to the prompt that opened the latest turn.
+                let mut collected: Vec<String> = Vec::new();
+                let offset = scan_backward(path, len, |line| {
+                    if !(line.contains("\"USER_INPUT\"")
+                        || line.contains("\"PLANNER_RESPONSE\"")
+                        || line.contains("\"GENERIC\""))
+                    {
+                        return false;
+                    }
+                    collected.push(line.to_string());
+                    agy_is_prompt(line)
+                });
+                let mut turn = AgyTurn::default();
+                for line in collected.iter().rev() {
+                    turn.apply(line);
+                }
+                self.agy_turns
+                    .insert(path.to_path_buf(), AgyTurnProgress { offset, turn });
             }
         }
-        // Collect lines back to the prompt that opened the latest turn.
-        let mut collected: Vec<String> = Vec::new();
-        let offset = scan_backward(path, len, |line| {
-            if !(line.contains("\"USER_INPUT\"")
-                || line.contains("\"PLANNER_RESPONSE\"")
-                || line.contains("\"GENERIC\""))
-            {
-                return false;
-            }
-            collected.push(line.to_string());
-            agy_is_prompt(line)
-        });
-        let mut turn = AgyTurn::default();
-        for line in collected.iter().rev() {
-            turn.apply(line);
-        }
-        let progress = AgyTurnProgress { offset, turn };
-        self.agy_turns.insert(path.to_path_buf(), progress.clone());
-        progress.turn
+        &self.agy_turns.get(path).expect("inserted").turn
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2415,14 +2940,50 @@ impl DesktopTaskMonitor {
         ))
     }
 
-    /// Returns `(has_running_steps, last_step_status, latest_db_mtime_ms)` for `conversations/<id>.db`.
-    fn read_agy_step_summary(&self, root: &Path, id: &str) -> Option<(bool, Option<i64>, Option<i64>)> {
+    fn has_empty_cached_conv_db(&self, root: &Path, id: &str) -> bool {
+        if !is_safe_agy_id(id) {
+            return true;
+        }
+        let db_path = root.join("conversations").join(format!("{id}.db"));
+        match self.agy_conv_db_cache.get(&db_path) {
+            Some(AgyConvDbSlot::Missing) => true,
+            Some(AgyConvDbSlot::Present(e)) => {
+                !e.needs_post_tick_verify && e.running_steps.is_empty()
+            }
+            None => false,
+        }
+    }
+
+    fn read_agy_conv_db_cached(&mut self, root: &Path, id: &str) -> Option<&AgyConvDbEntry> {
         if !is_safe_agy_id(id) {
             return None;
         }
         let db_path = root.join("conversations").join(format!("{id}.db"));
-        let db_stamp = file_stamp(&db_path)?;
-        let wal_stamp = file_stamp(&PathBuf::from(format!("{}-wal", db_path.display())));
+        let Some(db_stamp) = file_stamp_if_file(&db_path) else {
+            self.agy_conv_db_cache.insert(db_path, AgyConvDbSlot::Missing);
+            return None;
+        };
+        let wal_stamp = file_stamp(&wal_path_for(&db_path));
+        let cache_hit = match self.agy_conv_db_cache.get_mut(&db_path) {
+            Some(AgyConvDbSlot::Present(cached)) => sqlite_db_cache_valid(
+                &db_path,
+                &db_stamp,
+                wal_stamp.as_ref(),
+                &cached.db_stamp,
+                cached.wal_stamp.as_ref(),
+                cached.change_counter,
+                cached.wal_sig.as_ref(),
+                &mut cached.needs_post_tick_verify,
+            ),
+            _ => false,
+        };
+        if cache_hit {
+            return match self.agy_conv_db_cache.get(&db_path) {
+                Some(AgyConvDbSlot::Present(entry)) => Some(entry),
+                _ => None,
+            };
+        }
+
         let latest_mtime_ms = Some(
             db_stamp
                 .modified_ms
@@ -2431,176 +2992,226 @@ impl DesktopTaskMonitor {
         .filter(|&ms| ms > 0);
         let conn = open_sqlite_readonly(&db_path)?;
         let cols = column_names(&conn, "steps");
-        if !(cols.contains("idx") && cols.contains("status")) {
-            return Some((false, None, latest_mtime_ms));
-        }
-        let last_status = conn
-            .query_row("SELECT status FROM steps ORDER BY idx DESC LIMIT 1", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .ok();
-        let has_running = conn
-            .query_row("SELECT 1 FROM steps WHERE status = 2 LIMIT 1", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .is_ok();
-        Some((has_running, last_status, latest_mtime_ms))
-    }
-
-    fn read_agy_running_steps(&self, root: &Path, id: &str) -> BTreeMap<i64, Option<i64>> {
-        if !is_safe_agy_id(id) {
-            return BTreeMap::new();
-        }
-        let db_path = root.join("conversations").join(format!("{id}.db"));
-        if !db_path.is_file() {
-            return BTreeMap::new();
-        }
-        let mut running = BTreeMap::new();
-        if let Some(conn) = open_sqlite_readonly(&db_path) {
-            let cols = column_names(&conn, "steps");
-            if cols.contains("idx") && cols.contains("status") {
-                let sql = if cols.contains("metadata") {
-                    "SELECT idx, metadata FROM steps WHERE status = 2 ORDER BY idx"
-                } else {
-                    "SELECT idx, NULL FROM steps WHERE status = 2 ORDER BY idx"
-                };
-                if let Ok(mut stmt) = conn.prepare(sql) {
-                    if let Ok(rows) = stmt.query_map([], |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, Option<Vec<u8>>>(1)?,
-                        ))
-                    }) {
-                        for (idx, metadata) in rows.flatten() {
-                            let started_ms = metadata
-                                .as_deref()
-                                .and_then(crate::antigravity::step_started_at_ms);
-                            running.insert(idx, started_ms);
-                        }
+        let (last_step_status, running_steps) = if cols.contains("idx") && cols.contains("status") {
+            let last_status = conn
+                .query_row("SELECT status FROM steps ORDER BY idx DESC LIMIT 1", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .ok();
+            let mut running = BTreeMap::new();
+            let sql = if cols.contains("metadata") {
+                "SELECT idx, metadata FROM steps WHERE status = 2 ORDER BY idx"
+            } else {
+                "SELECT idx, NULL FROM steps WHERE status = 2 ORDER BY idx"
+            };
+            if let Ok(mut stmt) = conn.prepare(sql) {
+                if let Ok(rows) = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<Vec<u8>>>(1)?,
+                    ))
+                }) {
+                    for (idx, metadata) in rows.flatten() {
+                        let started_ms = metadata
+                            .as_deref()
+                            .and_then(crate::antigravity::step_started_at_ms);
+                        running.insert(idx, started_ms);
                     }
                 }
             }
+            (last_status, running)
+        } else {
+            (None, BTreeMap::new())
+        };
+        drop(conn);
+        let change_counter = sqlite_change_counter(&db_path);
+        let wal_sig = wal_stamp
+            .as_ref()
+            .filter(|w| w.len > 0)
+            .and_then(|_| sqlite_wal_signature(&db_path));
+        let needs_post_tick_verify = sqlite_needs_post_tick_verify(&db_stamp, wal_stamp.as_ref());
+        self.agy_conv_db_cache.insert(
+            db_path.clone(),
+            AgyConvDbSlot::Present(AgyConvDbEntry {
+                db_stamp,
+                wal_stamp,
+                change_counter,
+                wal_sig,
+                needs_post_tick_verify,
+                latest_mtime_ms,
+                last_step_status,
+                running_steps,
+            }),
+        );
+        match self.agy_conv_db_cache.get(&db_path) {
+            Some(AgyConvDbSlot::Present(entry)) => Some(entry),
+            _ => None,
         }
-        running
     }
 
-    fn agy_assistant_state_path(&self, root: &Path) -> Option<PathBuf> {
+    /// Returns `(has_running_steps, last_step_status, latest_db_mtime_ms)` for `conversations/<id>.db`.
+    fn read_agy_step_summary(&mut self, root: &Path, id: &str) -> Option<(bool, Option<i64>, Option<i64>)> {
+        let entry = self.read_agy_conv_db_cached(root, id)?;
+        Some((
+            !entry.running_steps.is_empty(),
+            entry.last_step_status,
+            entry.latest_mtime_ms,
+        ))
+    }
+
+    fn read_agy_running_steps(&mut self, root: &Path, id: &str) -> BTreeMap<i64, Option<i64>> {
+        self.read_agy_conv_db_cached(root, id)
+            .map(|e| e.running_steps.clone())
+            .unwrap_or_default()
+    }
+
+    fn agy_assistant_state_path_and_stamp(&self, root: &Path) -> Option<(PathBuf, FileStamp)> {
         let local = root.join("assistant/state.json");
-        if local.is_file() {
-            return Some(local);
+        if let Some(stamp) = file_stamp_if_file(&local) {
+            return Some((local, stamp));
         }
-        if let Some(override_path) = self.assistant_gate_path_override.as_ref().filter(|p| p.is_file()) {
-            return Some(override_path.clone());
+        if let Some(override_path) = self.assistant_gate_path_override.as_ref() {
+            if let Some(stamp) = file_stamp_if_file(override_path) {
+                return Some((override_path.clone(), stamp));
+            }
         }
         let state_path = self.state_path.as_ref()?;
         if let Some(dir) = std::env::var_os("AGENT_ASSISTANT_HOME").filter(|s| !s.is_empty()) {
             let path = PathBuf::from(dir).join("state.json");
-            if path.is_file() {
-                return Some(path);
+            if let Some(stamp) = file_stamp_if_file(&path) {
+                return Some((path, stamp));
             }
         }
         if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
             let path = PathBuf::from(home).join(".gemini/antigravity/assistant/state.json");
-            if path.is_file() {
-                return Some(path);
+            if let Some(stamp) = file_stamp_if_file(&path) {
+                return Some((path, stamp));
             }
         }
         if let Some(gate) = std::env::var_os("TOKENBAR_ASSISTANT_GATE_PATH").filter(|s| !s.is_empty()) {
             let path = PathBuf::from(gate);
-            if path.is_file() {
-                return Some(path);
+            if let Some(stamp) = file_stamp_if_file(&path) {
+                return Some((path, stamp));
             }
         }
         if let Some(sibling) = state_path.parent().map(|p| p.join("assistant-gate.json")) {
-            if sibling.is_file() {
-                return Some(sibling);
+            if let Some(stamp) = file_stamp_if_file(&sibling) {
+                return Some((sibling, stamp));
             }
         }
         #[cfg(windows)]
         if let Some(appdata) = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA")) {
             let path = PathBuf::from(appdata).join("TokenBar/assistant-gate.json");
-            if path.is_file() {
-                return Some(path);
+            if let Some(stamp) = file_stamp_if_file(&path) {
+                return Some((path, stamp));
             }
         }
         #[cfg(target_os = "macos")]
         if let Some(home) = std::env::var_os("HOME") {
             let path = PathBuf::from(home).join("Library/Application Support/TokenBar/assistant-gate.json");
-            if path.is_file() {
-                return Some(path);
+            if let Some(stamp) = file_stamp_if_file(&path) {
+                return Some((path, stamp));
             }
         }
         None
     }
 
-    fn read_agy_assistant_state(&mut self, root: &Path) -> AgyAssistantParsedState {
-        let Some(path) = self.agy_assistant_state_path(root) else {
+    fn read_agy_assistant_state(&mut self, root: &Path) -> Arc<AgyAssistantParsedState> {
+        let Some((path, stamp)) = self.agy_assistant_state_path_and_stamp(root) else {
             self.agy_assistant_cache = None;
-            return AgyAssistantParsedState::default();
+            return Arc::new(AgyAssistantParsedState::default());
         };
-        let stamp = file_stamp(&path);
+        let stamp_opt = Some(stamp);
         if let Some((cached_path, cached_stamp, cached_state)) = &self.agy_assistant_cache {
-            if cached_path == &path && cached_stamp == &stamp {
-                return cached_state.clone();
+            if cached_path == &path && cached_stamp == &stamp_opt {
+                return Arc::clone(cached_state);
             }
         }
-        let parsed = stamp
-            .as_ref()
-            .filter(|s| s.len <= 1024 * 1024)
-            .and_then(|_| fs::read(&path).ok())
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .map(|json| parse_agy_assistant_state(&json))
-            .unwrap_or_default();
-        self.agy_assistant_cache = Some((path, stamp, parsed.clone()));
+        let parsed = Arc::new(
+            stamp_opt
+                .as_ref()
+                .filter(|s| s.len <= 1024 * 1024)
+                .and_then(|_| fs::read(&path).ok())
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .map(|json| parse_agy_assistant_state(&json))
+                .unwrap_or_default(),
+        );
+        self.agy_assistant_cache = Some((path, stamp_opt, Arc::clone(&parsed)));
         parsed
     }
 
-    fn external_background_tasks_dir(&self, root: &Path) -> Option<PathBuf> {
+    fn external_background_tasks_dir(
+        &mut self,
+        root: &Path,
+        now_ms: i64,
+        force_check: bool,
+    ) -> Option<PathBuf> {
+        if !force_check {
+            if let Some((cached_root, checked_at_ms, cached_dir)) = &self.external_bg_dir_cache {
+                if cached_root == root
+                    && now_ms >= *checked_at_ms
+                    && now_ms - *checked_at_ms < EXTERNAL_BG_DIR_TTL_MS
+                {
+                    return cached_dir.clone();
+                }
+            }
+        }
         let local = root.join("background-tasks");
-        if local.is_dir() {
-            return Some(local);
-        }
-        let state_path = self.state_path.as_ref()?;
-        if let Some(dir) = std::env::var_os("TOKENBAR_BACKGROUND_TASKS_DIR").filter(|s| !s.is_empty()) {
-            let path = PathBuf::from(dir);
-            if path.is_dir() {
-                return Some(path);
+        let found = if local.is_dir() {
+            Some(local)
+        } else if let Some(state_path) = self.state_path.as_ref() {
+            if let Some(dir) = std::env::var_os("TOKENBAR_BACKGROUND_TASKS_DIR").filter(|s| !s.is_empty()) {
+                let path = PathBuf::from(dir);
+                path.is_dir().then_some(path)
+            } else {
+                None
             }
-        }
-        if let Some(sibling) = state_path.parent().map(|p| p.join("background-tasks")) {
-            if sibling.is_dir() {
-                return Some(sibling);
-            }
-        }
-        #[cfg(windows)]
-        if let Some(appdata) = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA")) {
-            let path = PathBuf::from(appdata).join("TokenBar/background-tasks");
-            if path.is_dir() {
-                return Some(path);
-            }
-        }
-        #[cfg(target_os = "macos")]
-        if let Some(home) = std::env::var_os("HOME") {
-            let path = PathBuf::from(home).join("Library/Application Support/TokenBar/background-tasks");
-            if path.is_dir() {
-                return Some(path);
-            }
-        }
-        None
+            .or_else(|| {
+                state_path
+                    .parent()
+                    .map(|p| p.join("background-tasks"))
+                    .filter(|p| p.is_dir())
+            })
+            .or_else(|| {
+                #[cfg(windows)]
+                {
+                    std::env::var_os("LOCALAPPDATA")
+                        .or_else(|| std::env::var_os("APPDATA"))
+                        .map(|a| PathBuf::from(a).join("TokenBar/background-tasks"))
+                        .filter(|p| p.is_dir())
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    std::env::var_os("HOME")
+                        .map(|h| PathBuf::from(h).join("Library/Application Support/TokenBar/background-tasks"))
+                        .filter(|p| p.is_dir())
+                }
+                #[cfg(not(any(windows, target_os = "macos")))]
+                {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        self.external_bg_dir_cache = Some((root.to_path_buf(), now_ms, found.clone()));
+        found
     }
 
     fn read_external_background_tasks(
-        &self,
+        &mut self,
         root: &Path,
         platform: &str,
         now_ms: i64,
+        force_dir_check: bool,
     ) -> HashMap<String, (i64, String)> {
-        let Some(dir) = self.external_background_tasks_dir(root) else {
+        let Some(dir) = self.external_background_tasks_dir(root, now_ms, force_dir_check) else {
             return HashMap::new();
         };
-        let Ok(entries) = fs::read_dir(dir) else {
+        let Ok(entries) = fs::read_dir(&dir) else {
             return HashMap::new();
         };
+        let mut live_paths = HashSet::new();
         let mut grouped: HashMap<String, Vec<(i64, String, String)>> = HashMap::new();
         for entry in entries.flatten() {
             let path = entry.path();
@@ -2614,73 +3225,35 @@ impl DesktopTaskMonitor {
             {
                 continue;
             }
-            let Ok(meta) = fs::metadata(&path) else {
+            let Some(stamp) = file_stamp_if_file(&path) else {
                 continue;
             };
-            if !meta.is_file() || meta.len() > 64 * 1024 {
+            if stamp.len > 64 * 1024 {
                 continue;
             }
-            let Ok(bytes) = fs::read(&path) else {
+            live_paths.insert(path.clone());
+            let record_opt = match self.external_bg_cache.get(&path) {
+                Some((cached_stamp, cached)) if cached_stamp == &stamp => cached.clone(),
+                _ => {
+                    let parsed = parse_external_bg_task_file(&path);
+                    self.external_bg_cache
+                        .insert(path, (stamp, parsed.clone()));
+                    parsed
+                }
+            };
+            let Some(rec) = record_opt else {
                 continue;
             };
-            let Ok(record) = serde_json::from_slice::<Value>(&bytes) else {
-                continue;
-            };
-            if record.get("schema_version").and_then(Value::as_i64) != Some(1)
-                || record.get("platform").and_then(Value::as_str) != Some(platform)
-            {
+            if rec.platform != platform || now_ms - rec.created_ms >= HOLD_LIMIT_MS {
                 continue;
             }
-            let Some(thread_id) = record
-                .get("thread_id")
-                .and_then(Value::as_str)
-                .filter(|id| is_safe_agy_id(id))
-            else {
-                continue;
-            };
-            let Some(task_id) = record
-                .get("task_id")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-            else {
-                continue;
-            };
-            let Some(name) = record
-                .get("name")
-                .and_then(Value::as_str)
-                .and_then(flattened)
-            else {
-                continue;
-            };
-            let status = record.get("status").and_then(Value::as_str).unwrap_or("");
-            if !matches!(status, "starting" | "running") {
-                continue;
-            }
-            let Some(created_ms) = record
-                .get("created_at")
-                .and_then(Value::as_str)
-                .and_then(parse_timestamp_ms)
-            else {
-                continue;
-            };
-            if now_ms - created_ms >= HOLD_LIMIT_MS {
-                continue;
-            }
-            let started_ms = record
-                .get("started_at")
-                .and_then(Value::as_str)
-                .and_then(parse_timestamp_ms)
-                .unwrap_or(created_ms);
-            let activity = record
-                .get("activity")
-                .and_then(Value::as_str)
-                .and_then(flattened)
-                .unwrap_or(name);
             grouped
-                .entry(thread_id.to_string())
+                .entry(rec.thread_id)
                 .or_default()
-                .push((started_ms, task_id.to_string(), activity));
+                .push((rec.started_ms, rec.task_id, rec.activity));
         }
+        self.external_bg_cache
+            .retain(|p, _| !p.starts_with(&dir) || live_paths.contains(p));
         grouped
             .into_iter()
             .map(|(thread_id, mut tasks)| {
@@ -2728,14 +3301,14 @@ impl DesktopTaskMonitor {
         Some(parsed)
     }
 
-    fn read_agy_swarm_cached(&mut self, path: &Path) -> Option<(FileStamp, AgySwarmManifest)> {
+    fn read_agy_swarm_cached(&mut self, path: &Path) -> Option<(FileStamp, Arc<AgySwarmManifest>)> {
         let Some(stamp) = file_stamp(path) else {
             self.agy_swarm_cache.remove(path);
             return None;
         };
         if let Some((cached_stamp, cached)) = self.agy_swarm_cache.get(path) {
             if cached_stamp == &stamp {
-                return Some((stamp, cached.clone()));
+                return Some((stamp, Arc::clone(cached)));
             }
         }
         if stamp.len > 256 * 1024 {
@@ -2771,10 +3344,169 @@ impl DesktopTaskMonitor {
                 );
             }
         }
-        let manifest = AgySwarmManifest { members };
+        let manifest = Arc::new(AgySwarmManifest { members });
         self.agy_swarm_cache
-            .insert(path.to_path_buf(), (stamp.clone(), manifest.clone()));
+            .insert(path.to_path_buf(), (stamp.clone(), Arc::clone(&manifest)));
         Some((stamp, manifest))
+    }
+
+    fn load_agy_db_snapshot(
+        &mut self,
+        root: &Path,
+    ) -> Option<(Arc<AgyDbSnapshot>, u64, Option<Arc<AgyDbSnapshot>>)> {
+        let db_path = root.join("conversation_summaries.db");
+        let db_stamp = file_stamp(&db_path)?;
+        let wal_stamp = file_stamp(&wal_path_for(&db_path));
+
+        if let Some(cached) = self.agy_db_cache.as_mut() {
+            if cached.db_path == db_path
+                && sqlite_db_cache_valid(
+                    &db_path,
+                    &db_stamp,
+                    wal_stamp.as_ref(),
+                    &cached.db_stamp,
+                    cached.wal_stamp.as_ref(),
+                    cached.change_counter,
+                    cached.wal_sig.as_ref(),
+                    &mut cached.needs_post_tick_verify,
+                )
+            {
+                return Some((Arc::clone(&cached.snapshot), cached.generation, None));
+            }
+        }
+        let prev_snapshot = self
+            .agy_db_cache
+            .as_ref()
+            .filter(|c| c.db_path == db_path)
+            .map(|c| Arc::clone(&c.snapshot));
+        let snapshot = Arc::new(Self::query_antigravity_db(&db_path)?);
+        let change_counter = sqlite_change_counter(&db_path);
+        let wal_sig = wal_stamp
+            .as_ref()
+            .filter(|w| w.len > 0)
+            .and_then(|_| sqlite_wal_signature(&db_path));
+        let needs_post_tick_verify = sqlite_needs_post_tick_verify(&db_stamp, wal_stamp.as_ref());
+        self.agy_db_gen = self.agy_db_gen.wrapping_add(1).max(1);
+        let generation = self.agy_db_gen;
+        self.agy_db_cache = Some(AgyDbCache {
+            db_path,
+            db_stamp,
+            wal_stamp,
+            change_counter,
+            wal_sig,
+            needs_post_tick_verify,
+            generation,
+            snapshot: Arc::clone(&snapshot),
+        });
+        Some((snapshot, generation, prev_snapshot))
+    }
+
+    fn collect_agy_hot_roots(
+        &self,
+        db: &AgyDbSnapshot,
+        changed_db_roots: &HashSet<String>,
+        now_ms: i64,
+    ) -> HashSet<String> {
+        let mut hot = changed_db_roots.clone();
+        if let Some(id) = &self.agy.state.shown_session_id {
+            hot.insert(id.clone());
+        }
+        if let Some(p) = &self.agy.pending_open {
+            hot.insert(p.id.clone());
+        }
+        if let Some(id) = &self.active_agy_assistant_id {
+            hot.insert(id.clone());
+        }
+        for id in &self.agy_background_ids {
+            hot.insert(id.clone());
+        }
+        for id in &self.agy.waiting {
+            hot.insert(id.clone());
+        }
+        for id in &self.agy.state.waiting_unread_ids {
+            hot.insert(id.clone());
+        }
+        for id in &self.agy_session_cache.delegating_ids {
+            hot.insert(id.clone());
+        }
+        for task in &self.previous.unread {
+            if task.platform == "antigravity" {
+                hot.insert(task.id.clone());
+                if let Some(pid) = &task.parent_id {
+                    hot.insert(pid.clone());
+                }
+            }
+        }
+        for task in self.previous.running.iter().chain(&self.previous.background) {
+            if task.platform == "antigravity" {
+                hot.insert(task.id.clone());
+            }
+        }
+        if let Some(held) = self.held.get("antigravity") {
+            for ht in held.values() {
+                hot.insert(ht.task.id.clone());
+                if let Some(pid) = &ht.task.parent_id {
+                    hot.insert(pid.clone());
+                }
+            }
+        }
+        let recency_window_ms = if self.foreground_platform.as_deref() == Some("antigravity") {
+            STATUS_CHECK_WINDOW_MS
+        } else {
+            AGY_HOT_PBTXT_BG_WINDOW_MS
+        };
+        for id in &db.root_ids {
+            if let Some(row) = db.raws.get(id) {
+                if row.active_status
+                    || row.not_fully_idle
+                    || row
+                        .last_modified_ms
+                        .is_some_and(|m| now_ms.saturating_sub(m) < recency_window_ms)
+                {
+                    hot.insert(id.clone());
+                }
+            }
+            if self
+                .agy_session_cache
+                .root_annotations
+                .get(id)
+                .and_then(|(ann, _)| ann.as_ref())
+                .is_some_and(|a| a.marked_as_unread)
+            {
+                hot.insert(id.clone());
+            }
+            if self
+                .agy_session_cache
+                .root_swarms
+                .get(id)
+                .is_some_and(|(stamp, _)| now_ms.saturating_sub(stamp.modified_ms) < recency_window_ms)
+            {
+                hot.insert(id.clone());
+            }
+        }
+        for raw_id in &db.active_raw_ids {
+            let mut cur = raw_id.as_str();
+            let mut depth = 0;
+            while depth < 16 {
+                let next = db
+                    .raws
+                    .get(cur)
+                    .and_then(|r| r.parent_id.as_deref())
+                    .or_else(|| db.extra_parents.get(cur).map(String::as_str))
+                    .or_else(|| self.agy_session_cache.pbtxt_side_parents.get(cur).map(String::as_str))
+                    .filter(|p| !p.is_empty());
+                let Some(parent) = next else {
+                    break;
+                };
+                if parent == cur {
+                    break;
+                }
+                hot.insert(parent.to_string());
+                cur = parent;
+                depth += 1;
+            }
+        }
+        hot
     }
 
     fn read_antigravity_sessions(
@@ -2782,65 +3514,173 @@ impl DesktopTaskMonitor {
         root: &Path,
         now_ms: i64,
         followed: &mut HashSet<PathBuf>,
-    ) -> Option<HashMap<String, AgySession>> {
-        let db_path = root.join("conversation_summaries.db");
-        let db_stamp = file_stamp(&db_path)?;
-        let wal_path = root.join("conversation_summaries.db-wal");
-        let wal_stamp = file_stamp(&wal_path);
+    ) -> Option<(Arc<HashMap<String, AgySession>>, u64)> {
+        let (db, db_gen, prev_db) = self.load_agy_db_snapshot(root)?;
 
-        let (archived_ids, mut extra_parents, raws) = if let Some(cached) = &self.agy_db_cache {
-            if cached.db_path == db_path && cached.db_stamp == db_stamp && cached.wal_stamp == wal_stamp {
-                (cached.archived_ids.clone(), cached.extra_parents.clone(), cached.raws.clone())
-            } else {
-                let loaded = Self::query_antigravity_db(&db_path)?;
-                self.agy_db_cache = Some(AgyDbCache {
-                    db_path,
-                    db_stamp,
-                    wal_stamp,
-                    archived_ids: loaded.0.clone(),
-                    extra_parents: loaded.1.clone(),
-                    raws: loaded.2.clone(),
-                });
-                loaded
+        let full_init = !self.agy_session_cache.initialized || self.agy_session_cache.root != root;
+        if full_init {
+            self.agy_session_cache = AgySessionCache {
+                root: root.to_path_buf(),
+                db_generation: db_gen,
+                initialized: true,
+                sessions_generation: self.agy_session_cache.sessions_generation,
+                ..AgySessionCache::default()
+            };
+        }
+        let db_changed = full_init || self.agy_session_cache.db_generation != db_gen;
+        self.agy_session_cache.db_generation = db_gen;
+
+        let mut changed_db_roots: HashSet<String> = HashSet::new();
+        if db_changed && !full_init {
+            self.agy_session_cache
+                .root_annotations
+                .retain(|id, _| db.raws.contains_key(id));
+            self.agy_session_cache
+                .root_swarms
+                .retain(|id, _| db.raws.contains_key(id));
+            self.agy_session_cache
+                .child_created_ms
+                .retain(|id, _| db.raws.contains_key(id));
+            for id in &db.root_ids {
+                let changed = !self.agy_session_cache.root_annotations.contains_key(id)
+                    || prev_db.as_ref().is_none_or(|prev| {
+                        prev.raws.get(id) != db.raws.get(id)
+                            || prev.archived_ids.contains(id) != db.archived_ids.contains(id)
+                    });
+                if changed {
+                    changed_db_roots.insert(id.clone());
+                }
             }
+        }
+
+        let check_all_roots = full_init || db.root_ids.len() <= AGY_SMALL_ROOT_SET_LIMIT;
+        let hot_roots = if check_all_roots {
+            HashSet::new()
         } else {
-            let loaded = Self::query_antigravity_db(&db_path)?;
-            self.agy_db_cache = Some(AgyDbCache {
-                db_path,
-                db_stamp,
-                wal_stamp,
-                archived_ids: loaded.0.clone(),
-                extra_parents: loaded.1.clone(),
-                raws: loaded.2.clone(),
-            });
-            loaded
+            self.collect_agy_hot_roots(&db, &changed_db_roots, now_ms)
         };
 
         let annotations = root.join("annotations");
-        let mut root_annotations: HashMap<String, (Option<PbtxtAnnotation>, Option<FileStamp>)> = HashMap::new();
-        for row in raws.values() {
-            if row.parent_id.is_some() || extra_parents.contains_key(&row.id) || row.nesting_depth != 0 {
-                continue;
-            }
-            let pbtxt = annotations.join(format!("{}.pbtxt", row.id));
-            let (ann, stamp) = self.read_pbtxt_cached(&pbtxt);
-            if let Some(a) = &ann {
-                for side_id in &a.side_question_cascade_ids {
-                    extra_parents.entry(side_id.clone()).or_insert_with(|| row.id.clone());
+        let annotations_dir_stamp = dir_stamp(&annotations);
+        let annotations_dir_changed =
+            !full_init && self.agy_session_cache.annotations_dir_stamp != annotations_dir_stamp;
+        self.agy_session_cache.annotations_dir_stamp = annotations_dir_stamp;
+
+        let mut pbtxt_check_ids: Vec<String> = Vec::new();
+        if check_all_roots || annotations_dir_changed {
+            pbtxt_check_ids.extend(db.root_ids.iter().cloned());
+        } else {
+            let mut cold_roots: Vec<&str> = Vec::new();
+            for id in &db.root_ids {
+                if hot_roots.contains(id) || !self.agy_session_cache.root_annotations.contains_key(id) {
+                    pbtxt_check_ids.push(id.clone());
+                } else if !db.archived_ids.contains(id) {
+                    cold_roots.push(id.as_str());
                 }
             }
-            root_annotations.insert(row.id.clone(), (ann, stamp));
+            if !cold_roots.is_empty() {
+                let agy_fg = self.foreground_platform.as_deref() == Some("antigravity");
+                let batch = if agy_fg {
+                    AGY_COLD_PBTXT_BATCH_FG
+                } else {
+                    AGY_COLD_PBTXT_BATCH_BG
+                }
+                .min(cold_roots.len());
+                let start = self.agy_session_cache.cold_pbtxt_cursor % cold_roots.len();
+                self.agy_session_cache.cold_pbtxt_cursor = (start + batch) % cold_roots.len();
+                for offset in 0..batch {
+                    pbtxt_check_ids.push(cold_roots[(start + offset) % cold_roots.len()].to_string());
+                }
+            }
         }
 
-        let resolve_root_parent = |start_id: &str| -> Option<String> {
+        let mut pbtxt_changed = false;
+        let mut side_parents_dirty = full_init || db_changed;
+        let mut changed_pbtxt_roots: HashSet<String> = HashSet::new();
+        for id in &pbtxt_check_ids {
+            let pbtxt = annotations.join(format!("{id}.pbtxt"));
+            let (ann, stamp) = self.read_pbtxt_cached(&pbtxt);
+            let changed = match self.agy_session_cache.root_annotations.get(id) {
+                Some((prev_ann, prev_stamp)) => {
+                    prev_stamp != &stamp || prev_ann.is_some() != ann.is_some()
+                }
+                None => true,
+            };
+            if changed {
+                let prev_sides = self
+                    .agy_session_cache
+                    .root_annotations
+                    .get(id)
+                    .and_then(|(a, _)| a.as_ref())
+                    .map(|a| a.side_question_cascade_ids.as_slice());
+                let next_sides = ann.as_ref().map(|a| a.side_question_cascade_ids.as_slice());
+                if prev_sides != next_sides {
+                    side_parents_dirty = true;
+                }
+                self.agy_session_cache
+                    .root_annotations
+                    .insert(id.clone(), (ann, stamp));
+                pbtxt_changed = true;
+                changed_pbtxt_roots.insert(id.clone());
+            }
+        }
+
+        if side_parents_dirty {
+            let mut side_parents = HashMap::new();
+            for id in &db.root_ids {
+                if let Some((Some(ann), _)) = self.agy_session_cache.root_annotations.get(id) {
+                    for side_id in &ann.side_question_cascade_ids {
+                        if !db.extra_parents.contains_key(side_id) {
+                            side_parents
+                                .entry(side_id.clone())
+                                .or_insert_with(|| id.clone());
+                        }
+                    }
+                }
+            }
+            self.agy_session_cache.pbtxt_side_parents = side_parents;
+        }
+
+        fn extra_parent_of<'a>(
+            db: &'a AgyDbSnapshot,
+            pbtxt_sides: &'a HashMap<String, String>,
+            id: &str,
+        ) -> Option<&'a str> {
+            db.extra_parents
+                .get(id)
+                .or_else(|| pbtxt_sides.get(id))
+                .map(String::as_str)
+        }
+
+        let brain = root.join("brain");
+        let mut side_candidates: Vec<String> = Vec::new();
+        let mut seen_side: HashSet<&str> = HashSet::new();
+        for id in db
+            .extra_parents
+            .keys()
+            .chain(self.agy_session_cache.pbtxt_side_parents.keys())
+        {
+            if !db.raws.contains_key(id) && seen_side.insert(id.as_str()) {
+                side_candidates.push(id.clone());
+            }
+        }
+        let side_candidate_set: HashSet<&str> = side_candidates.iter().map(String::as_str).collect();
+        let before_sides = self.agy_session_cache.side_sessions.len();
+        self.agy_session_cache
+            .side_sessions
+            .retain(|id, _| side_candidate_set.contains(id.as_str()));
+        let mut side_changed = self.agy_session_cache.side_sessions.len() != before_sides;
+
+        let resolve_root_parent = |start_id: &str, pbtxt_sides: &HashMap<String, String>| -> Option<String> {
             let mut visited = HashSet::new();
             visited.insert(start_id.to_string());
             let mut current = start_id.to_string();
             for _ in 0..16 {
-                let next = raws
+                let next = db
+                    .raws
                     .get(&current)
                     .and_then(|r| r.parent_id.as_deref())
-                    .or_else(|| extra_parents.get(&current).map(String::as_str))
+                    .or_else(|| extra_parent_of(&db, pbtxt_sides, &current))
                     .filter(|p| !p.is_empty());
                 let Some(parent) = next else {
                     break;
@@ -2853,49 +3693,122 @@ impl DesktopTaskMonitor {
             (current != start_id).then_some(current)
         };
 
-        struct SynthesizedSide {
-            id: String,
-            parent_id: String,
-            title: String,
-            workspace_path: Option<String>,
-            last_modified_ms: Option<i64>,
-            last_user_input_ms: Option<i64>,
-            last_user_input_step_index: Option<i64>,
-            parent_ann: Option<PbtxtAnnotation>,
-            parent_ann_stamp: Option<FileStamp>,
-            killed: bool,
-            active_status: bool,
-            not_fully_idle: bool,
-        }
-
-        let brain = root.join("brain");
-        let mut synthesized_sides: BTreeMap<String, SynthesizedSide> = BTreeMap::new();
-        let side_candidates: Vec<String> = extra_parents
-            .keys()
-            .filter(|id| !raws.contains_key(*id))
-            .cloned()
-            .collect();
-        for side_id in side_candidates {
-            let Some(parent_id) = resolve_root_parent(&side_id) else {
+        let check_all_sides = full_init || db_changed || db.root_ids.len() <= AGY_SMALL_ROOT_SET_LIMIT;
+        let mut sides_to_check: Vec<(String, String)> = Vec::new();
+        let mut cold_sides: Vec<(String, String)> = Vec::new();
+        for side_id in &side_candidates {
+            let Some(parent_id) =
+                resolve_root_parent(side_id, &self.agy_session_cache.pbtxt_side_parents)
+            else {
+                if self
+                    .agy_session_cache
+                    .side_sessions
+                    .remove(side_id)
+                    .flatten()
+                    .is_some()
+                {
+                    side_changed = true;
+                }
                 continue;
             };
-            let Some(parent_row) = raws.get(&parent_id) else {
+            let Some(parent_row) = db.raws.get(&parent_id) else {
+                if self
+                    .agy_session_cache
+                    .side_sessions
+                    .remove(side_id)
+                    .flatten()
+                    .is_some()
+                {
+                    side_changed = true;
+                }
                 continue;
             };
             if parent_row.parent_id.is_some() || parent_row.nesting_depth != 0 {
+                if self
+                    .agy_session_cache
+                    .side_sessions
+                    .remove(side_id)
+                    .flatten()
+                    .is_some()
+                {
+                    side_changed = true;
+                }
                 continue;
             }
-            let (parent_ann, parent_ann_stamp) = root_annotations
+            let parent_archived = db.archived_ids.contains(&parent_id)
+                || self
+                    .agy_session_cache
+                    .root_annotations
+                    .get(&parent_id)
+                    .and_then(|(a, _)| a.as_ref())
+                    .is_some_and(|a| a.archived);
+            if parent_archived {
+                if self
+                    .agy_session_cache
+                    .side_sessions
+                    .insert(side_id.clone(), None)
+                    .flatten()
+                    .is_some()
+                {
+                    side_changed = true;
+                }
+                continue;
+            }
+            let is_hot_side = check_all_sides
+                || hot_roots.contains(&parent_id)
+                || changed_pbtxt_roots.contains(&parent_id)
+                || !self.agy_session_cache.side_sessions.contains_key(side_id)
+                || self
+                    .agy_session_cache
+                    .side_sessions
+                    .get(side_id)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|s| {
+                        s.active_status
+                            || s.not_fully_idle
+                            || s.last_modified_ms
+                                .is_some_and(|m| now_ms.saturating_sub(m) < STATUS_CHECK_WINDOW_MS)
+                    });
+            if is_hot_side {
+                sides_to_check.push((side_id.clone(), parent_id));
+            } else {
+                cold_sides.push((side_id.clone(), parent_id));
+            }
+        }
+        if !cold_sides.is_empty() {
+            self.agy_session_cache.cold_side_tick =
+                self.agy_session_cache.cold_side_tick.wrapping_add(1);
+            if self.agy_session_cache.cold_side_tick % AGY_COLD_STRIDE_BG == 0 {
+                cold_sides.sort_by(|a, b| a.0.cmp(&b.0));
+                let start = self.agy_session_cache.cold_side_cursor % cold_sides.len();
+                self.agy_session_cache.cold_side_cursor = (start + 1) % cold_sides.len();
+                sides_to_check.push(cold_sides[start].clone());
+            }
+        }
+
+        for (side_id, parent_id) in sides_to_check {
+            let Some(parent_row) = db.raws.get(&parent_id) else {
+                continue;
+            };
+            let parent_ann = self
+                .agy_session_cache
+                .root_annotations
                 .get(&parent_id)
-                .cloned()
-                .unwrap_or((None, None));
-            let parent_archived = archived_ids.contains(&parent_id)
-                || parent_ann.as_ref().is_some_and(|a| a.archived);
+                .and_then(|(a, _)| a.as_ref().map(Arc::clone));
             let side_pbtxt = annotations.join(format!("{side_id}.pbtxt"));
-            let (side_ann, _) = self.read_pbtxt_cached(&side_pbtxt);
-            let side_archived = archived_ids.contains(&side_id)
+            let (side_ann, side_pbtxt_stamp) = self.read_pbtxt_cached(&side_pbtxt);
+            let side_archived = db.archived_ids.contains(&side_id)
                 || side_ann.as_ref().is_some_and(|a| a.archived);
-            if parent_archived || side_archived {
+            if side_archived {
+                if self
+                    .agy_session_cache
+                    .side_sessions
+                    .insert(side_id, None)
+                    .flatten()
+                    .is_some()
+                {
+                    side_changed = true;
+                }
                 continue;
             }
 
@@ -2907,13 +3820,52 @@ impl DesktopTaskMonitor {
             let is_latest_step_active = matches!(last_step_status, Some(1 | 2 | 9));
             let is_last_step_cancelled = matches!(last_step_status, Some(6 | 12));
             if transcript_stamp.is_none() && !is_latest_step_active && !has_running_steps {
+                if self
+                    .agy_session_cache
+                    .side_sessions
+                    .insert(side_id, None)
+                    .flatten()
+                    .is_some()
+                {
+                    side_changed = true;
+                }
                 continue;
             }
 
-            let turn = transcript_stamp.as_ref().map(|stamp| {
-                followed.insert(transcript.clone());
-                self.agy_turn(&transcript, stamp.len)
-            });
+            let unchanged = !db_changed
+                && !changed_pbtxt_roots.contains(&parent_id)
+                && self
+                    .agy_session_cache
+                    .side_sessions
+                    .get(&side_id)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|c| {
+                        c.parent_id == parent_id
+                            && c.transcript_stamp == transcript_stamp
+                            && c.side_pbtxt_stamp == side_pbtxt_stamp
+                            && c.step_summary == step_summary
+                            && c.killed == parent_row.killed
+                    });
+            if unchanged {
+                if transcript_stamp.is_some() {
+                    followed.insert(transcript);
+                }
+                continue;
+            }
+
+            let (turn_last_ms, turn_prompt_ms, turn_prompt_step, has_pending_model_turn) =
+                if let Some(stamp) = &transcript_stamp {
+                    followed.insert(transcript.clone());
+                    let turn = self.agy_turn(&transcript, stamp.len);
+                    (
+                        turn.last_ms,
+                        turn.prompt_ms,
+                        turn.prompt_step_index,
+                        turn.has_pending_model_turn,
+                    )
+                } else {
+                    (None, None, None, false)
+                };
             let raw_side_title = side_ann
                 .as_ref()
                 .and_then(|a| a.title.clone())
@@ -2927,43 +3879,143 @@ impl DesktopTaskMonitor {
                 .and_then(|a| a.title.clone())
                 .or_else(|| parent_row.title.clone());
             let title = format_side_question_title(raw_side_title.as_deref(), parent_title.as_deref());
-            let last_modified_ms = turn
-                .as_ref()
-                .and_then(|t| t.last_ms)
+            let last_modified_ms = turn_last_ms
                 .or_else(|| transcript_stamp.as_ref().map(|s| s.modified_ms).filter(|&m| m > 0))
                 .or(db_mtime_ms);
-            let has_pending_model_turn = turn.as_ref().is_some_and(|t| t.has_pending_model_turn);
             let active_status = !is_last_step_cancelled && (is_latest_step_active || has_pending_model_turn);
-
-            synthesized_sides.insert(
+            self.agy_session_cache.side_sessions.insert(
                 side_id.clone(),
-                SynthesizedSide {
+                Some(CachedSideBase {
                     id: side_id,
                     parent_id,
                     title,
                     workspace_path: parent_row.workspace_path.clone(),
                     last_modified_ms,
-                    last_user_input_ms: turn.as_ref().and_then(|t| t.prompt_ms),
-                    last_user_input_step_index: turn.as_ref().and_then(|t| t.prompt_step_index),
-                    parent_ann,
-                    parent_ann_stamp,
+                    last_user_input_ms: turn_prompt_ms,
+                    last_user_input_step_index: turn_prompt_step,
                     killed: parent_row.killed,
                     active_status,
                     not_fully_idle: active_status || has_running_steps,
-                },
+                    transcript_path: transcript,
+                    transcript_stamp,
+                    side_pbtxt_stamp,
+                    step_summary,
+                }),
             );
+            side_changed = true;
+        }
+        // Keep cached side transcripts registered in `followed` so `agy_turns` stays warm.
+        for side in self.agy_session_cache.side_sessions.values().flatten() {
+            if side.transcript_stamp.is_some() {
+                followed.insert(side.transcript_path.clone());
+            }
         }
 
-        let ancestors_of = |start_id: &str| -> Vec<String> {
-            let mut chain = Vec::new();
+        let mut swarm_check_ids: Vec<String> = Vec::new();
+        if check_all_roots {
+            for id in &db.eligible_root_ids {
+                if !self.agy_session_cache.pbtxt_side_parents.contains_key(id) {
+                    swarm_check_ids.push(id.clone());
+                }
+            }
+        } else {
+            let mut active_child_parents: HashSet<&str> = HashSet::new();
+            for raw_id in &db.active_raw_ids {
+                let mut cur = raw_id.as_str();
+                for _ in 0..16 {
+                    let next = db
+                        .raws
+                        .get(cur)
+                        .and_then(|r| r.parent_id.as_deref())
+                        .or_else(|| extra_parent_of(&db, &self.agy_session_cache.pbtxt_side_parents, cur))
+                        .filter(|p| !p.is_empty());
+                    let Some(parent) = next else { break };
+                    if parent == cur {
+                        break;
+                    }
+                    active_child_parents.insert(parent);
+                    cur = parent;
+                }
+            }
+            let mut dormant_swarms: Vec<String> = Vec::new();
+            for id in &db.eligible_root_ids {
+                if self.agy_session_cache.pbtxt_side_parents.contains_key(id) {
+                    continue;
+                }
+                let has_known_swarm = self.agy_session_cache.root_swarms.contains_key(id);
+                let wants_hot_swarm = changed_db_roots.contains(id)
+                    || active_child_parents.contains(id.as_str())
+                    || db.raws.get(id).is_some_and(|r| r.active_status)
+                    || (has_known_swarm && hot_roots.contains(id));
+                if wants_hot_swarm {
+                    swarm_check_ids.push(id.clone());
+                } else if has_known_swarm {
+                    dormant_swarms.push(id.clone());
+                }
+            }
+            self.agy_session_cache.cold_swarm_tick =
+                self.agy_session_cache.cold_swarm_tick.wrapping_add(1);
+            if !dormant_swarms.is_empty() && self.agy_session_cache.cold_swarm_tick % 4 == 0 {
+                let idx = self.agy_session_cache.cold_swarm_cursor % dormant_swarms.len();
+                self.agy_session_cache.cold_swarm_cursor = (idx + 1) % dormant_swarms.len();
+                swarm_check_ids.push(dormant_swarms[idx].clone());
+            }
+        }
+
+        let mut swarm_changed = false;
+        for id in &swarm_check_ids {
+            let members_path = brain.join(id).join(".system_generated/swarm/members.json");
+            match self.read_agy_swarm_cached(&members_path) {
+                Some((stamp, manifest)) => {
+                    let changed = self
+                        .agy_session_cache
+                        .root_swarms
+                        .get(id)
+                        .is_none_or(|(prev_stamp, _)| prev_stamp != &stamp);
+                    if changed {
+                        self.agy_session_cache
+                            .root_swarms
+                            .insert(id.clone(), (stamp, manifest));
+                        swarm_changed = true;
+                    }
+                }
+                None => {
+                    if self.agy_session_cache.root_swarms.remove(id).is_some() {
+                        swarm_changed = true;
+                    }
+                }
+            }
+        }
+
+        let quiet_expired = self
+            .agy_session_cache
+            .next_quiet_expiry_ms
+            .is_some_and(|exp| now_ms >= exp);
+
+        let mut active_descendant_ids: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut active_children: HashMap<String, Vec<ActiveChild>> = HashMap::new();
+        let mut delegation_started: HashMap<String, i64> = HashMap::new();
+        let mut next_quiet_expiry: Option<i64> = None;
+
+        for raw_id in &db.active_raw_ids {
+            let Some(row) = db.raws.get(raw_id) else {
+                continue;
+            };
+            if row.parent_id.is_none()
+                && extra_parent_of(&db, &self.agy_session_cache.pbtxt_side_parents, &row.id).is_none()
+            {
+                continue;
+            }
+            let mut ancestors = Vec::new();
             let mut visited = HashSet::new();
-            visited.insert(start_id.to_string());
-            let mut current = start_id;
+            visited.insert(row.id.clone());
+            let mut current = row.id.as_str();
             for _ in 0..16 {
-                let next = raws
+                let next = db
+                    .raws
                     .get(current)
                     .and_then(|r| r.parent_id.as_deref())
-                    .or_else(|| extra_parents.get(current).map(String::as_str))
+                    .or_else(|| extra_parent_of(&db, &self.agy_session_cache.pbtxt_side_parents, current))
                     .filter(|p| !p.is_empty());
                 let Some(parent) = next else {
                     break;
@@ -2971,54 +4023,17 @@ impl DesktopTaskMonitor {
                 if !visited.insert(parent.to_string()) {
                     break;
                 }
-                chain.push(parent.to_string());
-                if synthesized_sides.contains_key(parent) {
+                ancestors.push(parent.to_string());
+                if self
+                    .agy_session_cache
+                    .side_sessions
+                    .get(parent)
+                    .is_some_and(Option::is_some)
+                {
                     break;
                 }
-                current = chain.last().map(String::as_str).unwrap_or("");
+                current = ancestors.last().map(String::as_str).unwrap_or("");
             }
-            chain
-        };
-
-        let mut swarms: HashMap<String, (FileStamp, AgySwarmManifest)> = HashMap::new();
-        for row in raws.values() {
-            if row.parent_id.is_some()
-                || extra_parents.contains_key(&row.id)
-                || row.nesting_depth != 0
-                || !(row.step_count > 0 || row.active_status || row.not_fully_idle)
-            {
-                continue;
-            }
-            let members_path = brain.join(&row.id).join(".system_generated/swarm/members.json");
-            if let Some(swarm) = self.read_agy_swarm_cached(&members_path) {
-                swarms.insert(row.id.clone(), swarm);
-            }
-        }
-
-        struct ActiveChild {
-            id: String,
-            ancestors: Vec<String>,
-            agent_name: Option<String>,
-            title: Option<String>,
-            meta: AgySubagentMeta,
-            activity: Option<String>,
-        }
-
-        let mut active_descendant_ids: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut active_children: HashMap<String, Vec<ActiveChild>> = HashMap::new();
-        let mut delegation_started: HashMap<String, i64> = HashMap::new();
-
-        for row in raws.values() {
-            if row.killed || (row.parent_id.is_none() && !extra_parents.contains_key(&row.id)) {
-                continue;
-            }
-            if row.agent_name.as_deref().is_some_and(is_auxiliary_agy_agent) {
-                continue;
-            }
-            if !(row.active_status || row.not_fully_idle) {
-                continue;
-            }
-            let ancestors = ancestors_of(&row.id);
             let Some(root_id) = ancestors.last().cloned() else {
                 continue;
             };
@@ -3027,30 +4042,48 @@ impl DesktopTaskMonitor {
             }
             let intermediate = &ancestors[..ancestors.len() - 1];
             if intermediate.iter().any(|anc_id| {
-                raws.get(anc_id).is_some_and(|anc| {
+                db.raws.get(anc_id).is_some_and(|anc| {
                     anc.killed || anc.agent_name.as_deref().is_some_and(is_auxiliary_agy_agent)
                 })
             }) {
                 continue;
             }
-            if let Some((_, swarm)) = swarms.get(&root_id) {
-                let blocked_by_swarm = swarm.members.iter().any(|(name, m)| {
-                    (m.conversation_id == row.id || intermediate.contains(&m.conversation_id))
-                        && (m.killed || m.role == "coordinator" || is_auxiliary_agy_agent(name))
-                });
+            let mut in_swarm = false;
+            if let Some((_, swarm)) = self.agy_session_cache.root_swarms.get(&root_id) {
+                let mut blocked_by_swarm = false;
+                for (name, m) in &swarm.members {
+                    if m.conversation_id == row.id || intermediate.contains(&m.conversation_id) {
+                        in_swarm = true;
+                        if m.killed || m.role == "coordinator" || is_auxiliary_agy_agent(name) {
+                            blocked_by_swarm = true;
+                            break;
+                        }
+                    }
+                }
                 if blocked_by_swarm {
                     continue;
                 }
             }
 
-            let child_transcript = agy_transcript(&brain, &row.id);
-            let child_stamp = file_stamp(&child_transcript);
-            let child_latest_ms = row
-                .last_modified_ms
-                .unwrap_or(0)
-                .max(child_stamp.as_ref().map_or(0, |s| s.modified_ms));
-            if child_latest_ms > 0 && now_ms - child_latest_ms >= QUIET_LIMIT_MS {
-                continue;
+            // Swarm members do not display transcript activity or subagent metadata; if the DB row's
+            // `last_modified_ms` is already within `QUIET_LIMIT_MS`, skip redundant file stats.
+            let db_mod_ms = row.last_modified_ms.unwrap_or(0);
+            let skip_swarm_child_io =
+                in_swarm && db_mod_ms > 0 && now_ms - db_mod_ms < QUIET_LIMIT_MS;
+            let (child_transcript, child_stamp) = if skip_swarm_child_io {
+                (PathBuf::new(), None)
+            } else {
+                let p = agy_transcript(&brain, &row.id);
+                let s = file_stamp(&p);
+                (p, s)
+            };
+            let child_latest_ms = db_mod_ms.max(child_stamp.as_ref().map_or(0, |s| s.modified_ms));
+            if child_latest_ms > 0 {
+                if now_ms - child_latest_ms >= QUIET_LIMIT_MS {
+                    continue;
+                }
+                let exp = child_latest_ms.saturating_add(QUIET_LIMIT_MS);
+                next_quiet_expiry = Some(next_quiet_expiry.map_or(exp, |cur| cur.min(exp)));
             }
 
             let desc_set = active_descendant_ids.entry(root_id.clone()).or_default();
@@ -3059,43 +4092,60 @@ impl DesktopTaskMonitor {
                 desc_set.insert(anc_id.clone());
             }
 
-            let created_ms = is_safe_agy_id(&row.id)
-                .then(|| root.join("conversations").join(format!("{}.db", row.id)))
-                .and_then(|p| fs::metadata(p).ok())
-                .and_then(|m| m.created().ok())
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as i64)
-                .filter(|&ms| ms > 0);
-            if let Some(started) = row.last_user_input_ms.or(created_ms).or(row.last_modified_ms) {
+            let started_opt = row
+                .last_user_input_ms
+                .or_else(|| {
+                    if let Some(&cached) = self.agy_session_cache.child_created_ms.get(&row.id) {
+                        return cached;
+                    }
+                    let created = is_safe_agy_id(&row.id)
+                        .then(|| root.join("conversations").join(format!("{}.db", row.id)))
+                        .and_then(|p| fs::metadata(p).ok())
+                        .and_then(|m| m.created().ok())
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64)
+                        .filter(|&ms| ms > 0);
+                    self.agy_session_cache
+                        .child_created_ms
+                        .insert(row.id.clone(), created);
+                    created
+                })
+                .or(row.last_modified_ms);
+            if let Some(started) = started_opt {
                 let entry = delegation_started.entry(root_id.clone()).or_insert(started);
                 *entry = (*entry).min(started);
             }
 
-            let child_activity = child_stamp.as_ref().and_then(|stamp| {
-                followed.insert(child_transcript.clone());
-                self.agy_turn(&child_transcript, stamp.len).activity()
-            });
-            let direct_parent = ancestors.first().map(String::as_str).unwrap_or(root_id.as_str());
-            let meta = is_safe_agy_id(&row.id)
-                .then(|| {
-                    let primary = brain
-                        .join(direct_parent)
-                        .join(".system_generated/subagents")
-                        .join(format!("{}.json", row.id));
-                    self.read_agy_subagent_cached(&primary).or_else(|| {
-                        if direct_parent == root_id {
-                            None
-                        } else {
-                            let fallback = brain
-                                .join(&root_id)
-                                .join(".system_generated/subagents")
-                                .join(format!("{}.json", row.id));
-                            self.read_agy_subagent_cached(&fallback)
-                        }
+            let (child_activity, meta) = if in_swarm {
+                (None, AgySubagentMeta::default())
+            } else {
+                let act = child_stamp.as_ref().and_then(|stamp| {
+                    followed.insert(child_transcript.clone());
+                    self.agy_turn(&child_transcript, stamp.len).activity()
+                });
+                let direct_parent = ancestors.first().map(String::as_str).unwrap_or(root_id.as_str());
+                let m = is_safe_agy_id(&row.id)
+                    .then(|| {
+                        let primary = brain
+                            .join(direct_parent)
+                            .join(".system_generated/subagents")
+                            .join(format!("{}.json", row.id));
+                        self.read_agy_subagent_cached(&primary).or_else(|| {
+                            if direct_parent == root_id {
+                                None
+                            } else {
+                                let fallback = brain
+                                    .join(&root_id)
+                                    .join(".system_generated/subagents")
+                                    .join(format!("{}.json", row.id));
+                                self.read_agy_subagent_cached(&fallback)
+                            }
+                        })
                     })
-                })
-                .flatten()
-                .unwrap_or_default();
+                    .flatten()
+                    .unwrap_or_default();
+                (act, m)
+            };
 
             active_children.entry(root_id).or_default().push(ActiveChild {
                 id: row.id.clone(),
@@ -3107,213 +4157,192 @@ impl DesktopTaskMonitor {
             });
         }
 
-        let format_subagent = |child: &ActiveChild| -> String {
-            let is_browser = child
-                .meta
-                .type_name
-                .as_deref()
-                .is_some_and(|t| t.eq_ignore_ascii_case("browser"))
-                || child
-                    .agent_name
-                    .as_deref()
-                    .is_some_and(|n| n.eq_ignore_ascii_case("browser"));
-            if is_browser {
-                let detail = child
-                    .activity
-                    .clone()
-                    .or_else(|| {
-                        child
-                            .meta
-                            .role
-                            .clone()
-                            .filter(|r| !r.eq_ignore_ascii_case("browser"))
-                    })
-                    .or_else(|| {
-                        child
-                            .title
-                            .clone()
-                            .filter(|t| !t.eq_ignore_ascii_case("browser"))
-                    });
-                match detail {
-                    Some(detail) => format!("Browser · {detail}"),
-                    None => "Browser".to_string(),
-                }
-            } else {
-                let role = child
-                    .meta
-                    .role
-                    .clone()
-                    .or_else(|| child.agent_name.clone())
-                    .or_else(|| child.title.clone())
-                    .unwrap_or_else(|| "subagent".to_string());
-                match child.activity.as_deref().filter(|a| *a != role) {
-                    Some(act) => format!("Subagent · {role} · {act}"),
-                    None => format!("Subagent · {role}"),
+        let mut must_rebuild =
+            full_init || db_changed || pbtxt_changed || swarm_changed || side_changed || quiet_expired;
+
+        if !must_rebuild && (!active_children.is_empty() || !self.agy_session_cache.delegating_ids.is_empty()) {
+            let mut check_ids: HashSet<&str> = self
+                .agy_session_cache
+                .delegating_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            for id in active_children.keys().chain(active_descendant_ids.keys()) {
+                check_ids.insert(id.as_str());
+            }
+            let empty_children: Vec<ActiveChild> = Vec::new();
+            let empty_desc: HashSet<String> = HashSet::new();
+            for id in check_ids {
+                let Some(prev_session) = self.agy_session_cache.sessions.get(id) else {
+                    must_rebuild = true;
+                    break;
+                };
+                let children = active_children.get(id).unwrap_or(&empty_children);
+                let desc_ids = active_descendant_ids.get(id).unwrap_or(&empty_desc);
+                let swarm = if prev_session.parent_conversation_id.is_none() {
+                    self.agy_session_cache.root_swarms.get(id)
+                } else {
+                    None
+                };
+                let (has_del, del_act) = compute_agy_delegation(
+                    prev_session.last_modified_ms,
+                    children,
+                    desc_ids,
+                    swarm,
+                    &db.raws,
+                    now_ms,
+                    &mut next_quiet_expiry,
+                );
+                let del_started = delegation_started.get(id).copied();
+                if prev_session.has_active_delegation != has_del
+                    || prev_session.delegation_activity != del_act
+                    || prev_session.delegation_started_ms != del_started
+                {
+                    must_rebuild = true;
+                    break;
                 }
             }
-        };
+        }
 
-        let mut sessions = HashMap::new();
-        for row in raws.values() {
-            if row.parent_id.is_some()
-                || extra_parents.contains_key(&row.id)
-                || row.nesting_depth != 0
-                || !(row.step_count > 0 || row.active_status || row.not_fully_idle)
-            {
+        if !must_rebuild {
+            if let Some(exp) = next_quiet_expiry {
+                self.agy_session_cache.next_quiet_expiry_ms = Some(
+                    self.agy_session_cache
+                        .next_quiet_expiry_ms
+                        .map_or(exp, |cur| cur.min(exp)),
+                );
+            }
+            return Some((
+                Arc::clone(&self.agy_session_cache.sessions),
+                self.agy_session_cache.sessions_generation,
+            ));
+        }
+
+        let mut sessions = HashMap::with_capacity(
+            db.eligible_root_ids.len() + self.agy_session_cache.side_sessions.len(),
+        );
+        let mut new_delegating_ids = HashSet::new();
+        let empty_children: Vec<ActiveChild> = Vec::new();
+        let empty_desc: HashSet<String> = HashSet::new();
+
+        for id in &db.eligible_root_ids {
+            if self.agy_session_cache.pbtxt_side_parents.contains_key(id) {
                 continue;
             }
-            let (annotation, annotation_stamp) = root_annotations
-                .get(&row.id)
-                .cloned()
-                .unwrap_or_else(|| {
-                    let pbtxt = annotations.join(format!("{}.pbtxt", row.id));
-                    self.read_pbtxt_cached(&pbtxt)
-                });
-
-            let children = active_children.remove(&row.id).unwrap_or_default();
-            let desc_ids = active_descendant_ids.remove(&row.id).unwrap_or_default();
-            let mut delegation_parts: Vec<String> = Vec::new();
-            let has_active_delegation = if let Some((swarm_stamp, swarm)) = swarms.get(&row.id) {
-                let eligible: Vec<(&String, &AgySwarmMember)> = swarm
-                    .members
-                    .iter()
-                    .filter(|(name, m)| {
-                        !m.killed
-                            && m.role != "coordinator"
-                            && !is_auxiliary_agy_agent(name)
-                            && !raws.get(&m.conversation_id).is_some_and(|r| r.killed)
-                    })
-                    .collect();
-                let swarm_latest_ms = swarm_stamp
-                    .modified_ms
-                    .max(row.last_modified_ms.unwrap_or(0));
-                let swarm_recent =
-                    swarm_latest_ms == 0 || now_ms - swarm_latest_ms < QUIET_LIMIT_MS;
-                let active_names: Vec<&str> = eligible
-                    .iter()
-                    .filter(|(_, m)| {
-                        desc_ids.contains(&m.conversation_id)
-                            || (swarm_recent && m.last_nudged_seq > m.last_read_seq)
-                    })
-                    .map(|(name, _)| name.as_str())
-                    .collect();
-                if !active_names.is_empty() {
-                    let total = eligible.len().max(active_names.len());
-                    delegation_parts.push(format!(
-                        "Swarm ({}/{}) · {}",
-                        active_names.len(),
-                        total,
-                        active_names.join(", ")
-                    ));
-                }
-                let swarm_conv_ids: HashSet<&str> = swarm
-                    .members
-                    .values()
-                    .map(|m| m.conversation_id.as_str())
-                    .collect();
-                let mut has_extra = false;
-                for child in &children {
-                    let in_swarm = swarm_conv_ids.contains(child.id.as_str())
-                        || child
-                            .ancestors
-                            .iter()
-                            .take(child.ancestors.len().saturating_sub(1))
-                            .any(|anc| swarm_conv_ids.contains(anc.as_str()));
-                    if !in_swarm {
-                        has_extra = true;
-                        let label = format_subagent(child);
-                        if !delegation_parts.contains(&label) {
-                            delegation_parts.push(label);
-                        }
-                    }
-                }
-                !active_names.is_empty() || has_extra
-            } else {
-                for child in &children {
-                    let label = format_subagent(child);
-                    if !delegation_parts.contains(&label) {
-                        delegation_parts.push(label);
-                    }
-                }
-                !children.is_empty()
+            let Some(row) = db.raws.get(id) else {
+                continue;
             };
-
+            let (annotation, annotation_stamp) = self
+                .agy_session_cache
+                .root_annotations
+                .get(id)
+                .map(|(a, s)| (a.as_ref(), s.as_ref()))
+                .unwrap_or((None, None));
+            let children = active_children.get(id).unwrap_or(&empty_children);
+            let desc_ids = active_descendant_ids.get(id).unwrap_or(&empty_desc);
+            let swarm = self.agy_session_cache.root_swarms.get(id);
+            let (has_active_delegation, delegation_activity) = compute_agy_delegation(
+                row.last_modified_ms,
+                children,
+                desc_ids,
+                swarm,
+                &db.raws,
+                now_ms,
+                &mut next_quiet_expiry,
+            );
+            if has_active_delegation {
+                new_delegating_ids.insert(id.clone());
+            }
             sessions.insert(
                 row.id.clone(),
                 AgySession {
                     id: row.id.clone(),
                     parent_conversation_id: None,
-                    title: annotation.as_ref().and_then(|a| a.title.clone()).or_else(|| row.title.clone()),
+                    title: annotation.and_then(|a| a.title.clone()).or_else(|| row.title.clone()),
                     preview: row.preview.clone(),
                     workspace_path: row.workspace_path.clone(),
                     last_modified_ms: row.last_modified_ms,
                     last_modified_s: row.last_modified_ms.map_or(0, |m| m.div_euclid(1000)),
                     last_user_input_ms: row.last_user_input_ms,
                     last_user_input_step_index: row.last_user_input_step_index,
-                    last_user_view_ms: annotation.as_ref().and_then(|a| a.last_user_view_ms),
-                    last_user_view_s: annotation.as_ref().and_then(|a| a.last_user_view_s),
+                    last_user_view_ms: annotation.and_then(|a| a.last_user_view_ms),
+                    last_user_view_s: annotation.and_then(|a| a.last_user_view_s),
                     annotation_modified_ms: annotation_stamp.map(|s| s.modified_ms),
                     has_annotation: annotation.is_some(),
-                    marked_as_unread: annotation.as_ref().is_some_and(|a| a.marked_as_unread),
-                    archived: archived_ids.contains(&row.id) || annotation.as_ref().is_some_and(|a| a.archived),
+                    marked_as_unread: annotation.is_some_and(|a| a.marked_as_unread),
+                    archived: db.archived_ids.contains(&row.id) || annotation.is_some_and(|a| a.archived),
                     killed: row.killed,
                     active_status: row.active_status,
                     not_fully_idle: row.not_fully_idle,
                     has_active_delegation,
-                    delegation_activity: (!delegation_parts.is_empty())
-                        .then(|| delegation_parts.join(" · ")),
+                    delegation_activity,
                     delegation_started_ms: delegation_started.get(&row.id).copied(),
                 },
             );
         }
-        for side in synthesized_sides.into_values() {
-            let children = active_children.remove(&side.id).unwrap_or_default();
-            let mut delegation_parts: Vec<String> = Vec::new();
-            for child in &children {
-                let label = format_subagent(child);
-                if !delegation_parts.contains(&label) {
-                    delegation_parts.push(label);
-                }
-            }
-            let has_active_delegation = !children.is_empty();
+
+        for side in self.agy_session_cache.side_sessions.values().flatten() {
+            let children = active_children.get(&side.id).unwrap_or(&empty_children);
+            let (has_active_delegation, delegation_activity) = compute_agy_delegation(
+                side.last_modified_ms,
+                children,
+                &empty_desc,
+                None,
+                &db.raws,
+                now_ms,
+                &mut next_quiet_expiry,
+            );
             let last_modified_s = side.last_modified_ms.map_or(0, |m| m.div_euclid(1000));
             if !(last_modified_s > 0 || side.active_status || side.not_fully_idle || has_active_delegation) {
                 continue;
             }
+            if has_active_delegation {
+                new_delegating_ids.insert(side.id.clone());
+            }
+            let (parent_ann, parent_ann_stamp) = self
+                .agy_session_cache
+                .root_annotations
+                .get(&side.parent_id)
+                .map(|(a, s)| (a.as_ref(), s.as_ref()))
+                .unwrap_or((None, None));
             sessions.insert(
                 side.id.clone(),
                 AgySession {
                     id: side.id.clone(),
-                    parent_conversation_id: Some(side.parent_id),
-                    title: Some(side.title),
+                    parent_conversation_id: Some(side.parent_id.clone()),
+                    title: Some(side.title.clone()),
                     preview: None,
-                    workspace_path: side.workspace_path,
+                    workspace_path: side.workspace_path.clone(),
                     last_modified_ms: side.last_modified_ms,
                     last_modified_s,
                     last_user_input_ms: side.last_user_input_ms,
                     last_user_input_step_index: side.last_user_input_step_index,
-                    last_user_view_ms: side.parent_ann.as_ref().and_then(|a| a.last_user_view_ms),
-                    last_user_view_s: side.parent_ann.as_ref().and_then(|a| a.last_user_view_s),
-                    annotation_modified_ms: side.parent_ann_stamp.map(|s| s.modified_ms),
-                    has_annotation: side.parent_ann.is_some(),
+                    last_user_view_ms: parent_ann.and_then(|a| a.last_user_view_ms),
+                    last_user_view_s: parent_ann.and_then(|a| a.last_user_view_s),
+                    annotation_modified_ms: parent_ann_stamp.map(|s| s.modified_ms),
+                    has_annotation: parent_ann.is_some(),
                     marked_as_unread: false,
                     archived: false,
                     killed: side.killed,
                     active_status: side.active_status,
                     not_fully_idle: side.not_fully_idle,
                     has_active_delegation,
-                    delegation_activity: (!delegation_parts.is_empty())
-                        .then(|| delegation_parts.join(" · ")),
+                    delegation_activity,
                     delegation_started_ms: delegation_started.get(&side.id).copied(),
                 },
             );
         }
-        Some(sessions)
+
+        let shared = Arc::new(sessions);
+        self.agy_session_cache.sessions = Arc::clone(&shared);
+        self.agy_session_cache.sessions_generation =
+            self.agy_session_cache.sessions_generation.wrapping_add(1).max(1);
+        self.agy_session_cache.next_quiet_expiry_ms = next_quiet_expiry;
+        self.agy_session_cache.delegating_ids = new_delegating_ids;
+        Some((shared, self.agy_session_cache.sessions_generation))
     }
 
-    fn query_antigravity_db(
-        db_path: &Path,
-    ) -> Option<(HashSet<String>, HashMap<String, String>, BTreeMap<String, AgyDbRow>)> {
+    fn query_antigravity_db(db_path: &Path) -> Option<AgyDbSnapshot> {
         let conn = open_sqlite_readonly(db_path)?;
         let columns = column_names(&conn, "conversation_summaries");
         if !columns.contains("conversation_id") {
@@ -3411,74 +4440,225 @@ impl DesktopTaskMonitor {
             })
             .ok()?;
         let raws: BTreeMap<String, AgyDbRow> = rows.flatten().map(|r| (r.id.clone(), r)).collect();
-        Some((archived_ids, extra_parents, raws))
+        let mut root_ids = Vec::new();
+        let mut eligible_root_ids = Vec::new();
+        let mut active_raw_ids = Vec::new();
+        for row in raws.values() {
+            if !row.killed
+                && (row.active_status || row.not_fully_idle)
+                && !row.agent_name.as_deref().is_some_and(is_auxiliary_agy_agent)
+            {
+                active_raw_ids.push(row.id.clone());
+            }
+            if row.parent_id.is_none() && !extra_parents.contains_key(&row.id) && row.nesting_depth == 0 {
+                root_ids.push(row.id.clone());
+                if row.step_count > 0 || row.active_status || row.not_fully_idle {
+                    eligible_root_ids.push(row.id.clone());
+                }
+            }
+        }
+        Some(AgyDbSnapshot {
+            archived_ids,
+            extra_parents,
+            raws,
+            root_ids,
+            eligible_root_ids,
+            active_raw_ids,
+        })
     }
 
     // -- Codex ---------------------------------------------------------------
 
-    fn collect_codex(&mut self, root: &Path, now_ms: i64) -> Option<(Vec<DesktopUnreadTask>, Vec<DesktopRunningTask>)> {
-        if !root.is_dir() {
-            return None;
+    fn cached_newest_codex_state_db(&mut self, root: &Path, now_ms: i64) -> Option<(PathBuf, FileStamp)> {
+        if let Some((cached_root, checked_at_ms, cached_dir_stamp, cached_db)) =
+            &self.codex_state_db_cache
+        {
+            if cached_root == root {
+                let within_ttl =
+                    now_ms >= *checked_at_ms && now_ms - *checked_at_ms < CODEX_DIR_AND_AUTH_TTL_MS;
+                if let Some(db) = cached_db {
+                    if let Some(db_stamp) = file_stamp_if_file(db) {
+                        if within_ttl {
+                            return Some((db.clone(), db_stamp));
+                        }
+                        if dir_stamp(root).as_ref() == cached_dir_stamp.as_ref() {
+                            let db_clone = db.clone();
+                            if let Some((_, ts, _, _)) = &mut self.codex_state_db_cache {
+                                *ts = now_ms;
+                            }
+                            return Some((db_clone, db_stamp));
+                        }
+                    }
+                } else if within_ttl && dir_stamp(root).as_ref() == cached_dir_stamp.as_ref() {
+                    return None;
+                }
+            }
         }
-        let legacy_unread_ids = self.read_codex_unread_ids(root);
-        let db_path = newest_codex_state_db(root)?;
-        let db_stamp = file_stamp(&db_path)?;
-        let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
-        let wal_stamp = file_stamp(&wal_path);
+        let root_stamp = dir_stamp(root)?;
+        let found = newest_codex_state_db(root);
+        let found_with_stamp = found
+            .as_ref()
+            .and_then(|p| file_stamp_if_file(p).map(|s| (p.clone(), s)));
+        self.codex_state_db_cache = Some((
+            root.to_path_buf(),
+            now_ms,
+            Some(root_stamp),
+            found_with_stamp.as_ref().map(|(p, _)| p.clone()),
+        ));
+        found_with_stamp
+    }
 
-        let (unread_ids, threads) = if let Some(cached) = &self.codex_db_cache {
+    fn collect_codex(&mut self, root: &Path, now_ms: i64) -> Option<(Vec<DesktopUnreadTask>, Vec<DesktopRunningTask>)> {
+        let (db_path, db_stamp) = self.cached_newest_codex_state_db(root, now_ms)?;
+        let (legacy_unread_ids, legacy_unread_gen) = self.read_codex_unread_ids(root, now_ms);
+        let wal_stamp = file_stamp(&wal_path_for(&db_path));
+
+        let mut db_changed = false;
+        let (unread_ids, threads) = if let Some(cached) = self.codex_db_cache.as_mut() {
             if cached.db_path == db_path
-                && cached.db_stamp == db_stamp
-                && cached.wal_stamp == wal_stamp
-                && cached.legacy_unread_ids == legacy_unread_ids
+                && cached.legacy_unread_gen == legacy_unread_gen
+                && sqlite_db_cache_valid(
+                    &db_path,
+                    &db_stamp,
+                    wal_stamp.as_ref(),
+                    &cached.db_stamp,
+                    cached.wal_stamp.as_ref(),
+                    cached.change_counter,
+                    cached.wal_sig.as_ref(),
+                    &mut cached.needs_post_tick_verify,
+                )
             {
-                (cached.unread_ids.clone(), cached.threads.clone())
+                (Arc::clone(&cached.unread_ids), Arc::clone(&cached.threads))
             } else {
+                db_changed = true;
                 let loaded = Self::query_codex_db(&db_path, &legacy_unread_ids, now_ms)?;
+                let change_counter = sqlite_change_counter(&db_path);
+                let wal_sig = wal_stamp
+                    .as_ref()
+                    .filter(|w| w.len > 0)
+                    .and_then(|_| sqlite_wal_signature(&db_path));
+                let needs_post_tick_verify =
+                    sqlite_needs_post_tick_verify(&db_stamp, wal_stamp.as_ref());
+                let unread_arc = Arc::new(loaded.0);
+                let threads_arc = Arc::new(loaded.1);
                 self.codex_db_cache = Some(CodexDbCache {
                     db_path,
                     db_stamp,
                     wal_stamp,
-                    legacy_unread_ids,
-                    unread_ids: loaded.0.clone(),
-                    threads: loaded.1.clone(),
+                    change_counter,
+                    wal_sig,
+                    needs_post_tick_verify,
+                    legacy_unread_gen,
+                    unread_ids: Arc::clone(&unread_arc),
+                    threads: Arc::clone(&threads_arc),
                 });
-                loaded
+                (unread_arc, threads_arc)
             }
         } else {
+            db_changed = true;
             let loaded = Self::query_codex_db(&db_path, &legacy_unread_ids, now_ms)?;
+            let change_counter = sqlite_change_counter(&db_path);
+            let wal_sig = wal_stamp
+                .as_ref()
+                .filter(|w| w.len > 0)
+                .and_then(|_| sqlite_wal_signature(&db_path));
+            let needs_post_tick_verify =
+                sqlite_needs_post_tick_verify(&db_stamp, wal_stamp.as_ref());
+            let unread_arc = Arc::new(loaded.0);
+            let threads_arc = Arc::new(loaded.1);
             self.codex_db_cache = Some(CodexDbCache {
                 db_path,
                 db_stamp,
                 wal_stamp,
-                legacy_unread_ids,
-                unread_ids: loaded.0.clone(),
-                threads: loaded.1.clone(),
+                change_counter,
+                wal_sig,
+                needs_post_tick_verify,
+                legacy_unread_gen,
+                unread_ids: Arc::clone(&unread_arc),
+                threads: Arc::clone(&threads_arc),
             });
-            loaded
+            (unread_arc, threads_arc)
         };
+
+        let check_all_rollouts = db_changed || threads.len() <= CODEX_SMALL_THREAD_SET_LIMIT;
+        let mut cold_indices: Vec<usize> = Vec::new();
+        let mut should_stat: Vec<bool> = vec![true; threads.len()];
+        if !check_all_rollouts {
+            for (idx, thread) in threads.iter().enumerate() {
+                let Some(path) = thread.rollout_path.as_deref().map(Path::new) else {
+                    should_stat[idx] = false;
+                    continue;
+                };
+                let existing_unread = unread_ids.contains(&thread.id)
+                    && self
+                        .codex_rollout_stamps
+                        .get(path)
+                        .is_some_and(Option::is_some);
+                let is_hot = existing_unread
+                    || now_ms.saturating_sub(thread.updated_at_ms) < CODEX_HOT_ROLLOUT_WINDOW_MS
+                    || !self.codex_rollout_stamps.contains_key(path)
+                    || self.codex_turns.get(path).is_some_and(|p| {
+                        p.state.running
+                            || p.state
+                                .last_event_ms
+                                .is_some_and(|m| now_ms.saturating_sub(m) < CODEX_HOT_ROLLOUT_WINDOW_MS)
+                    });
+                if !is_hot {
+                    should_stat[idx] = false;
+                    cold_indices.push(idx);
+                }
+            }
+            if !cold_indices.is_empty() {
+                self.codex_cold_rollout_tick = self.codex_cold_rollout_tick.wrapping_add(1);
+                if self.codex_cold_rollout_tick % CODEX_COLD_ROLLOUT_STRIDE == 0 {
+                    let pick = self.codex_cold_rollout_cursor % cold_indices.len();
+                    self.codex_cold_rollout_cursor = (pick + 1) % cold_indices.len();
+                    should_stat[cold_indices[pick]] = true;
+                }
+            }
+        }
 
         let mut running = Vec::new();
         let mut unread = Vec::new();
-        let mut followed = HashSet::new();
-        for thread in threads {
-            let rollout = thread.rollout_path.as_deref().map(PathBuf::from);
-            let stamp = rollout.as_deref().and_then(file_stamp);
-            let workspace_label = thread.cwd.as_deref().and_then(workspace_basename).map(str::to_string);
-            let title = session_title(thread.title.as_deref(), None, "Codex 会话");
-            if let (Some(path), Some(stamp)) = (&rollout, &stamp) {
-                followed.insert(path.clone());
-                let state = self.codex_turn_state(path, stamp.len);
-                let last_activity = stamp.modified_ms.max(state.last_event_ms.unwrap_or(0));
-                if state.running && now_ms - last_activity < QUIET_LIMIT_MS {
+        let mut followed: HashSet<&Path> = HashSet::with_capacity(threads.len());
+        let mut known_rollouts: HashSet<&Path> = HashSet::with_capacity(threads.len());
+        for (idx, thread) in threads.iter().enumerate() {
+            let rollout = thread.rollout_path.as_deref().map(Path::new);
+            if let Some(path) = rollout {
+                known_rollouts.insert(path);
+            }
+            let stamp = match rollout {
+                Some(path) if should_stat[idx] => {
+                    let s = file_stamp(path);
+                    self.codex_rollout_stamps.insert(path.to_path_buf(), s.clone());
+                    s
+                }
+                Some(path) => self.codex_rollout_stamps.get(path).cloned().flatten(),
+                None => None,
+            };
+            if let (Some(path), Some(stamp)) = (rollout, &stamp) {
+                followed.insert(path);
+                let (is_running, started_at_ms, activity, last_event_ms) = {
+                    let state = self.codex_turn_state(path, stamp.len);
+                    (
+                        state.running,
+                        state.started_at_ms,
+                        state.activity.clone(),
+                        state.last_event_ms,
+                    )
+                };
+                let last_activity = stamp.modified_ms.max(last_event_ms.unwrap_or(0));
+                if is_running && now_ms - last_activity < QUIET_LIMIT_MS {
+                    let workspace_label = thread.cwd.as_deref().and_then(workspace_basename).map(str::to_string);
+                    let title = session_title(thread.title.as_deref(), None, "Codex 会话");
                     running.push(DesktopRunningTask {
                         id: thread.id.clone(),
                         platform: "codex".into(),
                         title,
                         workspace_path: thread.cwd.clone(),
                         workspace_label,
-                        started_at_ms: state.started_at_ms.unwrap_or(thread.updated_at_ms),
-                        current_step: state.activity.clone(),
+                        started_at_ms: started_at_ms.unwrap_or(thread.updated_at_ms),
+                        current_step: activity,
                         is_background: false,
                         blocks_completion: true,
                     });
@@ -3488,10 +4668,15 @@ impl DesktopTaskMonitor {
             if !unread_ids.contains(&thread.id) {
                 continue;
             }
-            let preview = match (&rollout, &stamp) {
-                (Some(path), Some(stamp)) => self.codex_preview(path, stamp),
-                _ => CodexPreview::default(),
+            let (duration_ms, prompt, reply) = match (rollout, &stamp) {
+                (Some(path), Some(stamp)) => {
+                    let p = self.codex_preview(path, stamp);
+                    (p.duration_ms, p.prompt.clone(), p.reply.clone())
+                }
+                _ => (None, None, None),
             };
+            let workspace_label = thread.cwd.as_deref().and_then(workspace_basename).map(str::to_string);
+            let title = session_title(thread.title.as_deref(), None, "Codex 会话");
             unread.push(DesktopUnreadTask {
                 id: thread.id.clone(),
                 platform: "codex".into(),
@@ -3499,14 +4684,16 @@ impl DesktopTaskMonitor {
                 workspace_path: thread.cwd.clone(),
                 workspace_label,
                 completed_at_ms: thread.updated_at_ms,
-                turn_duration_ms: preview.duration_ms,
-                last_user_prompt: preview.prompt,
-                last_reply_preview: preview.reply,
+                turn_duration_ms: duration_ms,
+                last_user_prompt: prompt,
+                last_reply_preview: reply,
                 parent_id: None,
             });
         }
-        self.codex_turns.retain(|path, _| followed.contains(path));
-        self.codex_previews.retain(|path, _| followed.contains(path));
+        self.codex_turns.retain(|path, _| followed.contains(path.as_path()));
+        self.codex_previews.retain(|path, _| followed.contains(path.as_path()));
+        self.codex_rollout_stamps
+            .retain(|path, _| known_rollouts.contains(path.as_path()));
         Some((unread, running))
     }
 
@@ -3555,15 +4742,24 @@ impl DesktopTaskMonitor {
         Some((unread_ids, threads))
     }
 
-    fn read_codex_unread_ids(&mut self, root: &Path) -> HashSet<String> {
-        let identity = self.codex_identity(root);
+    fn read_codex_unread_ids(&mut self, root: &Path, now_ms: i64) -> (Arc<HashSet<String>>, u64) {
         let path = root.join(".codex-global-state.json");
         let Some(stamp) = file_stamp(&path) else {
-            return HashSet::new();
+            if self.codex_unread_cache.take().is_some() {
+                self.codex_unread_gen = self.codex_unread_gen.wrapping_add(1).max(1);
+            }
+            return (Arc::new(HashSet::new()), self.codex_unread_gen);
         };
-        if let Some((cached_path, cached_stamp, ids)) = &self.codex_unread_cache {
-            if cached_path == &path && cached_stamp == &stamp {
-                return ids.clone();
+        let state_unchanged = self
+            .codex_unread_cache
+            .as_ref()
+            .is_some_and(|(cached_path, cached_stamp, _, _, _)| {
+                cached_path == &path && cached_stamp == &stamp
+            });
+        let identity = self.codex_identity(root, now_ms, !state_unchanged);
+        if let Some((cached_path, cached_stamp, cached_id, cached_gen, ids)) = &self.codex_unread_cache {
+            if cached_path == &path && cached_stamp == &stamp && cached_id == &identity {
+                return (Arc::clone(ids), *cached_gen);
             }
         }
         let parsed = fs::read(&path)
@@ -3572,18 +4768,33 @@ impl DesktopTaskMonitor {
         if let Some(json) = &parsed {
             self.codex_activity_ms = codex_activity_times(json);
         }
-        let ids = parsed
-            .map(|json| codex_unread_ids(&json, identity.as_deref()))
-            .unwrap_or_default();
-        self.codex_unread_cache = Some((path, stamp, ids.clone()));
-        ids
+        let ids = Arc::new(
+            parsed
+                .map(|json| codex_unread_ids(&json, identity.as_deref()))
+                .unwrap_or_default(),
+        );
+        self.codex_unread_gen = self.codex_unread_gen.wrapping_add(1).max(1);
+        let gen = self.codex_unread_gen;
+        self.codex_unread_cache = Some((path, stamp, identity, gen, Arc::clone(&ids)));
+        (ids, gen)
     }
 
-    fn codex_identity(&mut self, root: &Path) -> Option<String> {
+    fn codex_identity(&mut self, root: &Path, now_ms: i64, force_check: bool) -> Option<String> {
         let path = root.join("auth.json");
+        if !force_check {
+            if let Some((cached_path, checked_at_ms, _, identity)) = &self.codex_identity_cache {
+                if cached_path == &path
+                    && now_ms >= *checked_at_ms
+                    && now_ms - *checked_at_ms < CODEX_DIR_AND_AUTH_TTL_MS
+                {
+                    return identity.clone();
+                }
+            }
+        }
         let stamp = file_stamp(&path);
-        if let Some((cached_path, cached_stamp, identity)) = &self.codex_identity_cache {
-            if cached_path == &path && cached_stamp == &stamp {
+        if let Some((cached_path, checked_at_ms, cached_stamp, identity)) = &mut self.codex_identity_cache {
+            if cached_path == &path && *cached_stamp == stamp {
+                *checked_at_ms = now_ms;
                 return identity.clone();
             }
         }
@@ -3591,19 +4802,20 @@ impl DesktopTaskMonitor {
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .and_then(|json| codex_identity_key(&json));
-        self.codex_identity_cache = Some((path, stamp, identity.clone()));
+        self.codex_identity_cache = Some((path, now_ms, stamp, identity.clone()));
         identity
     }
 
     /// Follows `task_started` / `task_complete` / `turn_aborted` and commentary notes
     /// (port of `CodexTurnStateReader`).
-    fn codex_turn_state(&mut self, path: &Path, len: u64) -> CodexTurnState {
-        if let Some(known) = self.codex_turns.get(path) {
-            if known.offset == len {
-                return known.state.clone();
-            }
-            if known.offset < len {
-                let next = advance_lines(path, known.offset, len, known.clone(), |progress, line| {
+    fn codex_turn_state(&mut self, path: &Path, len: u64) -> &CodexTurnState {
+        let needs_reload = match self.codex_turns.get(path) {
+            Some(known) if known.offset == len => false,
+            _ => true,
+        };
+        if needs_reload {
+            if let Some(known) = self.codex_turns.get(path).filter(|k| k.offset < len).cloned() {
+                let next = advance_lines(path, known.offset, len, known, |progress, line| {
                     if let Some(ts) = line_timestamp_ms(line) {
                         progress.state.last_event_ms = Some(ts);
                     }
@@ -3626,61 +4838,77 @@ impl DesktopTaskMonitor {
                         None => {}
                     }
                 });
-                self.codex_turns.insert(path.to_path_buf(), next.clone());
-                return next.state;
+                self.codex_turns.insert(path.to_path_buf(), next);
+            } else {
+                let mut state = CodexTurnState::default();
+                let mut note: Option<String> = None;
+                let mut first = true;
+                let offset = scan_backward(path, len, |line| {
+                    if first {
+                        first = false;
+                        state.last_event_ms = line_timestamp_ms(line);
+                    }
+                    match codex_turn_event(line) {
+                        Some(CodexTurnEvent::Started(at)) => {
+                            state.running = true;
+                            state.started_at_ms = at;
+                            state.activity = note.take();
+                            true
+                        }
+                        Some(CodexTurnEvent::Ended) => true,
+                        Some(CodexTurnEvent::Note(text)) => {
+                            note.get_or_insert(text);
+                            false
+                        }
+                        None => false,
+                    }
+                });
+                self.codex_turns
+                    .insert(path.to_path_buf(), CodexTurnProgress { offset, state });
             }
         }
-        let mut state = CodexTurnState::default();
-        let mut note: Option<String> = None;
-        let mut first = true;
-        let offset = scan_backward(path, len, |line| {
-            if first {
-                first = false;
-                state.last_event_ms = line_timestamp_ms(line);
-            }
-            match codex_turn_event(line) {
-                Some(CodexTurnEvent::Started(at)) => {
-                    state.running = true;
-                    state.started_at_ms = at;
-                    state.activity = note.take();
-                    true
-                }
-                Some(CodexTurnEvent::Ended) => true,
-                Some(CodexTurnEvent::Note(text)) => {
-                    note.get_or_insert(text);
-                    false
-                }
-                None => false,
-            }
-        });
-        let progress = CodexTurnProgress { offset, state };
-        self.codex_turns.insert(path.to_path_buf(), progress.clone());
-        progress.state
+        &self.codex_turns.get(path).expect("inserted").state
     }
 
-    fn codex_preview(&mut self, path: &Path, stamp: &FileStamp) -> CodexPreview {
-        if let Some((cached, preview)) = self.codex_previews.get(path) {
-            if cached == stamp {
-                return preview.clone();
+    fn codex_preview(&mut self, path: &Path, stamp: &FileStamp) -> &CodexPreview {
+        let hit = self
+            .codex_previews
+            .get(path)
+            .is_some_and(|(cached, _)| cached == stamp);
+        if !hit {
+            let mut lines: Vec<String> = Vec::new();
+            scan_backward(path, stamp.len, |line| {
+                if !line.contains("\"event_msg\"") {
+                    return false;
+                }
+                lines.push(line.to_string());
+                line.contains("\"task_started\"")
+            });
+            let mut preview = CodexPreview::default();
+            for line in lines.iter().rev() {
+                preview.apply(line);
             }
+            self.codex_previews
+                .insert(path.to_path_buf(), (stamp.clone(), preview));
         }
-        let mut lines: Vec<String> = Vec::new();
-        scan_backward(path, stamp.len, |line| {
-            if !line.contains("\"event_msg\"") {
-                return false;
-            }
-            lines.push(line.to_string());
-            line.contains("\"task_started\"")
-        });
-        let mut preview = CodexPreview::default();
-        for line in lines.iter().rev() {
-            preview.apply(line);
-        }
-        self.codex_previews.insert(path.to_path_buf(), (stamp.clone(), preview.clone()));
-        preview
+        &self.codex_previews.get(path).expect("inserted").1
     }
 
     // -- Claude Desktop ------------------------------------------------------
+
+    fn claude_support_dirs(&mut self, now_ms: i64) -> Vec<PathBuf> {
+        if let Some(override_dirs) = &self.claude_support_dirs_override {
+            return override_dirs.clone();
+        }
+        if let Some((checked_at_ms, dirs)) = &self.claude_support_dirs_cache {
+            if now_ms >= *checked_at_ms && now_ms - *checked_at_ms < CLAUDE_SUPPORT_DIRS_TTL_MS {
+                return dirs.clone();
+            }
+        }
+        let dirs = crate::claude::claude_desktop_support_roots(None);
+        self.claude_support_dirs_cache = Some((now_ms, dirs.clone()));
+        dirs
+    }
 
     /// Unread tasks, unarchived session ids, and running/background tasks for Claude Desktop.
     #[allow(clippy::type_complexity)]
@@ -3688,13 +4916,15 @@ impl DesktopTaskMonitor {
         &mut self,
         claude_root: &Path,
         now_ms: i64,
-    ) -> Option<(Vec<DesktopUnreadTask>, HashSet<String>, Vec<DesktopRunningTask>)> {
-        let support_dirs = self
-            .claude_support_dirs_override
-            .clone()
-            .unwrap_or_else(|| crate::claude::claude_desktop_support_roots(None));
+    ) -> Option<(Vec<DesktopUnreadTask>, Arc<HashSet<String>>, Vec<DesktopRunningTask>)> {
+        let support_dirs = self.claude_support_dirs(now_ms);
+        if support_dirs.is_empty() {
+            return None;
+        }
         let sessions = self.read_claude_sessions(&support_dirs)?;
-        let active_support = if self.claude_support_dirs_override.is_some() {
+        let active_support = if support_dirs.len() == 1 {
+            support_dirs.first().cloned()
+        } else if self.claude_support_dirs_override.is_some() {
             crate::claude::pick_active_claude_support_dir(&support_dirs)
                 .or_else(|| support_dirs.first().cloned())
         } else {
@@ -3704,7 +4934,7 @@ impl DesktopTaskMonitor {
         let (store_unread, store_committed_at_ms) = active_support
             .as_deref()
             .map(|dir| self.claude_leveldb_unread(dir))
-            .unwrap_or_else(|| (HashSet::new(), i64::MIN));
+            .unwrap_or_else(|| (Arc::new(HashSet::new()), i64::MIN));
         let shown_session = active_support
             .as_deref()
             .map(|dir| self.claude_log_state(dir))
@@ -3888,11 +5118,13 @@ impl DesktopTaskMonitor {
             });
         }
 
-        let existing = sessions
-            .values()
-            .filter(|s| !s.archived)
-            .map(|s| s.id.clone())
-            .collect();
+        let existing = Arc::new(
+            sessions
+                .values()
+                .filter(|s| !s.archived)
+                .map(|s| s.id.clone())
+                .collect(),
+        );
         Some((unread, existing, running))
     }
 
@@ -3934,17 +5166,22 @@ impl DesktopTaskMonitor {
                         continue;
                     };
                     live_paths.insert(path.clone());
-                    let parsed = if let Some((cached_stamp, cached)) = self.claude.session_cache.get(&path) {
+                    let session = if let Some((cached_stamp, cached)) = self.claude.session_cache.get(&path) {
                         if cached_stamp == &stamp {
                             Some(cached.clone())
+                        } else if let Some(parsed) = parse_claude_session_file(&path, &stamp) {
+                            self.claude.session_cache.insert(path, (stamp, parsed.clone()));
+                            Some(parsed)
                         } else {
-                            parse_claude_session_file(&path, &stamp)
+                            None
                         }
+                    } else if let Some(parsed) = parse_claude_session_file(&path, &stamp) {
+                        self.claude.session_cache.insert(path, (stamp, parsed.clone()));
+                        Some(parsed)
                     } else {
-                        parse_claude_session_file(&path, &stamp)
+                        None
                     };
-                    if let Some(session) = parsed {
-                        self.claude.session_cache.insert(path, (stamp, session.clone()));
+                    if let Some(session) = session {
                         let replace = sessions
                             .get(&session.id)
                             .is_none_or(|prev| session.modified_ms >= prev.modified_ms);
@@ -3963,10 +5200,10 @@ impl DesktopTaskMonitor {
         Some(sessions)
     }
 
-    fn claude_leveldb_unread(&mut self, support_dir: &Path) -> (HashSet<String>, i64) {
+    fn claude_leveldb_unread(&mut self, support_dir: &Path) -> (Arc<HashSet<String>>, i64) {
         let dir = support_dir.join("Local Storage/leveldb");
         let Ok(entries) = fs::read_dir(&dir) else {
-            return (HashSet::new(), i64::MIN);
+            return (Arc::new(HashSet::new()), i64::MIN);
         };
         let mut files: BTreeMap<PathBuf, FileStamp> = BTreeMap::new();
         for entry in entries.flatten() {
@@ -3980,7 +5217,7 @@ impl DesktopTaskMonitor {
         }
         if let Some(cached) = &self.claude_leveldb_cache {
             if cached.dir == dir && cached.stamp == files {
-                return (cached.unread_ids.clone(), cached.committed_at_ms);
+                return (Arc::clone(&cached.unread_ids), cached.committed_at_ms);
             }
         }
         let committed_at_ms = files
@@ -3989,11 +5226,11 @@ impl DesktopTaskMonitor {
             .map(|(_, s)| s.modified_ms)
             .max()
             .unwrap_or(i64::MIN);
-        let unread_ids = read_claude_leveldb_unread(&files);
+        let unread_ids = Arc::new(read_claude_leveldb_unread(&files));
         self.claude_leveldb_cache = Some(ClaudeLevelDbCache {
             dir,
             stamp: files,
-            unread_ids: unread_ids.clone(),
+            unread_ids: Arc::clone(&unread_ids),
             committed_at_ms,
         });
         (unread_ids, committed_at_ms)
@@ -4150,14 +5387,14 @@ impl DesktopTaskMonitor {
 
     // -- caches --------------------------------------------------------------
 
-    fn read_pbtxt_cached(&mut self, path: &Path) -> (Option<PbtxtAnnotation>, Option<FileStamp>) {
+    fn read_pbtxt_cached(&mut self, path: &Path) -> (Option<Arc<PbtxtAnnotation>>, Option<FileStamp>) {
         let Some(stamp) = file_stamp(path) else {
             self.pbtxt_cache.remove(path);
             return (None, None);
         };
         if let Some((cached_stamp, cached)) = self.pbtxt_cache.get(path) {
             if cached_stamp == &stamp {
-                return (Some(cached.clone()), Some(stamp));
+                return (Some(Arc::clone(cached)), Some(stamp));
             }
         }
         if stamp.len > 256 * 1024 {
@@ -4166,10 +5403,199 @@ impl DesktopTaskMonitor {
         let Ok(text) = fs::read_to_string(path) else {
             return (None, None);
         };
-        let parsed = parse_pbtxt_annotation(&text);
-        self.pbtxt_cache.insert(path.to_path_buf(), (stamp.clone(), parsed.clone()));
+        let parsed = Arc::new(parse_pbtxt_annotation(&text));
+        self.pbtxt_cache
+            .insert(path.to_path_buf(), (stamp.clone(), Arc::clone(&parsed)));
         (Some(parsed), Some(stamp))
     }
+}
+
+struct ActiveChild {
+    id: String,
+    ancestors: Vec<String>,
+    agent_name: Option<String>,
+    title: Option<String>,
+    meta: AgySubagentMeta,
+    activity: Option<String>,
+}
+
+fn format_agy_subagent(child: &ActiveChild) -> String {
+    let is_browser = child
+        .meta
+        .type_name
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("browser"))
+        || child
+            .agent_name
+            .as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case("browser"));
+    if is_browser {
+        let detail = child
+            .activity
+            .clone()
+            .or_else(|| {
+                child
+                    .meta
+                    .role
+                    .clone()
+                    .filter(|r| !r.eq_ignore_ascii_case("browser"))
+            })
+            .or_else(|| {
+                child
+                    .title
+                    .clone()
+                    .filter(|t| !t.eq_ignore_ascii_case("browser"))
+            });
+        match detail {
+            Some(detail) => format!("Browser · {detail}"),
+            None => "Browser".to_string(),
+        }
+    } else {
+        let role = child
+            .meta
+            .role
+            .clone()
+            .or_else(|| child.agent_name.clone())
+            .or_else(|| child.title.clone())
+            .unwrap_or_else(|| "subagent".to_string());
+        match child.activity.as_deref().filter(|a| *a != role) {
+            Some(act) => format!("Subagent · {role} · {act}"),
+            None => format!("Subagent · {role}"),
+        }
+    }
+}
+
+fn compute_agy_delegation(
+    row_last_modified_ms: Option<i64>,
+    children: &[ActiveChild],
+    desc_ids: &HashSet<String>,
+    swarm: Option<&(FileStamp, Arc<AgySwarmManifest>)>,
+    raws: &BTreeMap<String, AgyDbRow>,
+    now_ms: i64,
+    next_quiet_expiry: &mut Option<i64>,
+) -> (bool, Option<String>) {
+    let mut delegation_parts: Vec<String> = Vec::new();
+    let has_active_delegation = if let Some((swarm_stamp, swarm)) = swarm {
+        let eligible: Vec<(&String, &AgySwarmMember)> = swarm
+            .members
+            .iter()
+            .filter(|(name, m)| {
+                !m.killed
+                    && m.role != "coordinator"
+                    && !is_auxiliary_agy_agent(name)
+                    && !raws.get(&m.conversation_id).is_some_and(|r| r.killed)
+            })
+            .collect();
+        let swarm_latest_ms = swarm_stamp
+            .modified_ms
+            .max(row_last_modified_ms.unwrap_or(0));
+        let swarm_recent = swarm_latest_ms == 0 || now_ms - swarm_latest_ms < QUIET_LIMIT_MS;
+        let has_nudged = eligible.iter().any(|(_, m)| m.last_nudged_seq > m.last_read_seq);
+        if swarm_recent && swarm_latest_ms > 0 && has_nudged {
+            let exp = swarm_latest_ms.saturating_add(QUIET_LIMIT_MS);
+            *next_quiet_expiry = Some(next_quiet_expiry.map_or(exp, |cur| cur.min(exp)));
+        }
+        let active_names: Vec<&str> = eligible
+            .iter()
+            .filter(|(_, m)| {
+                desc_ids.contains(&m.conversation_id)
+                    || (swarm_recent && m.last_nudged_seq > m.last_read_seq)
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if !active_names.is_empty() {
+            let total = eligible.len().max(active_names.len());
+            delegation_parts.push(format!(
+                "Swarm ({}/{}) · {}",
+                active_names.len(),
+                total,
+                active_names.join(", ")
+            ));
+        }
+        let swarm_conv_ids: HashSet<&str> = swarm
+            .members
+            .values()
+            .map(|m| m.conversation_id.as_str())
+            .collect();
+        let mut has_extra = false;
+        for child in children {
+            let in_swarm = swarm_conv_ids.contains(child.id.as_str())
+                || child
+                    .ancestors
+                    .iter()
+                    .take(child.ancestors.len().saturating_sub(1))
+                    .any(|anc| swarm_conv_ids.contains(anc.as_str()));
+            if !in_swarm {
+                has_extra = true;
+                let label = format_agy_subagent(child);
+                if !delegation_parts.contains(&label) {
+                    delegation_parts.push(label);
+                }
+            }
+        }
+        !active_names.is_empty() || has_extra
+    } else {
+        for child in children {
+            let label = format_agy_subagent(child);
+            if !delegation_parts.contains(&label) {
+                delegation_parts.push(label);
+            }
+        }
+        !children.is_empty()
+    };
+    (
+        has_active_delegation,
+        (!delegation_parts.is_empty()).then(|| delegation_parts.join(" · ")),
+    )
+}
+
+fn parse_external_bg_task_file(path: &Path) -> Option<ExternalBgTaskRecord> {
+    let bytes = fs::read(path).ok()?;
+    let record = serde_json::from_slice::<Value>(&bytes).ok()?;
+    if record.get("schema_version").and_then(Value::as_i64) != Some(1) {
+        return None;
+    }
+    let platform = record.get("platform").and_then(Value::as_str)?.to_string();
+    let thread_id = record
+        .get("thread_id")
+        .and_then(Value::as_str)
+        .filter(|id| is_safe_agy_id(id))?
+        .to_string();
+    let task_id = record
+        .get("task_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?
+        .to_string();
+    let name = record
+        .get("name")
+        .and_then(Value::as_str)
+        .and_then(flattened)?;
+    let status = record.get("status").and_then(Value::as_str).unwrap_or("");
+    if !matches!(status, "starting" | "running") {
+        return None;
+    }
+    let created_ms = record
+        .get("created_at")
+        .and_then(Value::as_str)
+        .and_then(parse_timestamp_ms)?;
+    let started_ms = record
+        .get("started_at")
+        .and_then(Value::as_str)
+        .and_then(parse_timestamp_ms)
+        .unwrap_or(created_ms);
+    let activity = record
+        .get("activity")
+        .and_then(Value::as_str)
+        .and_then(flattened)
+        .unwrap_or(name);
+    Some(ExternalBgTaskRecord {
+        platform,
+        thread_id,
+        task_id,
+        created_ms,
+        started_ms,
+        activity,
+    })
 }
 
 fn agy_transcript(brain: &Path, id: &str) -> PathBuf {
@@ -5789,19 +7215,216 @@ fn column_names(conn: &Connection, table: &str) -> HashSet<String> {
     names
 }
 
-fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = fs::metadata(path).ok()?;
+fn stamp_from_meta(meta: &fs::Metadata) -> FileStamp {
     let duration = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
     let modified_ms = duration.map(|d| d.as_millis() as i64).unwrap_or(0);
     let modified_ns = duration.map(|d| d.subsec_nanos()).unwrap_or(0);
-    Some(FileStamp {
+    FileStamp {
         modified_ms,
         modified_ns,
         len: meta.len(),
-    })
+    }
+}
+
+#[cfg(windows)]
+fn query_path_stamp_windows(path: &Path) -> Option<(FileStamp, bool /* is_dir */)> {
+    use std::os::windows::ffi::OsStrExt;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const WINDOWS_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Win32FileAttributeData {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        file_size_high: u32,
+        file_size_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileAttributesExW(
+            file_name: *const u16,
+            info_level_id: i32,
+            file_information: *mut Win32FileAttributeData,
+        ) -> i32;
+    }
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return None;
+    }
+    wide.push(0);
+    let mut data = Win32FileAttributeData::default();
+    let ok = unsafe { GetFileAttributesExW(wide.as_ptr(), 0, &mut data) };
+    if ok == 0 {
+        return None;
+    }
+    if (data.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        let meta = fs::metadata(path).ok()?;
+        return Some((stamp_from_meta(&meta), meta.is_dir()));
+    }
+    let ticks = ((data.last_write_time.high as u64) << 32) | (data.last_write_time.low as u64);
+    let (modified_ms, modified_ns) = match ticks.checked_sub(WINDOWS_EPOCH_TICKS) {
+        Some(unix_ticks) => (
+            (unix_ticks / 10_000) as i64,
+            ((unix_ticks % 10_000_000) * 100) as u32,
+        ),
+        None => (0, 0),
+    };
+    let len = ((data.file_size_high as u64) << 32) | (data.file_size_low as u64);
+    let is_dir = (data.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    Some((
+        FileStamp {
+            modified_ms,
+            modified_ns,
+            len,
+        },
+        is_dir,
+    ))
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    #[cfg(windows)]
+    {
+        return query_path_stamp_windows(path).map(|(s, _)| s);
+    }
+    #[cfg(not(windows))]
+    {
+        let meta = fs::metadata(path).ok()?;
+        Some(stamp_from_meta(&meta))
+    }
+}
+
+fn file_stamp_if_file(path: &Path) -> Option<FileStamp> {
+    #[cfg(windows)]
+    {
+        return query_path_stamp_windows(path).and_then(|(s, is_dir)| (!is_dir).then_some(s));
+    }
+    #[cfg(not(windows))]
+    {
+        let meta = fs::metadata(path).ok()?;
+        meta.is_file().then(|| stamp_from_meta(&meta))
+    }
+}
+
+fn dir_stamp(path: &Path) -> Option<FileStamp> {
+    #[cfg(windows)]
+    {
+        return query_path_stamp_windows(path).and_then(|(s, is_dir)| is_dir.then_some(s));
+    }
+    #[cfg(not(windows))]
+    {
+        let meta = fs::metadata(path).ok()?;
+        meta.is_dir().then(|| stamp_from_meta(&meta))
+    }
+}
+
+fn wal_path_for(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push("-wal");
+    PathBuf::from(os)
+}
+
+fn real_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn sqlite_change_counter(path: &Path) -> Option<u32> {
+    let mut file = File::open(path).ok()?;
+    let mut header = [0u8; 28];
+    file.read_exact(&mut header).ok()?;
+    Some(u32::from_be_bytes([
+        header[24], header[25], header[26], header[27],
+    ]))
+}
+
+fn shm_path_for(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push("-shm");
+    PathBuf::from(os)
+}
+
+fn sqlite_wal_signature(db_path: &Path) -> Option<[u8; 48]> {
+    let shm_path = shm_path_for(db_path);
+    if let Ok(mut file) = File::open(&shm_path) {
+        let mut hdr = [0u8; 48];
+        if file.read_exact(&mut hdr).is_ok() {
+            return Some(hdr);
+        }
+    }
+    let wal_path = wal_path_for(db_path);
+    let mut file = File::open(&wal_path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len < 32 {
+        return None;
+    }
+    let mut sig = [0u8; 48];
+    file.read_exact(&mut sig[..32]).ok()?;
+    if len >= 48 {
+        file.seek(SeekFrom::End(-16)).ok()?;
+        file.read_exact(&mut sig[32..48]).ok()?;
+    }
+    Some(sig)
+}
+
+fn sqlite_needs_post_tick_verify(db_stamp: &FileStamp, wal_stamp: Option<&FileStamp>) -> bool {
+    let latest_mtime = db_stamp
+        .modified_ms
+        .max(wal_stamp.map_or(0, |s| s.modified_ms));
+    let real_now = real_now_ms();
+    latest_mtime == 0
+        || latest_mtime > real_now
+        || real_now.saturating_sub(latest_mtime) <= SQLITE_RECENT_WRITE_GUARD_MS
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sqlite_db_cache_valid(
+    db_path: &Path,
+    db_stamp: &FileStamp,
+    wal_stamp: Option<&FileStamp>,
+    cached_db_stamp: &FileStamp,
+    cached_wal_stamp: Option<&FileStamp>,
+    cached_change_counter: Option<u32>,
+    cached_wal_sig: Option<&[u8; 48]>,
+    needs_post_tick_verify: &mut bool,
+) -> bool {
+    if db_stamp != cached_db_stamp || wal_stamp != cached_wal_stamp {
+        return false;
+    }
+    let in_guard_window = sqlite_needs_post_tick_verify(db_stamp, wal_stamp);
+    if !in_guard_window && !*needs_post_tick_verify {
+        return true;
+    }
+    let header_matches = if wal_stamp.is_some_and(|w| w.len > 0) {
+        cached_wal_sig.is_some()
+            && sqlite_wal_signature(db_path).as_ref() == cached_wal_sig
+            && cached_change_counter.is_some()
+            && sqlite_change_counter(db_path) == cached_change_counter
+    } else {
+        cached_change_counter.is_some()
+            && sqlite_change_counter(db_path) == cached_change_counter
+    };
+    if header_matches && !in_guard_window {
+        *needs_post_tick_verify = false;
+    }
+    header_matches
 }
 
 /// Parses Antigravity SQLite dates (`2026-11-06 15:00:00.123`, UTC), RFC 3339 and epoch numbers.

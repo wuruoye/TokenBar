@@ -212,6 +212,8 @@ mod win {
 
     static FOREGROUND_EVENTS: Mutex<Vec<(Option<&'static str>, i64)>> = Mutex::new(Vec::new());
     static LAST_FULLSCREEN: AtomicBool = AtomicBool::new(false);
+    static WINDOW_PLATFORM_CACHE: Mutex<Option<(usize, u32, Option<&'static str>)>> =
+        Mutex::new(None);
 
     fn now_ms() -> i64 {
         chrono::Utc::now().timestamp_millis()
@@ -253,20 +255,36 @@ mod win {
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
-        let path = process_path_lower(pid)?;
-        let stem = Path::new(&path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        if stem == "antigravity" {
-            Some("antigravity")
-        } else if stem == "codex" || stem == "chatgpt" || path.contains("openai.codex") {
-            Some("codex")
-        } else if is_claude_desktop_path(&path) {
-            Some("claude")
-        } else {
-            None
+        if pid == 0 {
+            return None;
         }
+        let hwnd_key = hwnd as usize;
+        if let Ok(guard) = WINDOW_PLATFORM_CACHE.lock() {
+            if let Some((cached_hwnd, cached_pid, cached_platform)) = *guard {
+                if cached_hwnd == hwnd_key && cached_pid == pid {
+                    return cached_platform;
+                }
+            }
+        }
+        let resolved = process_path_lower(pid).and_then(|path| {
+            let stem = Path::new(&path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if stem == "antigravity" {
+                Some("antigravity")
+            } else if stem == "codex" || stem == "chatgpt" || path.contains("openai.codex") {
+                Some("codex")
+            } else if is_claude_desktop_path(&path) {
+                Some("claude")
+            } else {
+                None
+            }
+        });
+        if let Ok(mut guard) = WINDOW_PLATFORM_CACHE.lock() {
+            *guard = Some((hwnd_key, pid, resolved));
+        }
+        resolved
     }
 
     pub fn foreground_platform() -> Option<&'static str> {
@@ -461,68 +479,135 @@ mod win {
     static APP_STATE_CACHE: Mutex<Option<std::collections::HashMap<String, (i64, bool, Option<i64>)>>> =
         Mutex::new(None);
 
-    /// Whether a process with this executable name runs, and the earliest start time among them.
-    pub fn app_process_state(exe_name: &str) -> (bool, Option<i64>) {
+    fn utf16_eq_ascii_ignore_case(wide: &[u16], ascii_lower: &[u8]) -> bool {
+        if wide.len() != ascii_lower.len() {
+            return false;
+        }
+        wide.iter()
+            .zip(ascii_lower.iter())
+            .all(|(&w, &b)| w <= 0x7f && (w as u8).to_ascii_lowercase() == b)
+    }
+
+    /// Queries multiple executable process states using at most one kernel process snapshot.
+    pub fn app_process_states(exe_names: &[&str]) -> Vec<(bool, Option<i64>)> {
+        if exe_names.is_empty() {
+            return Vec::new();
+        }
         let now = now_ms();
-        let cache_key = exe_name.to_ascii_lowercase();
+        let keys: Vec<String> = exe_names.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let mut results: Vec<Option<(bool, Option<i64>)>> = vec![None; exe_names.len()];
+        let mut missing_indices = Vec::new();
         if let Ok(guard) = APP_STATE_CACHE.lock() {
             if let Some(map) = &*guard {
-                if let Some((cached_at, running, earliest)) = map.get(&cache_key) {
-                    if now - *cached_at < 15_000 {
-                        return (*running, *earliest);
+                for (idx, key) in keys.iter().enumerate() {
+                    if let Some(&(cached_at, running, earliest)) = map.get(key) {
+                        if now - cached_at < 15_000 {
+                            results[idx] = Some((running, earliest));
+                            continue;
+                        }
                     }
+                    missing_indices.push(idx);
                 }
+            } else {
+                missing_indices.extend(0..exe_names.len());
             }
+        } else {
+            missing_indices.extend(0..exe_names.len());
         }
-        let filter_claude_desktop = exe_name.eq_ignore_ascii_case("claude.exe");
-        let result = unsafe {
+        if missing_indices.is_empty() {
+            return results.into_iter().map(|r| r.unwrap_or((false, None))).collect();
+        }
+        let mut scanned: Vec<(bool, Option<i64>)> = vec![(false, None); missing_indices.len()];
+        let scan_ok = unsafe {
             let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snapshot.is_null() || snapshot as isize == -1 {
-                return (true, None);
-            }
-            let mut entry: PROCESSENTRY32W = zeroed();
-            entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-            let mut running = false;
-            let mut earliest: Option<i64> = None;
-            let mut ok = Process32FirstW(snapshot, &mut entry) != 0;
-            while ok {
-                let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                if name.eq_ignore_ascii_case(exe_name) {
-                    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
-                    let mut matches = !filter_claude_desktop;
-                    if filter_claude_desktop && !process.is_null() {
-                        let mut buf = [0u16; 1024];
-                        let mut plen = buf.len() as u32;
-                        if QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut plen) != 0 {
-                            let path_lower = String::from_utf16_lossy(&buf[..plen as usize]).to_ascii_lowercase();
-                            matches = is_claude_desktop_path(&path_lower);
+                false
+            } else {
+                let mut entry: PROCESSENTRY32W = zeroed();
+                entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+                let mut ok = Process32FirstW(snapshot, &mut entry) != 0;
+                while ok {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let wide_name = &entry.szExeFile[..len];
+                    for (slot_idx, &orig_idx) in missing_indices.iter().enumerate() {
+                        let key = &keys[orig_idx];
+                        if !utf16_eq_ascii_ignore_case(wide_name, key.as_bytes()) {
+                            continue;
                         }
-                    }
-                    if matches {
-                        running = true;
-                        if !process.is_null() {
-                            let (mut created, mut exited, mut kernel, mut user) = (zeroed(), zeroed(), zeroed(), zeroed());
-                            if GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) != 0 {
-                                let at = filetime_ms(created);
-                                earliest = Some(earliest.map_or(at, |e: i64| e.min(at)));
+                        let filter_claude_desktop = key == "claude.exe";
+                        let process =
+                            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
+                        let mut matches = !filter_claude_desktop;
+                        if filter_claude_desktop && !process.is_null() {
+                            let mut buf = [0u16; 1024];
+                            let mut plen = buf.len() as u32;
+                            if QueryFullProcessImageNameW(
+                                process,
+                                PROCESS_NAME_WIN32,
+                                buf.as_mut_ptr(),
+                                &mut plen,
+                            ) != 0
+                            {
+                                let path_lower =
+                                    String::from_utf16_lossy(&buf[..plen as usize]).to_ascii_lowercase();
+                                matches = is_claude_desktop_path(&path_lower);
                             }
                         }
+                        if matches {
+                            scanned[slot_idx].0 = true;
+                            if !process.is_null() {
+                                let (mut created, mut exited, mut kernel, mut user) =
+                                    (zeroed(), zeroed(), zeroed(), zeroed());
+                                if GetProcessTimes(
+                                    process,
+                                    &mut created,
+                                    &mut exited,
+                                    &mut kernel,
+                                    &mut user,
+                                ) != 0
+                                {
+                                    let at = filetime_ms(created);
+                                    scanned[slot_idx].1 = Some(
+                                        scanned[slot_idx]
+                                            .1
+                                            .map_or(at, |e: i64| e.min(at)),
+                                    );
+                                }
+                            }
+                        }
+                        if !process.is_null() {
+                            CloseHandle(process);
+                        }
                     }
-                    if !process.is_null() {
-                        CloseHandle(process);
-                    }
+                    ok = Process32NextW(snapshot, &mut entry) != 0;
                 }
-                ok = Process32NextW(snapshot, &mut entry) != 0;
+                CloseHandle(snapshot);
+                true
             }
-            CloseHandle(snapshot);
-            (running, earliest)
         };
+        if !scan_ok {
+            for idx in missing_indices {
+                results[idx] = Some((true, None));
+            }
+            return results.into_iter().map(|r| r.unwrap_or((true, None))).collect();
+        }
         if let Ok(mut guard) = APP_STATE_CACHE.lock() {
             let map = guard.get_or_insert_with(std::collections::HashMap::new);
-            map.insert(cache_key, (now, result.0, result.1));
+            for (slot_idx, &orig_idx) in missing_indices.iter().enumerate() {
+                let state = scanned[slot_idx];
+                map.insert(keys[orig_idx].clone(), (now, state.0, state.1));
+                results[orig_idx] = Some(state);
+            }
+        } else {
+            for (slot_idx, &orig_idx) in missing_indices.iter().enumerate() {
+                results[orig_idx] = Some(scanned[slot_idx]);
+            }
         }
-        result
+        results.into_iter().map(|r| r.unwrap_or((false, None))).collect()
     }
 
     /// Visible top-level windows owned by Antigravity, with their titles.
@@ -694,7 +779,7 @@ mod win {
 
 #[cfg(windows)]
 pub use win::{
-    app_process_state, drain_foreground_events, foreground_platform, hide_window_native,
+    app_process_states, drain_foreground_events, foreground_platform, hide_window_native,
     is_foreground_fullscreen, is_left_button_down, raise_window_no_activate,
     set_window_rect_no_activate, show_window_no_activate, start_foreground_hook,
 };
@@ -720,8 +805,8 @@ pub fn is_left_button_down() -> bool {
     false
 }
 #[cfg(not(windows))]
-pub fn app_process_state(_exe_name: &str) -> (bool, Option<i64>) {
-    (true, None)
+pub fn app_process_states(exe_names: &[&str]) -> Vec<(bool, Option<i64>)> {
+    vec![(true, None); exe_names.len()]
 }
 #[cfg(not(windows))]
 pub fn drain_foreground_events() -> Vec<(Option<&'static str>, i64)> {

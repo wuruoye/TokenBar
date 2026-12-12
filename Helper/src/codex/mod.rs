@@ -12,8 +12,13 @@ use chrono::NaiveDate;
 use rayon::prelude::*;
 use serde_json::Value;
 
+use crate::cache::{
+    CachedCodexFile, CachedCodexIdentity as CodexSessionIdentity, CachedCodexTitleIndex,
+    CodexCache, FileStamp,
+};
 use crate::pricing::CodexPricing;
 use crate::usage::{CostSource, ServiceTier, UnifiedMessage};
+use crate::SessionTitleMap;
 
 #[derive(Debug, Clone, Default)]
 pub struct LocalParseOptions {
@@ -29,28 +34,80 @@ pub fn parse_local_codex_messages(
     options: LocalParseOptions,
     pricing: &CodexPricing,
 ) -> Result<Vec<UnifiedMessage>, String> {
-    let paths = discover_codex_files(&options)?;
+    let mut ephemeral_cache = CodexCache::default();
+    let (messages, _, _) =
+        parse_local_codex_cached(&options, None, pricing, &mut ephemeral_cache)?;
+    Ok(messages)
+}
+
+/// Parses Codex sessions using the per-file incremental cache and returns both
+/// the priced messages and the `physical_id -> upstream_id` map extracted during
+/// the first pass (avoiding any second or third file open).
+pub(crate) fn parse_local_codex_cached(
+    options: &LocalParseOptions,
+    root_override: Option<&Path>,
+    pricing: &CodexPricing,
+    cache: &mut CodexCache,
+) -> Result<(Vec<UnifiedMessage>, HashMap<String, String>, bool), String> {
+    let discovered = discover_codex_files_with_stamps(options, root_override)?;
+    let mut dirty = false;
+    let mut misses: Vec<(usize, &Path, FileStamp)> = Vec::new();
+    for (idx, (path, stamp)) in discovered.iter().enumerate() {
+        let key = path.to_string_lossy();
+        let hit = cache
+            .files
+            .get(key.as_ref())
+            .is_some_and(|cached| cached.stamp == *stamp);
+        if !hit {
+            misses.push((idx, path.as_path(), *stamp));
+        }
+    }
+
+    if !misses.is_empty() {
+        let parsed_misses = misses
+            .par_iter()
+            .map(|&(idx, path, stamp)| (idx, stamp, parser::parse_codex_file(path).ok()))
+            .collect::<Vec<_>>();
+        for (idx, stamp, parsed_opt) in parsed_misses {
+            if let Some(parsed) = parsed_opt {
+                let key = discovered[idx].0.to_string_lossy().into_owned();
+                cache.files.insert(
+                    key,
+                    CachedCodexFile {
+                        stamp,
+                        messages: parsed.messages,
+                        service_tier_snapshots: parsed.service_tier_snapshots,
+                        identity: parsed.identity,
+                    },
+                );
+                dirty = true;
+            }
+        }
+    }
+
     let mut messages = Vec::new();
     let mut seen_dedup_keys = HashSet::new();
-
-    let parsed_files = paths
-        .par_iter()
-        .map(|path| parser::parse_codex_file(path).ok())
-        .collect::<Vec<_>>();
     let mut service_tier_snapshots_by_physical = HashMap::new();
-    for (path, parsed_file) in paths.iter().zip(parsed_files) {
-        let path_text = path.to_string_lossy().into_owned();
-        let Some(parsed_file) = parsed_file else {
+    let mut identities = Vec::new();
+
+    for (path, _) in &discovered {
+        let path_text = path.to_string_lossy();
+        let Some(cached) = cache.files.get(path_text.as_ref()) else {
             continue;
         };
         if let Some(physical_id) = path.file_stem().and_then(|stem| stem.to_str()) {
             service_tier_snapshots_by_physical.insert(
                 physical_id.to_string(),
-                parsed_file.service_tier_snapshots,
+                cached.service_tier_snapshots.clone(),
             );
         }
-        for mut message in parsed_file.messages {
-            message.session_path = Some(path_text.clone());
+        if let Some(identity) = cached.identity.as_ref() {
+            identities.push(identity.clone());
+        }
+        let path_owned = path_text.into_owned();
+        for raw_msg in &cached.messages {
+            let mut message = raw_msg.clone();
+            message.session_path = Some(path_owned.clone());
             message.refresh_derived_fields();
             if message
                 .dedup_key
@@ -63,9 +120,9 @@ pub fn parse_local_codex_messages(
         }
     }
 
-    assign_subagent_messages_to_root_sessions(
+    let upstream_by_physical = assign_subagent_messages_to_root_sessions(
         &mut messages,
-        &paths,
+        identities,
         &service_tier_snapshots_by_physical,
     );
     for message in &mut messages {
@@ -77,7 +134,92 @@ pub fn parse_local_codex_messages(
     if let Some(until) = options.until.as_deref() {
         messages.retain(|message| message.date.as_str() <= until);
     }
-    Ok(messages)
+    Ok((messages, upstream_by_physical, dirty))
+}
+
+pub(crate) fn load_codex_session_titles_cached(
+    messages: &[UnifiedMessage],
+    session_index_path: &Path,
+    upstream_by_physical: &HashMap<String, String>,
+    cache: &mut CodexCache,
+) -> (SessionTitleMap, bool) {
+    let Some(stamp) = FileStamp::from_path(session_index_path) else {
+        return (HashMap::new(), false);
+    };
+    let mut dirty = false;
+    let path_key = session_index_path.to_string_lossy();
+    let hit = cache
+        .title_index
+        .as_ref()
+        .is_some_and(|cached| cached.path == path_key && cached.stamp == stamp);
+    if !hit {
+        let titles = read_codex_title_index(session_index_path);
+        cache.title_index = Some(CachedCodexTitleIndex {
+            path: path_key.into_owned(),
+            stamp,
+            titles,
+        });
+        dirty = true;
+    }
+    let Some(titles_by_upstream) = cache.title_index.as_ref().map(|c| &c.titles) else {
+        return (HashMap::new(), dirty);
+    };
+    if titles_by_upstream.is_empty() {
+        return (HashMap::new(), dirty);
+    }
+
+    let mut seen_paths = HashSet::new();
+    let mut titles_by_session = HashMap::new();
+    for message in messages {
+        if message.client != "codex" {
+            continue;
+        }
+        let Some(path) = message.session_path.as_deref() else {
+            continue;
+        };
+        let physical = message
+            .physical_session_id
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| Path::new(path).file_stem().and_then(|s| s.to_str()))
+            .unwrap_or(&message.session_id);
+        if physical != message.session_id || !seen_paths.insert(path) {
+            continue;
+        }
+        let Some(upstream_id) = upstream_by_physical.get(physical) else {
+            continue;
+        };
+        if let Some(title) = titles_by_upstream.get(upstream_id) {
+            titles_by_session.insert(
+                ("codex".to_string(), message.session_id.clone()),
+                title.clone(),
+            );
+        }
+    }
+    (titles_by_session, dirty)
+}
+
+fn read_codex_title_index(path: &Path) -> HashMap<String, String> {
+    let Some(reader) = fs::File::open(path).ok().map(BufReader::new) else {
+        return HashMap::new();
+    };
+    let mut titles = HashMap::new();
+    for line in reader.lines().map_while(Result::ok) {
+        let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let (Some(id), Some(title)) = (
+            entry.get("id").and_then(Value::as_str),
+            entry.get("thread_name").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let title = title.trim();
+        if !id.is_empty() && !title.is_empty() {
+            titles.insert(id.to_string(), title.to_string());
+        }
+    }
+    titles
 }
 
 fn apply_pricing(message: &mut UnifiedMessage, pricing: &CodexPricing) {
@@ -96,56 +238,79 @@ fn apply_pricing(message: &mut UnifiedMessage, pricing: &CodexPricing) {
     }
 }
 
-fn discover_codex_files(options: &LocalParseOptions) -> Result<Vec<PathBuf>, String> {
-    let home = options
-        .home_dir
-        .as_deref()
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
-        .ok_or("could not resolve the home directory")?;
-    let codex_home = if options.home_dir.is_none() && options.use_env_roots {
-        std::env::var_os("CODEX_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".codex"))
+fn discover_codex_files_with_stamps(
+    options: &LocalParseOptions,
+    root_override: Option<&Path>,
+) -> Result<Vec<(PathBuf, FileStamp)>, String> {
+    let codex_home = if let Some(override_root) = root_override {
+        override_root.to_path_buf()
     } else {
-        home.join(".codex")
+        let home = options
+            .home_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+            .ok_or("could not resolve the home directory")?;
+        if options.home_dir.is_none() && options.use_env_roots {
+            std::env::var_os("CODEX_HOME")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".codex"))
+        } else {
+            home.join(".codex")
+        }
     };
 
-    let mut files = Vec::new();
-    collect_jsonl_files(&codex_home.join("sessions"), &mut files);
-    collect_jsonl_files(&codex_home.join("archived_sessions"), &mut files);
-    if let Some(since) = options
+    let sessions_dir = codex_home.join("sessions");
+    let archived_dir = codex_home.join("archived_sessions");
+    let (mut raw_files, archived_files) = rayon::join(
+        || collect_jsonl_files_parallel(&sessions_dir),
+        || collect_jsonl_files_shallow(&archived_dir),
+    );
+    raw_files.extend(archived_files);
+
+    let since = options
         .since
         .as_deref()
-        .and_then(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok())
-    {
-        files.retain(|path| file_may_overlap_since(path, &codex_home, since));
-    }
-    files.sort();
-    files.dedup();
+        .and_then(crate::usage::parse_ymd_fast);
+    let cold_cutoff = since.and_then(|date| date.checked_sub_days(chrono::Days::new(1)));
+    let candidates: Vec<(PathBuf, Option<NaiveDate>)> = raw_files
+        .into_iter()
+        .filter_map(|(path, dir_stamp)| {
+            let start_date = since.and_then(|_| session_start_date_hint(&path, &sessions_dir));
+            if let (Some(cutoff), Some(start), Some(dir_date)) = (
+                cold_cutoff,
+                start_date,
+                dir_stamp.and_then(FileStamp::local_date),
+            ) {
+                if start < cutoff && dir_date < cutoff {
+                    return None;
+                }
+            }
+            Some((path, start_date))
+        })
+        .collect();
+    // Direct `fs::metadata()` stat in parallel for every in-window candidate so
+    // NTFS `FindNextFileW` directory entry caching cannot mask appended turns on
+    // long-lived open `.jsonl` session handles.
+    let mut files: Vec<(PathBuf, FileStamp)> = candidates
+        .into_par_iter()
+        .filter_map(|(path, start_date)| {
+            let stamp = FileStamp::from_path(&path)?;
+            if let (Some(since_date), Some(start)) = (since, start_date) {
+                if let Some(modified_date) = stamp.local_date() {
+                    if !date_hints_may_overlap_since(start, modified_date, since_date) {
+                        return None;
+                    }
+                }
+            }
+            Some((path, stamp))
+        })
+        .collect();
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    files.dedup_by(|left, right| left.0 == right.0);
     Ok(files)
-}
-
-fn file_may_overlap_since(path: &Path, codex_home: &Path, since: NaiveDate) -> bool {
-    let Some(start_date) = session_start_date_hint(path, codex_home) else {
-        return true;
-    };
-    let Some(modified_date) = path
-        .metadata()
-        .and_then(|metadata| metadata.modified())
-        .ok()
-        .map(chrono::DateTime::<chrono::Local>::from)
-        .map(|timestamp| timestamp.date_naive())
-    else {
-        return true;
-    };
-
-    // A session can remain active across date boundaries, and archived files
-    // can be moved long after their filename date. Skip it only when both its
-    // creation hint and its last filesystem update are outside the window.
-    date_hints_may_overlap_since(start_date, modified_date, since)
 }
 
 fn date_hints_may_overlap_since(
@@ -156,14 +321,24 @@ fn date_hints_may_overlap_since(
     start_date >= since || modified_date >= since
 }
 
-fn session_start_date_hint(path: &Path, codex_home: &Path) -> Option<NaiveDate> {
-    if let Ok(relative) = path.strip_prefix(codex_home.join("sessions")) {
+fn session_start_date_hint(path: &Path, sessions_dir: &Path) -> Option<NaiveDate> {
+    if let Ok(relative) = path.strip_prefix(sessions_dir) {
         let mut components = relative.components();
         let year = components.next()?.as_os_str().to_str()?;
         let month = components.next()?.as_os_str().to_str()?;
         let day = components.next()?.as_os_str().to_str()?;
-        if let Ok(date) = NaiveDate::parse_from_str(&format!("{year}-{month}-{day}"), "%Y-%m-%d") {
-            return Some(date);
+        if year.len() == 4 && month.len() == 2 && day.len() == 2 {
+            let mut buf = [0u8; 10];
+            buf[0..4].copy_from_slice(year.as_bytes());
+            buf[4] = b'-';
+            buf[5..7].copy_from_slice(month.as_bytes());
+            buf[7] = b'-';
+            buf[8..10].copy_from_slice(day.as_bytes());
+            if let Ok(text) = std::str::from_utf8(&buf) {
+                if let Some(date) = crate::usage::parse_ymd_fast(text) {
+                    return Some(date);
+                }
+            }
         }
     }
 
@@ -177,17 +352,11 @@ fn date_from_filename(filename: &str) -> Option<NaiveDate> {
     }
     for start in 0..=bytes.len() - 10 {
         let candidate = &bytes[start..start + 10];
-        if candidate[4] != b'-'
-            || candidate[7] != b'-'
-            || !candidate
-                .iter()
-                .enumerate()
-                .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit())
-        {
+        if candidate[4] != b'-' || candidate[7] != b'-' {
             continue;
         }
         if let Ok(candidate) = std::str::from_utf8(candidate) {
-            if let Ok(date) = NaiveDate::parse_from_str(candidate, "%Y-%m-%d") {
+            if let Some(date) = crate::usage::parse_ymd_fast(candidate) {
                 return Some(date);
             }
         }
@@ -195,103 +364,107 @@ fn date_from_filename(filename: &str) -> Option<NaiveDate> {
     None
 }
 
-fn collect_jsonl_files(directory: &Path, files: &mut Vec<PathBuf>) {
+fn collect_jsonl_files_shallow(directory: &Path) -> Vec<(PathBuf, Option<FileStamp>)> {
+    let mut files = Vec::new();
+    collect_jsonl_files(directory, &mut files);
+    files
+}
+
+fn collect_jsonl_files_parallel(directory: &Path) -> Vec<(PathBuf, Option<FileStamp>)> {
     let Ok(entries) = fs::read_dir(directory) else {
-        return;
+        return Vec::new();
     };
-    let mut entries = entries.filter_map(Result::ok).collect::<Vec<_>>();
-    entries.sort_by_key(|entry| entry.path());
-    for entry in entries {
-        let path = entry.path();
+    let mut files = Vec::new();
+    let mut subdirs = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
         if file_type.is_dir() && !file_type.is_symlink() {
-            collect_jsonl_files(&path, files);
-        } else if file_type.is_file()
-            && path.extension().and_then(|extension| extension.to_str()) == Some("jsonl")
-        {
-            files.push(path);
+            subdirs.push(entry.path());
+        } else if file_type.is_file() {
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|s| s.ends_with(".jsonl")) {
+                let dir_stamp = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|meta| FileStamp::from_metadata(&meta));
+                files.push((entry.path(), dir_stamp));
+            }
         }
     }
-}
-
-#[derive(Debug, Clone)]
-struct CodexSessionIdentity {
-    physical_id: String,
-    upstream_id: String,
-    subagent_parent_id: Option<String>,
-    started_at_ms: Option<i64>,
-}
-
-fn read_codex_session_identity(path: &Path) -> Option<CodexSessionIdentity> {
-    let reader = BufReader::new(fs::File::open(path).ok()?);
-    for line in reader.lines().map_while(Result::ok).take(64) {
-        let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+    // Expand one level deeper (year -> month dirs) before fanning out across
+    // rayon so `sessions/YYYY/MM/DD` scans complete in ~1-2ms instead of ~9ms.
+    let mut work_dirs = Vec::new();
+    for sub in subdirs {
+        let Ok(sub_entries) = fs::read_dir(&sub) else {
             continue;
         };
-        if entry.get("type").and_then(Value::as_str) != Some("session_meta") {
-            continue;
+        for entry in sub_entries.filter_map(Result::ok) {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() && !file_type.is_symlink() {
+                work_dirs.push(entry.path());
+            } else if file_type.is_file() {
+                let name = entry.file_name();
+                if name.to_str().is_some_and(|s| s.ends_with(".jsonl")) {
+                    let dir_stamp = entry
+                        .metadata()
+                        .ok()
+                        .and_then(|meta| FileStamp::from_metadata(&meta));
+                    files.push((entry.path(), dir_stamp));
+                }
+            }
         }
-        let payload = entry.get("payload")?;
-        let started_at_ms = entry
-            .get("timestamp")
-            .or_else(|| payload.get("timestamp"))
-            .and_then(codex_timestamp_ms);
-        let upstream_id = payload
-            .get("id")?
-            .as_str()
-            .filter(|id| !id.is_empty())?
-            .to_string();
-        let structured_parent = payload
-            .get("source")
-            .and_then(|source| source.get("subagent"))
-            .and_then(|subagent| subagent.get("thread_spawn"))
-            .and_then(|spawn| spawn.get("parent_thread_id"))
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty());
-        let legacy_parent = (payload.get("thread_source").and_then(Value::as_str)
-            == Some("subagent"))
-        .then(|| payload.get("forked_from_id").and_then(Value::as_str))
-        .flatten()
-        .filter(|id| !id.is_empty());
-        return Some(CodexSessionIdentity {
-            physical_id: path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or("unknown")
-                .to_string(),
-            upstream_id,
-            subagent_parent_id: structured_parent.or(legacy_parent).map(str::to_string),
-            started_at_ms,
-        });
     }
-    None
+    let nested: Vec<Vec<(PathBuf, Option<FileStamp>)>> = work_dirs
+        .par_iter()
+        .map(|dir| {
+            let mut local = Vec::new();
+            collect_jsonl_files(dir, &mut local);
+            local
+        })
+        .collect();
+    for chunk in nested {
+        files.extend(chunk);
+    }
+    files
 }
 
-fn codex_timestamp_ms(value: &Value) -> Option<i64> {
-    value.as_i64().or_else(|| {
-        value
-            .as_str()
-            .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
-            .map(|timestamp| timestamp.timestamp_millis())
-    })
+fn collect_jsonl_files(directory: &Path, files: &mut Vec<(PathBuf, Option<FileStamp>)>) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() && !file_type.is_symlink() {
+            collect_jsonl_files(&entry.path(), files);
+        } else if file_type.is_file() {
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|s| s.ends_with(".jsonl")) {
+                let dir_stamp = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|meta| FileStamp::from_metadata(&meta));
+                files.push((entry.path(), dir_stamp));
+            }
+        }
+    }
 }
 
 /// Resolve explicit Codex subagent lineage after replay filtering and global
 /// deduplication. Adapted from tokscale-core's MIT-licensed implementation.
 fn assign_subagent_messages_to_root_sessions(
     messages: &mut [UnifiedMessage],
-    paths: &[PathBuf],
+    mut identities: Vec<CodexSessionIdentity>,
     service_tier_snapshots_by_physical: &HashMap<
         String,
         Vec<parser::ServiceTierSnapshot>,
     >,
-) {
-    let mut identities = paths
-        .iter()
-        .filter_map(|path| read_codex_session_identity(path))
-        .collect::<Vec<_>>();
+) -> HashMap<String, String> {
     identities.sort_by(|left, right| left.physical_id.cmp(&right.physical_id));
 
     let upstream_by_physical = identities
@@ -359,6 +532,8 @@ fn assign_subagent_messages_to_root_sessions(
             message.session_id.clone_from(root_session_id);
         }
     }
+
+    upstream_by_physical
 }
 
 /// Newer standalone subagent logs carry parent lineage but may omit their own

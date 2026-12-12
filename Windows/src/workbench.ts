@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./workbench.css";
 
 type Platform = "dsh" | "grok";
@@ -176,6 +177,20 @@ let activeTrendIndex = -1;
 let activeTab: InspectorTab = "browser";
 let catFilter = "all";
 let browserLimit = 100;
+let hasLoadedOnce = false;
+
+function setWorkbenchPaused(paused: boolean) {
+  const next = paused ? "true" : "false";
+  if (document.documentElement.dataset.paused !== next) {
+    document.documentElement.dataset.paused = next;
+  }
+}
+
+function ensureInitialLoad() {
+  if (hasLoadedOnce) return;
+  hasLoadedOnce = true;
+  void loadList(false);
+}
 
 /* ==================== 基础格式化与 DOM 工具 ==================== */
 
@@ -195,11 +210,16 @@ function applyTheme(raw?: string) {
 
 async function syncThemeFromBackend() {
   try {
-    const snap = await invoke<DashboardSnapshot>("get_dashboard");
-    applyTheme(snap?.settings?.theme ?? snap?.theme);
-  } catch (caught) {
-    console.warn("[workbench] get_dashboard failed, fallback to system theme", caught);
-    applyTheme(document.documentElement.dataset.theme);
+    const prefs = await invoke<{ theme?: string }>("get_window_prefs");
+    applyTheme(prefs?.theme);
+  } catch {
+    try {
+      const snap = await invoke<DashboardSnapshot>("get_dashboard");
+      applyTheme(snap?.settings?.theme ?? snap?.theme);
+    } catch (caught) {
+      console.warn("[workbench] theme sync failed, fallback to system theme", caught);
+      applyTheme(document.documentElement.dataset.theme);
+    }
   }
 }
 
@@ -1486,14 +1506,40 @@ async function bootstrap() {
     const payload = event.payload;
     if (payload && typeof payload === "object" && (payload.settings?.theme || payload.theme)) {
       applyTheme(payload.settings?.theme ?? payload.theme);
-    } else {
-      void syncThemeFromBackend();
     }
   }).catch(caught => {
     console.warn("[workbench] listen dashboard-updated failed", caught);
   });
 
-  await loadList(false);
+  listen("workbench-opened", () => {
+    setWorkbenchPaused(false);
+    ensureInitialLoad();
+  }).catch(caught => {
+    console.warn("[workbench] listen workbench-opened failed", caught);
+  });
+
+  listen("workbench-hidden", () => {
+    setWorkbenchPaused(true);
+  }).catch(caught => {
+    console.warn("[workbench] listen workbench-hidden failed", caught);
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      setWorkbenchPaused(true);
+    } else {
+      setWorkbenchPaused(false);
+      ensureInitialLoad();
+    }
+  });
+
+  const visible = await getCurrentWindow()
+    .isVisible()
+    .catch(() => !document.hidden);
+  setWorkbenchPaused(!visible);
+  if (visible) {
+    ensureInitialLoad();
+  }
 }
 
 void bootstrap();

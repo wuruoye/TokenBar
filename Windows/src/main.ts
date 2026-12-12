@@ -67,7 +67,23 @@ let inspectedDate: string | undefined;
 let pinned = false;
 let settingsDirty = false;
 let scopeMenuOpen = false;
+let panelHidden = document.hidden;
+let pendingRender = false;
 const viewingRemoteDevice: Partial<Record<Platform, string>> = {};
+
+function setPanelHidden(hidden: boolean) {
+  if (panelHidden === hidden) return;
+  panelHidden = hidden;
+  document.documentElement.dataset.paused = hidden ? "true" : "false";
+  if (!hidden && pendingRender) {
+    pendingRender = false;
+    if (data) {
+      update(data);
+    } else {
+      render();
+    }
+  }
+}
 const viewingAccountId: Partial<Record<Platform, string>> = {};
 const userChoseLocalAll: Partial<Record<Platform, boolean>> = {};
 
@@ -386,7 +402,10 @@ function titlebar(): HTMLElement {
   const hideBtn = iconButton(
     "close",
     "收起到托盘",
-    () => getCurrentWindow().hide(),
+    () => {
+      setPanelHidden(true);
+      return getCurrentWindow().hide();
+    },
     "icon-btn close-btn",
   );
 
@@ -2407,6 +2426,11 @@ function footerBar(): HTMLElement {
 }
 
 function render() {
+  if (panelHidden) {
+    pendingRender = true;
+    return;
+  }
+  pendingRender = false;
   const enabled = enabledPlatforms();
   if (enabled.length > 0 && !enabled.includes(platform)) platform = enabled[0];
   document.documentElement.dataset.theme = data?.settings.theme ?? "system";
@@ -2429,6 +2453,10 @@ function render() {
 
 function update(next: Dashboard) {
   data = next;
+  if (panelHidden) {
+    pendingRender = true;
+    return;
+  }
   if ((view === "settings" && settingsDirty) || view === "session") {
     document.querySelector(".statusbar")?.replaceWith(footerBar());
     return;
@@ -2474,18 +2502,45 @@ window.addEventListener("keydown", event => {
       settingsDirty = false;
       render();
     } else {
+      setPanelHidden(true);
       void getCurrentWindow().hide();
     }
   }
 });
 
-render();
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    setPanelHidden(true);
+  } else {
+    setPanelHidden(false);
+  }
+});
+
+window.addEventListener("focus", () => {
+  setPanelHidden(false);
+});
+
+document.documentElement.dataset.paused = panelHidden ? "true" : "false";
+if (!panelHidden) {
+  render();
+}
 
 async function start() {
+  const visible = await getCurrentWindow()
+    .isVisible()
+    .catch(() => !document.hidden);
+  setPanelHidden(!visible);
+  await listen<boolean>("panel-visibility", event => {
+    setPanelHidden(!event.payload);
+  });
+  await listen("panel-opened", () => {
+    setPanelHidden(false);
+  });
   await listen<Dashboard>("dashboard-updated", event => update(event.payload));
   await listen("open-settings", () => {
     view = "settings";
     settingsDirty = false;
+    setPanelHidden(false);
     render();
   });
   await listen<Platform>("open-platform", event => {
@@ -2494,6 +2549,7 @@ async function start() {
     delete viewingAccountId[event.payload];
     view = "dashboard";
     settingsDirty = false;
+    setPanelHidden(false);
     render();
   });
   platform = await invoke<Platform>("get_active_platform");

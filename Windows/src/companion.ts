@@ -5,11 +5,13 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 type ThemeMode = "system" | "light" | "dark";
 type CompanionMode = "taskbar" | "floating";
 
+interface WindowPrefsPayload {
+  theme?: string | null;
+  companionMode?: string | null;
+}
+
 interface DashboardSettingsPayload {
-  settings?: {
-    theme?: string | null;
-    companionMode?: string | null;
-  };
+  settings?: WindowPrefsPayload;
 }
 
 interface CompanionFlyoutStatePayload {
@@ -175,6 +177,54 @@ let lastPassthrough: boolean | null = null;
 let lastSize = "";
 let pendingTaskbarToast = false;
 let taskbarWindowOpen: boolean | null = null;
+let elapsedTimer: number | null = null;
+
+function shouldBePaused(): boolean {
+  if (document.hidden) return true;
+  if (mode === "taskbar") return !expanded && toastTasks.length === 0;
+  return fullscreen && toastTasks.length === 0;
+}
+
+function setCompanionPaused(paused: boolean) {
+  const next = paused ? "true" : "false";
+  if (document.documentElement.dataset.paused !== next) {
+    document.documentElement.dataset.paused = next;
+  }
+}
+
+function stopElapsedTimer() {
+  if (elapsedTimer !== null) {
+    window.clearInterval(elapsedTimer);
+    elapsedTimer = null;
+  }
+}
+
+function updateLiveElapsed() {
+  if (!expanded || document.hidden) {
+    stopElapsedTimer();
+    return;
+  }
+  const nodes = root.querySelectorAll<HTMLElement>("[data-since]");
+  if (nodes.length === 0) {
+    stopElapsedTimer();
+    return;
+  }
+  nodes.forEach((el) => {
+    const next = elapsed(Number(el.dataset.since));
+    if (el.textContent !== next) el.textContent = next;
+  });
+}
+
+function syncElapsedTimer() {
+  const shouldRun = expanded && !document.hidden && root.querySelector("[data-since]") !== null;
+  if (!shouldRun) {
+    stopElapsedTimer();
+    return;
+  }
+  if (elapsedTimer === null) {
+    elapsedTimer = window.setInterval(updateLiveElapsed, 1000);
+  }
+}
 
 function applyMode(raw?: string | null): boolean {
   const next = normalizeMode(raw);
@@ -667,19 +717,23 @@ function render() {
     hideBtn.setAttribute("aria-label", "收起面板");
 
     if (expanded) {
+      setCompanionPaused(false);
       toastEl.hidden = true;
-      toastEl.innerHTML = "";
+      if (toastEl.childElementCount > 0) toastEl.innerHTML = "";
       panelEl.hidden = false;
       taskbarWindowOpen = true;
       renderPanelBody(assistant, live, assistantTasks, runningCount, unreadCount, recent, hasAny);
+      syncElapsedTimer();
       requestAnimationFrame(fitWindow);
       return;
     }
 
     panelEl.hidden = true;
     lastBodyKey = "";
+    stopElapsedTimer();
 
     if (toastTasks.length > 0) {
+      setCompanionPaused(false);
       toastEl.hidden = false;
       toastEl.innerHTML = toastTasks.map(toastItem).join("");
       taskbarWindowOpen = true;
@@ -687,8 +741,9 @@ function render() {
       return;
     }
 
+    setCompanionPaused(true);
     toastEl.hidden = true;
-    toastEl.innerHTML = "";
+    if (toastEl.childElementCount > 0) toastEl.innerHTML = "";
     if (taskbarWindowOpen !== false) {
       closeTaskbarFlyout();
     }
@@ -705,19 +760,23 @@ function render() {
     panelEl.hidden = true;
     dockEl.hidden = true;
     lastBodyKey = "";
+    stopElapsedTimer();
     if (toastTasks.length > 0) {
+      setCompanionPaused(false);
       toastEl.hidden = false;
       toastEl.innerHTML = toastTasks.map(toastItem).join("");
       setPassthrough(false);
     } else {
+      setCompanionPaused(true);
       toastEl.hidden = true;
-      toastEl.innerHTML = "";
+      if (toastEl.childElementCount > 0) toastEl.innerHTML = "";
       setPassthrough(true);
     }
     requestAnimationFrame(fitWindow);
     return;
   }
 
+  setCompanionPaused(document.hidden);
   toastEl.hidden = true;
   dockEl.hidden = false;
   setPassthrough(false);
@@ -750,6 +809,7 @@ function render() {
   } else {
     lastBodyKey = "";
   }
+  syncElapsedTimer();
 
   requestAnimationFrame(fitWindow);
 }
@@ -886,13 +946,26 @@ window.addEventListener("keydown", (e) => {
   }
 });
 
-setInterval(() => {
-  if (!expanded) return;
-  root.querySelectorAll<HTMLElement>("[data-since]").forEach((el) => {
-    const next = elapsed(Number(el.dataset.since));
-    if (el.textContent !== next) el.textContent = next;
-  });
-}, 1000);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    setCompanionPaused(true);
+    stopElapsedTimer();
+  } else {
+    setCompanionPaused(shouldBePaused());
+    if (expanded) {
+      updateLiveElapsed();
+      syncElapsedTimer();
+    }
+  }
+});
+
+window.addEventListener("focus", () => {
+  if (expanded) {
+    setCompanionPaused(false);
+    updateLiveElapsed();
+    syncElapsedTimer();
+  }
+});
 
 async function init() {
   await appWindow.onFocusChanged(({ payload: focused }) => {
@@ -936,11 +1009,17 @@ async function init() {
     applySnapshot(event.payload);
   });
   try {
-    const dashboard = await invoke<DashboardSettingsPayload>("get_dashboard");
-    applyTheme(dashboard?.settings?.theme);
-    applyMode(dashboard?.settings?.companionMode);
+    const prefs = await invoke<WindowPrefsPayload>("get_window_prefs");
+    applyTheme(prefs?.theme);
+    applyMode(prefs?.companionMode);
   } catch {
-    applyMode("taskbar");
+    try {
+      const dashboard = await invoke<DashboardSettingsPayload>("get_dashboard");
+      applyTheme(dashboard?.settings?.theme);
+      applyMode(dashboard?.settings?.companionMode);
+    } catch {
+      applyMode("taskbar");
+    }
   }
   try {
     fullscreen = await invoke<boolean>("get_companion_fullscreen");

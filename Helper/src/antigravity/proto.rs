@@ -137,50 +137,68 @@ pub fn integer(buffer: &[u8], numbers: &[u32]) -> Option<i64> {
     i64::try_from(varint(buffer, numbers)?).ok()
 }
 
-/// Collects a repeated integer field encoded either as individual varints or
-/// packed inside length-delimited bytes.
-pub fn repeated_integers(buffer: &[u8], number: u32) -> Vec<i64> {
-    let mut values = Vec::new();
-    for (field_number, value) in fields(buffer) {
-        if field_number != number {
-            continue;
-        }
-        match value {
-            Value::Varint(raw) => {
-                if let Ok(parsed) = i64::try_from(raw) {
-                    values.push(parsed);
-                }
-            }
-            Value::Bytes(bytes) => {
-                let mut offset = 0;
-                while offset < bytes.len() {
-                    let Some((raw, next)) = read_varint(bytes, offset) else {
-                        break;
-                    };
-                    offset = next;
-                    if let Ok(parsed) = i64::try_from(raw) {
-                        values.push(parsed);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    values
-}
-
 pub fn string<'a>(buffer: &'a [u8], numbers: &[u32]) -> Option<&'a str> {
     let bytes = message(buffer, numbers)?;
     let text = std::str::from_utf8(bytes).ok()?;
     (!text.trim().is_empty()).then_some(text)
 }
 
-/// Reads a `google.protobuf.Timestamp` as milliseconds since the Unix epoch.
-pub fn timestamp_ms(buffer: &[u8], numbers: &[u32]) -> Option<i64> {
-    let timestamp = message(buffer, numbers)?;
-    let seconds = integer(timestamp, &[1]).unwrap_or_default();
-    let nanos = integer(timestamp, &[2]).unwrap_or_default();
+/// Reads a `google.protobuf.Timestamp` message buffer directly in a single pass.
+pub fn timestamp_ms_from_message(timestamp: &[u8]) -> Option<i64> {
+    let mut seconds_val: Option<Value<'_>> = None;
+    let mut nanos_val: Option<Value<'_>> = None;
+    for (number, value) in fields(timestamp) {
+        match number {
+            1 => seconds_val = Some(value),
+            2 => nanos_val = Some(value),
+            _ => {}
+        }
+    }
+    let seconds = seconds_val
+        .and_then(Value::as_varint)
+        .and_then(|v| i64::try_from(v).ok())
+        .unwrap_or_default();
+    let nanos = nanos_val
+        .and_then(Value::as_varint)
+        .and_then(|v| i64::try_from(v).ok())
+        .unwrap_or_default();
     seconds
         .checked_mul(1_000)
         .and_then(|value| value.checked_add(nanos / 1_000_000))
+}
+
+/// Reads a `google.protobuf.Timestamp` as milliseconds since the Unix epoch.
+pub fn timestamp_ms(buffer: &[u8], numbers: &[u32]) -> Option<i64> {
+    let timestamp = message(buffer, numbers)?;
+    timestamp_ms_from_message(timestamp)
+}
+
+/// Parses a non-empty UTF-8 string slice from raw field bytes.
+pub fn nonempty_utf8(bytes: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// Decodes a packed or individual varint value into `out` for repeated integer fields.
+pub fn push_repeated_integers(value: Value<'_>, out: &mut Vec<i64>) {
+    match value {
+        Value::Varint(raw) => {
+            if let Ok(parsed) = i64::try_from(raw) {
+                out.push(parsed);
+            }
+        }
+        Value::Bytes(bytes) => {
+            let mut offset = 0;
+            while offset < bytes.len() {
+                let Some((raw, next)) = read_varint(bytes, offset) else {
+                    break;
+                };
+                offset = next;
+                if let Ok(parsed) = i64::try_from(raw) {
+                    out.push(parsed);
+                }
+            }
+        }
+        _ => {}
+    }
 }

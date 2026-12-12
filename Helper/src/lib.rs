@@ -1,7 +1,9 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
+use std::sync::Arc;
 
 use chrono::{Days, NaiveDate};
 use serde::{Deserialize, Serialize};
@@ -11,6 +13,7 @@ use crate::usage::{
 };
 
 pub mod antigravity;
+pub(crate) mod cache;
 pub mod codex;
 pub mod claude;
 pub mod grok;
@@ -19,12 +22,14 @@ pub mod pricing;
 pub mod openrouter;
 pub mod opencode;
 pub mod pi;
+pub mod snapshot;
 pub mod usage;
 pub mod desktop_tasks;
 pub mod workbench;
 pub mod with;
 pub mod workbuddy;
 
+pub use snapshot::{PlatformRoots, SnapshotEngine, SnapshotRequest};
 pub use usage::StatisticsTimeZone;
 use codex::{human_message_text, message_content_text};
 
@@ -372,8 +377,8 @@ pub struct ActivitySourceSnapshot {
 }
 
 const LEDGER_VERSION: u32 = 1;
-const LEDGER_RETENTION_MS: i64 = 45 * 24 * 60 * 60 * 1_000;
-const LEDGER_TOUCH_INTERVAL_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
+pub(crate) const LEDGER_RETENTION_MS: i64 = 45 * 24 * 60 * 60 * 1_000;
+pub(crate) const LEDGER_TOUCH_INTERVAL_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 const MAX_ACCOUNT_STATE_BYTES: u64 = 16 * 1024 * 1024;
 
 fn default_ledger_version() -> u32 {
@@ -605,23 +610,30 @@ pub fn attribute_antigravity_messages(
     }
 
     if now_ms > 0 {
-        let keys: Vec<String> = ledger.messages.keys().cloned().collect();
-        for key in keys {
-            if seen_keys.contains(&key) {
+        let mut expired_keys = Vec::new();
+        let mut missing_seen_keys = Vec::new();
+        for key in ledger.messages.keys() {
+            if seen_keys.contains(key) {
                 continue;
             }
-            match ledger.last_seen_ms.get(&key).copied() {
+            match ledger.last_seen_ms.get(key).copied() {
                 Some(seen_ms) if now_ms > seen_ms && now_ms - seen_ms > LEDGER_RETENTION_MS => {
-                    ledger.messages.remove(&key);
-                    ledger.last_seen_ms.remove(&key);
-                    dirty = true;
+                    expired_keys.push(key.clone());
                 }
                 None => {
-                    ledger.last_seen_ms.insert(key, now_ms);
-                    dirty = true;
+                    missing_seen_keys.push(key.clone());
                 }
                 _ => {}
             }
+        }
+        for key in expired_keys {
+            ledger.messages.remove(&key);
+            ledger.last_seen_ms.remove(&key);
+            dirty = true;
+        }
+        for key in missing_seen_keys {
+            ledger.last_seen_ms.insert(key, now_ms);
+            dirty = true;
         }
         let before_seen_len = ledger.last_seen_ms.len();
         ledger
@@ -632,11 +644,614 @@ pub fn attribute_antigravity_messages(
         }
     }
 
+    (
+        build_antigravity_account_context(
+            active_id,
+            profiles,
+            fallback_active_weekly_reset_ms,
+            now_ms,
+            message_accounts,
+        ),
+        dirty,
+    )
+}
+
+/// Zero-HashMap indexed account mapping aligned 1:1 with the `messages` slice.
+pub(crate) struct CompactAntigravityAccounts {
+    pub active_account_id: Option<String>,
+    pub accounts: Vec<AntigravityAccountSpec>,
+    pub account_ids: Vec<String>,
+    pub account_labels: Vec<String>,
+    pub msg_account_idx: Vec<Option<u32>>,
+    pub msg_last_seen_ms: Vec<Option<i64>>,
+    pub next_ledger_expiry_check_ms: Option<i64>,
+}
+
+impl CompactAntigravityAccounts {
+    fn account_for_index(&self, idx: usize) -> Option<(String, String)> {
+        let acct_idx = (*self.msg_account_idx.get(idx)?)? as usize;
+        let id = self.account_ids.get(acct_idx)?.clone();
+        let label = self
+            .account_labels
+            .get(acct_idx)
+            .cloned()
+            .unwrap_or_else(|| id.clone());
+        Some((id, label))
+    }
+
+    fn account_id_for_index(&self, idx: usize) -> Option<&str> {
+        let acct_idx = (*self.msg_account_idx.get(idx)?)? as usize;
+        self.account_ids.get(acct_idx).map(String::as_str)
+    }
+
+    fn last_seen_for_index(&self, idx: usize) -> Option<i64> {
+        self.msg_last_seen_ms.get(idx).copied().flatten()
+    }
+}
+
+pub(crate) fn compute_antigravity_account_specs(
+    profiles: &AntigravityProfiles,
+    fallback_active_weekly_reset_ms: Option<i64>,
+    now_ms: i64,
+) -> (Option<String>, Vec<AntigravityAccountSpec>) {
+    let active_id = profiles.resolved_active_account_id();
+    let (accounts, _) = build_account_specs_and_labels(
+        active_id.as_deref(),
+        profiles,
+        fallback_active_weekly_reset_ms,
+        now_ms,
+        &[],
+    );
+    (active_id, accounts)
+}
+
+fn antigravity_message_key_cow(message: &UnifiedMessage) -> Cow<'_, str> {
+    if let Some(key) = message
+        .dedup_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+    {
+        Cow::Borrowed(key)
+    } else {
+        Cow::Owned(format!(
+            "antigravity:{}:{}",
+            message.session_id, message.timestamp
+        ))
+    }
+}
+
+/// Linear O(N + M) sorted two-pointer merge over the compact ledger cache
+/// producing a 1:1 `Vec<Option<u32>>` index map (zero per-message `HashMap`
+/// allocations or `String` clones).
+pub(crate) fn attribute_antigravity_messages_indexed(
+    messages: &[UnifiedMessage],
+    profiles: &AntigravityProfiles,
+    ledger: &mut cache::CompactLedger,
+    fallback_active_weekly_reset_ms: Option<i64>,
+    now_ms: i64,
+) -> (CompactAntigravityAccounts, bool) {
+    let active_id = profiles.resolved_active_account_id();
+    let mut dirty = false;
+    if ledger.version != LEDGER_VERSION {
+        ledger.version = LEDGER_VERSION;
+        dirty = true;
+    }
+
+    let mut keyed: Vec<(Cow<'_, str>, usize)> = Vec::new();
+    for (idx, message) in messages.iter().enumerate() {
+        if message.client == "antigravity" {
+            keyed.push((antigravity_message_key_cow(message), idx));
+        }
+    }
+    keyed.sort_unstable_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
+
+    let mut msg_account_idx: Vec<Option<u32>> = vec![None; messages.len()];
+    let mut msg_last_seen_ms: Vec<Option<i64>> = vec![None; messages.len()];
+    let mut used_account_ids: Vec<bool> = vec![false; ledger.account_ids.len()];
+    let mut expired_indices: Vec<usize> = Vec::new();
+    let mut added_entries: Vec<cache::CompactLedgerEntry> = Vec::new();
+    let mut min_unseen_seen_ms: Option<i64> = None;
+
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < ledger.entries.len() || j < keyed.len() {
+        let ord = if i >= ledger.entries.len() {
+            std::cmp::Ordering::Greater
+        } else if j >= keyed.len() {
+            std::cmp::Ordering::Less
+        } else {
+            ledger.entries[i].key.as_str().cmp(keyed[j].0.as_ref())
+        };
+
+        match ord {
+            std::cmp::Ordering::Less => {
+                if now_ms > 0 {
+                    match ledger.entries[i].last_seen_ms {
+                        Some(seen_ms)
+                            if now_ms > seen_ms && now_ms - seen_ms > LEDGER_RETENTION_MS =>
+                        {
+                            expired_indices.push(i);
+                            dirty = true;
+                        }
+                        Some(seen_ms) => {
+                            min_unseen_seen_ms = Some(
+                                min_unseen_seen_ms.map_or(seen_ms, |prev| prev.min(seen_ms)),
+                            );
+                        }
+                        None => {
+                            ledger.entries[i].last_seen_ms = Some(now_ms);
+                            dirty = true;
+                            min_unseen_seen_ms =
+                                Some(min_unseen_seen_ms.map_or(now_ms, |prev| prev.min(now_ms)));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                // Consume all messages sharing this new key.
+                let group_start = j;
+                while j + 1 < keyed.len() && keyed[j + 1].0.as_ref() == keyed[group_start].0.as_ref()
+                {
+                    j += 1;
+                }
+                let group_end = j + 1;
+                if let Some(ref acct_id) = active_id {
+                    let acct_idx = ledger.intern_account(acct_id);
+                    if (acct_idx as usize) >= used_account_ids.len() {
+                        used_account_ids.resize(acct_idx as usize + 1, false);
+                    }
+                    used_account_ids[acct_idx as usize] = true;
+                    let seen_val = (now_ms > 0).then_some(now_ms);
+                    added_entries.push(cache::CompactLedgerEntry {
+                        key: keyed[group_start].0.as_ref().to_string(),
+                        account_idx: acct_idx,
+                        last_seen_ms: seen_val,
+                    });
+                    dirty = true;
+                    for &(_, orig_idx) in &keyed[group_start..group_end] {
+                        msg_account_idx[orig_idx] = Some(acct_idx);
+                        msg_last_seen_ms[orig_idx] = seen_val;
+                    }
+                }
+                j = group_end;
+            }
+            std::cmp::Ordering::Equal => {
+                let group_start = j;
+                while j + 1 < keyed.len() && keyed[j + 1].0.as_ref() == keyed[group_start].0.as_ref()
+                {
+                    j += 1;
+                }
+                let group_end = j + 1;
+                let existing_valid = ledger
+                    .account_ids
+                    .get(ledger.entries[i].account_idx as usize)
+                    .is_some_and(|id| !id.trim().is_empty());
+                if existing_valid {
+                    let needs_touch = ledger.entries[i].last_seen_ms.is_none_or(|prev| {
+                        now_ms > prev && now_ms - prev >= LEDGER_TOUCH_INTERVAL_MS
+                    });
+                    if needs_touch && now_ms > 0 {
+                        ledger.entries[i].last_seen_ms = Some(now_ms);
+                        dirty = true;
+                    }
+                    let acct_idx = ledger.entries[i].account_idx;
+                    let seen_val = ledger.entries[i].last_seen_ms;
+                    if (acct_idx as usize) >= used_account_ids.len() {
+                        used_account_ids.resize(acct_idx as usize + 1, false);
+                    }
+                    used_account_ids[acct_idx as usize] = true;
+                    for &(_, orig_idx) in &keyed[group_start..group_end] {
+                        msg_account_idx[orig_idx] = Some(acct_idx);
+                        msg_last_seen_ms[orig_idx] = seen_val;
+                    }
+                } else if let Some(ref acct_id) = active_id {
+                    let acct_idx = ledger.intern_account(acct_id);
+                    if (acct_idx as usize) >= used_account_ids.len() {
+                        used_account_ids.resize(acct_idx as usize + 1, false);
+                    }
+                    used_account_ids[acct_idx as usize] = true;
+                    ledger.entries[i].account_idx = acct_idx;
+                    if now_ms > 0 {
+                        ledger.entries[i].last_seen_ms = Some(now_ms);
+                    }
+                    let seen_val = ledger.entries[i].last_seen_ms;
+                    dirty = true;
+                    for &(_, orig_idx) in &keyed[group_start..group_end] {
+                        msg_account_idx[orig_idx] = Some(acct_idx);
+                        msg_last_seen_ms[orig_idx] = seen_val;
+                    }
+                }
+                i += 1;
+                j = group_end;
+            }
+        }
+    }
+
+    if now_ms > 0 && ledger.orphan_last_seen_count > 0 {
+        ledger.orphan_last_seen_count = 0;
+        dirty = true;
+    }
+
+    if !expired_indices.is_empty() || !added_entries.is_empty() {
+        let old_entries = std::mem::take(&mut ledger.entries);
+        let mut merged = Vec::with_capacity(
+            old_entries
+                .len()
+                .saturating_sub(expired_indices.len())
+                .saturating_add(added_entries.len()),
+        );
+        let mut exp_pos = 0usize;
+        let mut add_iter = added_entries.into_iter().peekable();
+        for (idx, entry) in old_entries.into_iter().enumerate() {
+            if exp_pos < expired_indices.len() && expired_indices[exp_pos] == idx {
+                exp_pos += 1;
+                continue;
+            }
+            while let Some(next_add) = add_iter.peek() {
+                if next_add.key < entry.key {
+                    merged.push(add_iter.next().unwrap());
+                } else {
+                    break;
+                }
+            }
+            merged.push(entry);
+        }
+        merged.extend(add_iter);
+        ledger.entries = merged;
+    }
+
+    let extra_used: Vec<String> = ledger
+        .account_ids
+        .iter()
+        .enumerate()
+        .filter(|&(idx, _)| used_account_ids.get(idx).copied().unwrap_or(false))
+        .map(|(_, id)| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let (accounts, labels_by_id) = build_account_specs_and_labels(
+        active_id.as_deref(),
+        profiles,
+        fallback_active_weekly_reset_ms,
+        now_ms,
+        &extra_used,
+    );
+    let account_ids: Vec<String> = ledger
+        .account_ids
+        .iter()
+        .map(|id| id.trim().to_string())
+        .collect();
+    let account_labels: Vec<String> = account_ids
+        .iter()
+        .map(|id| labels_by_id.get(id).cloned().unwrap_or_else(|| id.clone()))
+        .collect();
+
+    let next_ledger_expiry_check_ms =
+        min_unseen_seen_ms.map(|m| m.saturating_add(LEDGER_RETENTION_MS));
+
+    (
+        CompactAntigravityAccounts {
+            active_account_id: active_id,
+            accounts,
+            account_ids,
+            account_labels,
+            msg_account_idx,
+            msg_last_seen_ms,
+            next_ledger_expiry_check_ms,
+        },
+        dirty,
+    )
+}
+
+/// Zero-ledger-load fast path for dynamic Antigravity messages when every key
+/// is already present in `hot_ledger` and within `LEDGER_TOUCH_INTERVAL_MS`.
+pub(crate) fn attribute_antigravity_messages_hot_fast(
+    messages: &[UnifiedMessage],
+    profiles: &AntigravityProfiles,
+    hot_ledger: &[cache::HotLedgerEntry],
+    static_used_account_ids: &[String],
+    fallback_active_weekly_reset_ms: Option<i64>,
+    now_ms: i64,
+    next_ledger_expiry_check_ms: Option<i64>,
+) -> Option<CompactAntigravityAccounts> {
+    if now_ms > 0 {
+        if let Some(expiry_ms) = next_ledger_expiry_check_ms {
+            if now_ms > expiry_ms {
+                return None;
+            }
+        }
+    }
+    let active_id = profiles.resolved_active_account_id();
+    let mut account_ids: Vec<String> = Vec::new();
+    let mut acct_to_idx: HashMap<String, u32> = HashMap::new();
+    let mut msg_account_idx: Vec<Option<u32>> = vec![None; messages.len()];
+    let mut msg_last_seen_ms: Vec<Option<i64>> = vec![None; messages.len()];
+
+    for (idx, message) in messages.iter().enumerate() {
+        if message.client != "antigravity" {
+            continue;
+        }
+        let key = antigravity_message_key_cow(message);
+        let pos = hot_ledger
+            .binary_search_by(|entry| entry.key.as_str().cmp(key.as_ref()))
+            .ok()?;
+        let entry = &hot_ledger[pos];
+        let trimmed = entry.account_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if now_ms > 0 {
+            let needs_touch = entry
+                .last_seen_ms
+                .is_none_or(|prev| now_ms > prev && now_ms - prev >= LEDGER_TOUCH_INTERVAL_MS);
+            if needs_touch {
+                return None;
+            }
+        }
+        let acct_idx = if let Some(&existing) = acct_to_idx.get(trimmed) {
+            existing
+        } else {
+            let new_idx = account_ids.len() as u32;
+            account_ids.push(trimmed.to_string());
+            acct_to_idx.insert(trimmed.to_string(), new_idx);
+            new_idx
+        };
+        msg_account_idx[idx] = Some(acct_idx);
+        msg_last_seen_ms[idx] = entry.last_seen_ms;
+    }
+
+    let mut extra_used: Vec<String> = account_ids.clone();
+    for id in static_used_account_ids {
+        if !acct_to_idx.contains_key(id.as_str()) {
+            extra_used.push(id.clone());
+        }
+    }
+    let (accounts, labels_by_id) = build_account_specs_and_labels(
+        active_id.as_deref(),
+        profiles,
+        fallback_active_weekly_reset_ms,
+        now_ms,
+        &extra_used,
+    );
+    let account_labels: Vec<String> = account_ids
+        .iter()
+        .map(|id| labels_by_id.get(id).cloned().unwrap_or_else(|| id.clone()))
+        .collect();
+
+    Some(CompactAntigravityAccounts {
+        active_account_id: active_id,
+        accounts,
+        account_ids,
+        account_labels,
+        msg_account_idx,
+        msg_last_seen_ms,
+        next_ledger_expiry_check_ms,
+    })
+}
+
+/// Incremental attribution over `CompactLedger` for only the dynamic Antigravity
+/// messages when historical roots are served from `CompiledAgyCache` and no
+/// unseen ledger entry is due for expiry (`now_ms <= next_ledger_expiry_check_ms`).
+pub(crate) fn attribute_antigravity_messages_dynamic_on_ledger(
+    messages: &[UnifiedMessage],
+    profiles: &AntigravityProfiles,
+    ledger: &mut cache::CompactLedger,
+    static_used_account_ids: &[String],
+    fallback_active_weekly_reset_ms: Option<i64>,
+    now_ms: i64,
+    next_ledger_expiry_check_ms: Option<i64>,
+) -> (CompactAntigravityAccounts, bool) {
+    let active_id = profiles.resolved_active_account_id();
+    let mut dirty = false;
+    if ledger.version != LEDGER_VERSION {
+        ledger.version = LEDGER_VERSION;
+        dirty = true;
+    }
+
+    let mut keyed: Vec<(Cow<'_, str>, usize)> = Vec::new();
+    for (idx, message) in messages.iter().enumerate() {
+        if message.client == "antigravity" {
+            keyed.push((antigravity_message_key_cow(message), idx));
+        }
+    }
+    keyed.sort_unstable_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
+
+    let mut msg_account_idx: Vec<Option<u32>> = vec![None; messages.len()];
+    let mut msg_last_seen_ms: Vec<Option<i64>> = vec![None; messages.len()];
+    let mut used_account_ids: Vec<bool> = vec![false; ledger.account_ids.len()];
+    let mut added_entries: Vec<cache::CompactLedgerEntry> = Vec::new();
+
+    let mut j = 0usize;
+    while j < keyed.len() {
+        let group_start = j;
+        while j + 1 < keyed.len() && keyed[j + 1].0.as_ref() == keyed[group_start].0.as_ref() {
+            j += 1;
+        }
+        let group_end = j + 1;
+        let key_str = keyed[group_start].0.as_ref();
+
+        match ledger
+            .entries
+            .binary_search_by(|entry| entry.key.as_str().cmp(key_str))
+        {
+            Ok(pos) => {
+                let existing_valid = ledger
+                    .account_ids
+                    .get(ledger.entries[pos].account_idx as usize)
+                    .is_some_and(|id| !id.trim().is_empty());
+                if existing_valid {
+                    let needs_touch = ledger.entries[pos].last_seen_ms.is_none_or(|prev| {
+                        now_ms > prev && now_ms - prev >= LEDGER_TOUCH_INTERVAL_MS
+                    });
+                    if needs_touch && now_ms > 0 {
+                        ledger.entries[pos].last_seen_ms = Some(now_ms);
+                        dirty = true;
+                    }
+                    let acct_idx = ledger.entries[pos].account_idx;
+                    let seen_val = ledger.entries[pos].last_seen_ms;
+                    if (acct_idx as usize) >= used_account_ids.len() {
+                        used_account_ids.resize(acct_idx as usize + 1, false);
+                    }
+                    used_account_ids[acct_idx as usize] = true;
+                    for &(_, orig_idx) in &keyed[group_start..group_end] {
+                        msg_account_idx[orig_idx] = Some(acct_idx);
+                        msg_last_seen_ms[orig_idx] = seen_val;
+                    }
+                } else if let Some(ref acct_id) = active_id {
+                    let acct_idx = ledger.intern_account(acct_id);
+                    if (acct_idx as usize) >= used_account_ids.len() {
+                        used_account_ids.resize(acct_idx as usize + 1, false);
+                    }
+                    used_account_ids[acct_idx as usize] = true;
+                    ledger.entries[pos].account_idx = acct_idx;
+                    if now_ms > 0 {
+                        ledger.entries[pos].last_seen_ms = Some(now_ms);
+                    }
+                    let seen_val = ledger.entries[pos].last_seen_ms;
+                    dirty = true;
+                    for &(_, orig_idx) in &keyed[group_start..group_end] {
+                        msg_account_idx[orig_idx] = Some(acct_idx);
+                        msg_last_seen_ms[orig_idx] = seen_val;
+                    }
+                }
+            }
+            Err(_) => {
+                if let Some(ref acct_id) = active_id {
+                    let acct_idx = ledger.intern_account(acct_id);
+                    if (acct_idx as usize) >= used_account_ids.len() {
+                        used_account_ids.resize(acct_idx as usize + 1, false);
+                    }
+                    used_account_ids[acct_idx as usize] = true;
+                    let seen_val = (now_ms > 0).then_some(now_ms);
+                    added_entries.push(cache::CompactLedgerEntry {
+                        key: key_str.to_string(),
+                        account_idx: acct_idx,
+                        last_seen_ms: seen_val,
+                    });
+                    dirty = true;
+                    for &(_, orig_idx) in &keyed[group_start..group_end] {
+                        msg_account_idx[orig_idx] = Some(acct_idx);
+                        msg_last_seen_ms[orig_idx] = seen_val;
+                    }
+                }
+            }
+        }
+        j = group_end;
+    }
+
+    if !added_entries.is_empty() {
+        let old_entries = std::mem::take(&mut ledger.entries);
+        let mut merged = Vec::with_capacity(old_entries.len().saturating_add(added_entries.len()));
+        let mut add_iter = added_entries.into_iter().peekable();
+        for entry in old_entries {
+            while let Some(next_add) = add_iter.peek() {
+                if next_add.key < entry.key {
+                    merged.push(add_iter.next().unwrap());
+                } else {
+                    break;
+                }
+            }
+            merged.push(entry);
+        }
+        merged.extend(add_iter);
+        ledger.entries = merged;
+    }
+
+    let mut extra_used: Vec<String> = ledger
+        .account_ids
+        .iter()
+        .enumerate()
+        .filter(|&(idx, _)| used_account_ids.get(idx).copied().unwrap_or(false))
+        .map(|(_, id)| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    for id in static_used_account_ids {
+        if !extra_used.iter().any(|existing| existing == id) {
+            extra_used.push(id.clone());
+        }
+    }
+    let (accounts, labels_by_id) = build_account_specs_and_labels(
+        active_id.as_deref(),
+        profiles,
+        fallback_active_weekly_reset_ms,
+        now_ms,
+        &extra_used,
+    );
+    let account_ids: Vec<String> = ledger
+        .account_ids
+        .iter()
+        .map(|id| id.trim().to_string())
+        .collect();
+    let account_labels: Vec<String> = account_ids
+        .iter()
+        .map(|id| labels_by_id.get(id).cloned().unwrap_or_else(|| id.clone()))
+        .collect();
+
+    (
+        CompactAntigravityAccounts {
+            active_account_id: active_id,
+            accounts,
+            account_ids,
+            account_labels,
+            msg_account_idx,
+            msg_last_seen_ms,
+            next_ledger_expiry_check_ms,
+        },
+        dirty,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn attribute_antigravity_messages_compact(
+    messages: &[UnifiedMessage],
+    profiles: &AntigravityProfiles,
+    ledger: &mut cache::CompactLedger,
+    fallback_active_weekly_reset_ms: Option<i64>,
+    now_ms: i64,
+) -> (AntigravityAccountContext, bool) {
+    let (compact_ctx, dirty) = attribute_antigravity_messages_indexed(
+        messages,
+        profiles,
+        ledger,
+        fallback_active_weekly_reset_ms,
+        now_ms,
+    );
+    let mut message_accounts = HashMap::new();
+    for (idx, message) in messages.iter().enumerate() {
+        if message.client == "antigravity" {
+            if let Some((acct_id, _)) = compact_ctx.account_for_index(idx) {
+                message_accounts.insert(antigravity_message_key(message), acct_id);
+            }
+        }
+    }
+    let labels_by_id = compact_ctx
+        .accounts
+        .iter()
+        .map(|s| (s.account_id.clone(), s.account_label.clone()))
+        .collect();
+    (
+        AntigravityAccountContext {
+            active_account_id: compact_ctx.active_account_id,
+            accounts: compact_ctx.accounts,
+            labels_by_id,
+            message_accounts,
+        },
+        dirty,
+    )
+}
+
+fn build_account_specs_and_labels(
+    active_id: Option<&str>,
+    profiles: &AntigravityProfiles,
+    fallback_active_weekly_reset_ms: Option<i64>,
+    now_ms: i64,
+    used_account_ids: &[String],
+) -> (Vec<AntigravityAccountSpec>, HashMap<String, String>) {
     let mut ordered_profiles = profiles.accounts.clone();
     ordered_profiles.sort_by(|left, right| {
-        let left_active = active_id.as_deref() == Some(left.account_id.as_str()) || left.is_active;
-        let right_active =
-            active_id.as_deref() == Some(right.account_id.as_str()) || right.is_active;
+        let left_active = active_id == Some(left.account_id.as_str()) || left.is_active;
+        let right_active = active_id == Some(right.account_id.as_str()) || right.is_active;
         right_active
             .cmp(&left_active)
             .then_with(|| right.last_seen_at_ms.cmp(&left.last_seen_at_ms))
@@ -655,7 +1270,7 @@ pub fn attribute_antigravity_messages(
             .unwrap_or_else(|| acct_id.to_string());
         let weekly_reset_at_ms = AntigravityProfiles::weekly_reset_start_ms(entry, now_ms)
             .or_else(|| {
-                (active_id.as_deref() == Some(acct_id))
+                (active_id == Some(acct_id))
                     .then_some(fallback_active_weekly_reset_ms)
                     .flatten()
             });
@@ -667,8 +1282,8 @@ pub fn attribute_antigravity_messages(
         });
     }
 
-    let extra_ids: BTreeSet<String> = message_accounts
-        .values()
+    let extra_ids: BTreeSet<String> = used_account_ids
+        .iter()
         .filter(|id| !seen_accounts.contains(id.as_str()))
         .cloned()
         .collect();
@@ -680,29 +1295,30 @@ pub fn attribute_antigravity_messages(
             weekly_reset_at_ms: None,
         });
     }
-
-    (
-        AntigravityAccountContext {
-            active_account_id: active_id,
-            accounts,
-            labels_by_id,
-            message_accounts,
-        },
-        dirty,
-    )
+    (accounts, labels_by_id)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RequestKey {
-    date: NaiveDate,
-    source: String,
-    provider: String,
-    model: String,
-    reasoning_effort: Option<String>,
-    session_id: String,
-    physical_session_id: String,
-    agent: Option<String>,
-    account_id: Option<String>,
+fn build_antigravity_account_context(
+    active_id: Option<String>,
+    profiles: &AntigravityProfiles,
+    fallback_active_weekly_reset_ms: Option<i64>,
+    now_ms: i64,
+    message_accounts: HashMap<String, String>,
+) -> AntigravityAccountContext {
+    let used: Vec<String> = message_accounts.values().cloned().collect();
+    let (accounts, labels_by_id) = build_account_specs_and_labels(
+        active_id.as_deref(),
+        profiles,
+        fallback_active_weekly_reset_ms,
+        now_ms,
+        &used,
+    );
+    AntigravityAccountContext {
+        active_account_id: active_id,
+        accounts,
+        labels_by_id,
+        message_accounts,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -755,18 +1371,16 @@ struct TurnRow {
 }
 
 impl RequestRow {
-    fn key(&self) -> RequestKey {
-        RequestKey {
-            date: self.date,
-            source: self.source.clone(),
-            provider: self.provider.clone(),
-            model: self.model.clone(),
-            reasoning_effort: self.reasoning_effort.clone(),
-            session_id: self.session_id.clone(),
-            physical_session_id: self.physical_session_id.clone(),
-            agent: self.agent.clone(),
-            account_id: self.account_id.clone(),
-        }
+    fn same_request_key(&self, other: &Self) -> bool {
+        self.date == other.date
+            && self.model == other.model
+            && self.physical_session_id == other.physical_session_id
+            && self.provider == other.provider
+            && self.reasoning_effort == other.reasoning_effort
+            && self.agent == other.agent
+            && self.account_id == other.account_id
+            && self.source == other.source
+            && self.session_id == other.session_id
     }
 
     fn started_at_ms(&self) -> i64 {
@@ -775,7 +1389,7 @@ impl RequestRow {
 }
 
 #[derive(Default)]
-struct DailyAccumulator {
+struct DailyAccumulator<'a> {
     tokens: TokenBreakdown,
     cost: f64,
     token_costs: OptionalTokenCostAccumulator,
@@ -783,9 +1397,11 @@ struct DailyAccumulator {
     model_duration_ms: f64,
     first_token_total_ms: f64,
     first_token_sample_count: usize,
-    turn_ids: HashSet<String>,
-    session_ids: HashSet<(String, String)>,
-    models: BTreeMap<(String, String, String), DailyModelAccumulator>,
+    turn_indices: HashSet<usize>,
+    extra_turn_count: usize,
+    session_ids: HashSet<(&'a str, &'a str)>,
+    extra_session_count: usize,
+    models: BTreeMap<(&'a str, &'a str, &'a str), DailyModelAccumulator<'a>>,
 }
 
 #[derive(Default)]
@@ -808,17 +1424,25 @@ impl OptionalTokenCostAccumulator {
         }
     }
 
+    fn add_agg(&mut self, saw_request: bool, costs: Option<&TokenCostBreakdown>) {
+        if saw_request {
+            self.add(costs);
+        }
+    }
+
     fn complete_costs(&self) -> Option<TokenCostBreakdown> {
         (self.saw_request && self.is_complete).then_some(self.costs)
     }
 }
 
 #[derive(Default)]
-struct DailyModelAccumulator {
+struct DailyModelAccumulator<'a> {
     tokens: TokenBreakdown,
     cost: f64,
-    turn_ids: HashSet<String>,
-    session_ids: HashSet<(String, String)>,
+    turn_indices: HashSet<usize>,
+    extra_turn_count: usize,
+    session_ids: HashSet<(&'a str, &'a str)>,
+    extra_session_count: usize,
 }
 
 /// Reads the unabridged prompt and assistant messages for one Codex request.
@@ -1251,7 +1875,7 @@ pub fn build_snapshot_with_context_windows(
 
 #[allow(clippy::too_many_arguments)]
 pub fn build_snapshot_with_antigravity_accounts(
-    mut messages: Vec<UnifiedMessage>,
+    messages: Vec<UnifiedMessage>,
     today: NaiveDate,
     generated_at_ms: i64,
     timezone: String,
@@ -1261,102 +1885,807 @@ pub fn build_snapshot_with_antigravity_accounts(
     windows: Option<&openrouter::Catalog>,
     antigravity_accounts: Option<&AntigravityAccountContext>,
 ) -> Result<ActivitySnapshot, String> {
+    enum AccountLookup<'a> {
+        Context(&'a AntigravityAccountContext),
+        None,
+    }
+    let lookup = match antigravity_accounts {
+        Some(ctx) => AccountLookup::Context(ctx),
+        None => AccountLookup::None,
+    };
+    let active_account_id = antigravity_accounts.and_then(|ctx| ctx.active_account_id.clone());
+    let has_accounts = antigravity_accounts
+        .is_some_and(|ctx| !ctx.accounts.is_empty() || !ctx.message_accounts.is_empty());
+    let account_specs: &[AntigravityAccountSpec] = if has_accounts {
+        antigravity_accounts
+            .map(|ctx| ctx.accounts.as_slice())
+            .unwrap_or(&[])
+    } else {
+        &[]
+    };
+    build_snapshot_internal(
+        messages,
+        today,
+        generated_at_ms,
+        timezone,
+        day_count,
+        session_titles,
+        weekly_reset_at_ms,
+        windows,
+        active_account_id,
+        account_specs,
+        |_idx, msg| match lookup {
+            AccountLookup::Context(ctx) => ctx.account_for_message(msg),
+            AccountLookup::None => None,
+        },
+        None,
+    )
+    .map(|out| out.snapshot)
+}
+
+pub(crate) struct IncrementalAgyInput<'a> {
+    pub reused_compiled: &'a [Arc<cache::CompiledAgyRoot>],
+    pub dynamic_root_meta: &'a [antigravity::AgyRootGroupMeta],
+    pub compile_eligible_roots: bool,
+    pub accounts_enabled: bool,
+}
+
+pub(crate) struct IncrementalAgyOutput {
+    pub snapshot: ActivitySnapshot,
+    pub newly_compiled_roots: Vec<Arc<cache::CompiledAgyRoot>>,
+    pub hot_ledger_entries: Vec<cache::HotLedgerEntry>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_snapshot_with_compiled_agy(
+    messages: Vec<UnifiedMessage>,
+    today: NaiveDate,
+    generated_at_ms: i64,
+    timezone: String,
+    day_count: usize,
+    session_titles: &SessionTitleMap,
+    weekly_reset_at_ms: &HashMap<String, i64>,
+    windows: Option<&openrouter::Catalog>,
+    antigravity_accounts: Option<&CompactAntigravityAccounts>,
+    incremental: IncrementalAgyInput<'_>,
+) -> Result<IncrementalAgyOutput, String> {
+    let active_account_id = antigravity_accounts.and_then(|ctx| ctx.active_account_id.clone());
+    let has_accounts = antigravity_accounts.is_some_and(|ctx| {
+        !ctx.accounts.is_empty()
+            || ctx.msg_account_idx.iter().any(Option::is_some)
+            || incremental.reused_compiled.iter().any(|r| {
+                r.single_account_id.is_some() || !r.account_slices.is_empty()
+            })
+    });
+    let account_specs: &[AntigravityAccountSpec] = if has_accounts {
+        antigravity_accounts
+            .map(|ctx| ctx.accounts.as_slice())
+            .unwrap_or(&[])
+    } else {
+        &[]
+    };
+    build_snapshot_internal(
+        messages,
+        today,
+        generated_at_ms,
+        timezone,
+        day_count,
+        session_titles,
+        weekly_reset_at_ms,
+        windows,
+        active_account_id,
+        account_specs,
+        |idx, _msg| antigravity_accounts.and_then(|ctx| ctx.account_for_index(idx)),
+        Some((antigravity_accounts, incremental)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_snapshot_internal(
+    mut messages: Vec<UnifiedMessage>,
+    today: NaiveDate,
+    generated_at_ms: i64,
+    timezone: String,
+    day_count: usize,
+    session_titles: &SessionTitleMap,
+    weekly_reset_at_ms: &HashMap<String, i64>,
+    windows: Option<&openrouter::Catalog>,
+    active_account_id: Option<String>,
+    account_specs: &[AntigravityAccountSpec],
+    resolve_account: impl Fn(usize, &UnifiedMessage) -> Option<(String, String)>,
+    incremental: Option<(Option<&CompactAntigravityAccounts>, IncrementalAgyInput<'_>)>,
+) -> Result<IncrementalAgyOutput, String> {
+    if day_count == 0 {
+        return Err("day count must be greater than zero".to_string());
+    }
+    let first_day = today
+        .checked_sub_days(Days::new((day_count - 1) as u64))
+        .ok_or_else(|| "day range is too large".to_string())?;
+
     if let Some(windows) = windows {
+        let mut window_cache: HashMap<String, Option<i64>> = HashMap::new();
         for message in &mut messages {
             if message.context_window.is_none() {
-                message.context_window = windows.context_window(&message.model_id);
+                if let Some(&cached) = window_cache.get(&message.model_id) {
+                    message.context_window = cached;
+                } else {
+                    let resolved = windows.context_window(&message.model_id);
+                    window_cache.insert(message.model_id.clone(), resolved);
+                    message.context_window = resolved;
+                }
             }
         }
     }
-    let discovered_platforms = messages
-        .iter()
-        .map(|message| message.client.clone())
-        .collect::<BTreeSet<_>>();
-    let known_platforms = ["codex", "claude", "grok", "antigravity", "workbuddy", "with", "opencode", "pi"];
-    let mut platforms = known_platforms
-        .iter()
-        .map(|platform| (*platform).to_string())
-        .collect::<Vec<_>>();
-    platforms.extend(
-        discovered_platforms
-            .into_iter()
-            .filter(|platform| !known_platforms.contains(&platform.as_str())),
-    );
 
-    let mut snapshot = build_snapshot_core(
-        messages.clone(),
+    let known_platforms = [
+        "codex",
+        "claude",
+        "grok",
+        "antigravity",
+        "workbuddy",
+        "with",
+        "opencode",
+        "pi",
+    ];
+    let mut discovered_extra = BTreeSet::new();
+    for message in &messages {
+        if !known_platforms.contains(&message.client.as_str()) {
+            discovered_extra.insert(message.client.clone());
+        }
+    }
+    let mut platforms: Vec<String> = known_platforms.iter().map(|p| (*p).to_string()).collect();
+    platforms.extend(discovered_extra);
+
+    // Pre-scan per-root eligibility for compiling Antigravity roots (both
+    // historical and today, single-account and multi-account) and collect raw
+    // dynamic ledger tuples before `messages` is consumed.
+    enum RootAccountState {
+        None,
+        Single(String),
+        Mixed,
+    }
+    struct RootCompileEligibility {
+        max_timestamp_ms: i64,
+        has_future_timestamp: bool,
+        account_state: RootAccountState,
+        min_last_seen_ms: Option<i64>,
+        missing_account_or_seen: bool,
+        unpriced_models: BTreeSet<String>,
+    }
+
+    let mut root_eligibility: HashMap<String, RootCompileEligibility> = HashMap::new();
+    let mut raw_dynamic_ledger: Vec<(String, String, String, Option<i64>)> = Vec::new();
+    if let Some((agy_accounts_opt, ref inc)) = incremental {
+        let track_compile = inc.compile_eligible_roots && !inc.dynamic_root_meta.is_empty();
+        for (idx, msg) in messages.iter().enumerate() {
+            if msg.client != "antigravity" {
+                continue;
+            }
+            let acct_id = agy_accounts_opt.and_then(|ctx| ctx.account_id_for_index(idx));
+            let last_seen = agy_accounts_opt.and_then(|ctx| ctx.last_seen_for_index(idx));
+            if let Some(acct) = acct_id {
+                if !acct.is_empty() {
+                    raw_dynamic_ledger.push((
+                        msg.session_id.clone(),
+                        antigravity_message_key_cow(msg).into_owned(),
+                        acct.to_string(),
+                        last_seen,
+                    ));
+                }
+            }
+            if track_compile {
+                let entry = root_eligibility
+                    .entry(msg.session_id.clone())
+                    .or_insert_with(|| RootCompileEligibility {
+                        max_timestamp_ms: i64::MIN,
+                        has_future_timestamp: false,
+                        account_state: RootAccountState::None,
+                        min_last_seen_ms: None,
+                        missing_account_or_seen: false,
+                        unpriced_models: BTreeSet::new(),
+                    });
+                if msg.timestamp > entry.max_timestamp_ms {
+                    entry.max_timestamp_ms = msg.timestamp;
+                }
+                if msg.timestamp > generated_at_ms {
+                    entry.has_future_timestamp = true;
+                }
+                if msg.cost_source == CostSource::Unknown && msg.tokens.total() > 0 {
+                    let m = msg.model_id.trim().to_ascii_lowercase();
+                    if !m.is_empty() {
+                        entry.unpriced_models.insert(m);
+                    }
+                }
+                if inc.accounts_enabled {
+                    match (acct_id, last_seen) {
+                        (Some(acct), Some(seen)) if !acct.is_empty() => {
+                            entry.min_last_seen_ms = Some(
+                                entry
+                                    .min_last_seen_ms
+                                    .map_or(seen, |prev| prev.min(seen)),
+                            );
+                            match &entry.account_state {
+                                RootAccountState::None => {
+                                    entry.account_state =
+                                        RootAccountState::Single(acct.to_string());
+                                }
+                                RootAccountState::Single(existing) if existing == acct => {}
+                                _ => {
+                                    entry.account_state = RootAccountState::Mixed;
+                                }
+                            }
+                        }
+                        _ => {
+                            entry.missing_account_or_seen = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let earliest_weekly_reset_ms = weekly_reset_at_ms
+        .values()
+        .copied()
+        .chain(account_specs.iter().filter_map(|spec| spec.weekly_reset_at_ms))
+        .filter(|&started_at_ms| started_at_ms <= generated_at_ms)
+        .min();
+
+    // Memoize repeated model grouping / effort parsing across messages.
+    let mut model_group_cache: HashMap<String, String> = HashMap::new();
+    let mut model_effort_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut all_rows: Vec<RequestRow> = Vec::with_capacity(messages.len());
+    let mut has_pre_window_rows = false;
+    for (idx, msg) in messages.into_iter().enumerate() {
+        let account = resolve_account(idx, &msg);
+        if let Some(row) = request_row_fast(
+            msg,
+            account,
+            &mut model_group_cache,
+            &mut model_effort_cache,
+        ) {
+            if row.timestamp <= generated_at_ms && row.date <= today {
+                if row.date < first_day {
+                    if earliest_weekly_reset_ms.is_some_and(|s| row.timestamp >= s) {
+                        has_pre_window_rows = true;
+                        all_rows.push(row);
+                    }
+                    // Otherwise this row came from the +/-1 day boundary scan
+                    // and falls outside both the requested window and every
+                    // weekly reset; dropping it preserves exact output.
+                } else {
+                    all_rows.push(row);
+                }
+            }
+        }
+    }
+
+    let empty_days = build_empty_days(first_day, day_count)?;
+    let reused_compiled: &[Arc<cache::CompiledAgyRoot>] = incremental
+        .as_ref()
+        .map(|(_, inc)| inc.reused_compiled)
+        .unwrap_or(&[]);
+    let reused_refs: Vec<&cache::CompiledAgyRoot> =
+        reused_compiled.iter().map(Arc::as_ref).collect();
+
+    // Fast path: when no row precedes `first_day`, every platform's rows are
+    // strictly disjoint slices of the top-level window. Since
+    // `aggregate_requests` groups strictly by `(source, session_id)`, each
+    // platform only needs to be aggregated once and the top-level snapshot
+    // reuses those aggregated turns directly with zero duplicate sorting or
+    // RequestRow cloning.
+    if !has_pre_window_rows {
+        let mut rows_by_platform: HashMap<String, Vec<RequestRow>> = HashMap::new();
+        for row in all_rows {
+            rows_by_platform
+                .entry(row.source.clone())
+                .or_default()
+                .push(row);
+        }
+
+        let top_weekly_reset = weekly_reset_at_ms.get("codex").copied();
+        let mut top_weekly_rows: Vec<RequestRow> = Vec::new();
+        let mut all_turns: Vec<TurnRow> = Vec::new();
+        let mut newly_compiled_roots: Vec<Arc<cache::CompiledAgyRoot>> = Vec::new();
+        // Process platforms in lexicographical order so `all_turns` matches the
+        // exact ordering (and floating-point summation order) of full-slice
+        // sorting, then emit `sources` in the canonical platform order.
+        let mut sorted_platforms = platforms.clone();
+        sorted_platforms.sort();
+        let mut sources_by_platform: HashMap<String, ActivitySourceSnapshot> =
+            HashMap::with_capacity(platforms.len());
+
+        for platform in sorted_platforms {
+            let is_antigravity = platform == "antigravity";
+            let platform_rows = rows_by_platform.remove(&platform).unwrap_or_default();
+            let platform_compiled: &[&cache::CompiledAgyRoot] = if is_antigravity {
+                &reused_refs
+            } else {
+                &[]
+            };
+
+            if platform_rows.is_empty() && platform_compiled.is_empty() {
+                let platform_reset = weekly_reset_at_ms.get(&platform).copied();
+                let accounts = if is_antigravity && !account_specs.is_empty() {
+                    account_specs
+                        .iter()
+                        .map(|spec| AccountActivitySnapshot {
+                            account_id: spec.account_id.clone(),
+                            account_label: spec.account_label.clone(),
+                            today: ActivityTotals::default(),
+                            range_totals: Some(ActivityTotals::default()),
+                            weekly_since_reset: spec
+                                .weekly_reset_at_ms
+                                .filter(|s| *s <= generated_at_ms)
+                                .map(|started_at_ms| ActivityRangeSummary {
+                                    started_at_ms,
+                                    totals: ActivityTotals::default(),
+                                }),
+                            days: empty_days.clone(),
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                sources_by_platform.insert(
+                    platform.clone(),
+                    ActivitySourceSnapshot {
+                        platform: platform.clone(),
+                        today: ActivityTotals::default(),
+                        range_totals: Some(ActivityTotals::default()),
+                        weekly_since_reset: platform_reset
+                            .filter(|s| *s <= generated_at_ms)
+                            .map(|started_at_ms| ActivityRangeSummary {
+                                started_at_ms,
+                                totals: ActivityTotals::default(),
+                            }),
+                        days: empty_days.clone(),
+                        active_account_id: is_antigravity
+                            .then(|| active_account_id.clone())
+                            .flatten(),
+                        accounts,
+                    },
+                );
+                continue;
+            }
+
+            if let Some(reset_ms) = top_weekly_reset.filter(|s| *s <= generated_at_ms) {
+                top_weekly_rows.extend(
+                    platform_rows
+                        .iter()
+                        .filter(|r| r.timestamp >= reset_ms && r.timestamp <= generated_at_ms)
+                        .cloned(),
+                );
+            }
+
+            let platform_reset = weekly_reset_at_ms.get(&platform).copied();
+            let platform_weekly = compute_weekly_since_reset_with_compiled(
+                &platform_rows,
+                platform_compiled,
+                |r| r.platform_weekly.as_ref(),
+                platform_reset,
+                generated_at_ms,
+            );
+
+            // Capture recent weekly-eligible Antigravity rows and mixed-account
+            // rows per root before `platform_rows` is moved into
+            // `aggregate_requests`, only when compiling roots.
+            let mut agy_weekly_rows_by_root: HashMap<String, Vec<RequestRow>> = HashMap::new();
+            let mut agy_mixed_rows_by_root: HashMap<String, Vec<RequestRow>> = HashMap::new();
+            if is_antigravity
+                && incremental.as_ref().is_some_and(|(_, inc)| {
+                    inc.compile_eligible_roots && !inc.dynamic_root_meta.is_empty()
+                })
+            {
+                for row in &platform_rows {
+                    if let Some(earliest) = earliest_weekly_reset_ms {
+                        if row.timestamp >= earliest && row.timestamp <= generated_at_ms {
+                            agy_weekly_rows_by_root
+                                .entry(row.session_id.clone())
+                                .or_default()
+                                .push(row.clone());
+                        }
+                    }
+                    if root_eligibility
+                        .get(&row.session_id)
+                        .is_some_and(|e| matches!(e.account_state, RootAccountState::Mixed))
+                    {
+                        agy_mixed_rows_by_root
+                            .entry(row.session_id.clone())
+                            .or_default()
+                            .push(row.clone());
+                    }
+                }
+            }
+
+            // Detect single-account fast path before consuming `platform_rows`.
+            let is_single_full_account = is_antigravity
+                && account_specs.len() == 1
+                && platform_rows
+                    .iter()
+                    .all(|r| r.account_id.as_deref() == Some(account_specs[0].account_id.as_str()))
+                && platform_compiled.iter().all(|r| {
+                    r.account_slices.is_empty()
+                        && r.single_account_id.as_deref()
+                            == Some(account_specs[0].account_id.as_str())
+                });
+
+            let single_acct_weekly = if is_single_full_account {
+                Some(compute_weekly_since_reset_with_compiled(
+                    &platform_rows,
+                    platform_compiled,
+                    |r| r.account_weekly.as_ref(),
+                    account_specs[0].weekly_reset_at_ms,
+                    generated_at_ms,
+                ))
+            } else {
+                None
+            };
+
+            let multi_accounts = if is_antigravity
+                && !account_specs.is_empty()
+                && !is_single_full_account
+            {
+                let mut rows_by_acct: HashMap<&str, Vec<RequestRow>> = HashMap::new();
+                for row in &platform_rows {
+                    if let Some(acct_id) = row.account_id.as_deref() {
+                        rows_by_acct.entry(acct_id).or_default().push(row.clone());
+                    }
+                }
+                let mut accts = Vec::with_capacity(account_specs.len());
+                for spec in account_specs {
+                    let acct_rows = rows_by_acct
+                        .remove(spec.account_id.as_str())
+                        .unwrap_or_default();
+                    let acct_views: Vec<CompiledView<'_>> = platform_compiled
+                        .iter()
+                        .filter_map(|r| compiled_view_for_account(r, spec.account_id.as_str()))
+                        .collect();
+                    let acct_weekly = compute_weekly_since_reset_with_views(
+                        &acct_rows,
+                        &acct_views,
+                        |v| v.weekly,
+                        spec.weekly_reset_at_ms,
+                        generated_at_ms,
+                    );
+                    let acct_turns = aggregate_requests(acct_rows, false);
+                    let (acct_today, acct_range, acct_days) = if acct_turns.is_empty()
+                        && acct_views.is_empty()
+                    {
+                        (
+                            ActivityTotals::default(),
+                            ActivityTotals::default(),
+                            empty_days.clone(),
+                        )
+                    } else {
+                        summarize_turns_with_views(
+                            &acct_turns,
+                            &acct_views,
+                            today,
+                            first_day,
+                            day_count,
+                        )?
+                    };
+                    accts.push(AccountActivitySnapshot {
+                        account_id: spec.account_id.clone(),
+                        account_label: spec.account_label.clone(),
+                        today: acct_today,
+                        range_totals: Some(acct_range),
+                        weekly_since_reset: acct_weekly,
+                        days: acct_days,
+                    });
+                }
+                Some(accts)
+            } else {
+                None
+            };
+
+            let platform_turns = aggregate_requests(platform_rows, true);
+            let (source_today, source_range, source_days) = summarize_turns_with_compiled(
+                &platform_turns,
+                platform_compiled,
+                today,
+                first_day,
+                day_count,
+            )?;
+
+            // Compile eligible Antigravity roots (historical and today,
+            // single-account and multi-account) directly from the already-sorted
+            // `platform_turns` slices.
+            if is_antigravity {
+                if let Some((_, ref inc)) = incremental {
+                    if inc.compile_eligible_roots && !inc.dynamic_root_meta.is_empty() {
+                        let acct_weekly_by_id: HashMap<&str, Option<i64>> = account_specs
+                            .iter()
+                            .map(|spec| (spec.account_id.as_str(), spec.weekly_reset_at_ms))
+                            .collect();
+                        let mut turn_slices: HashMap<&str, &[TurnRow]> = HashMap::new();
+                        let mut start = 0usize;
+                        while start < platform_turns.len() {
+                            let sid = platform_turns[start].anchor.session_id.as_str();
+                            let mut end = start + 1;
+                            while end < platform_turns.len()
+                                && platform_turns[end].anchor.session_id.as_str() == sid
+                            {
+                                end += 1;
+                            }
+                            turn_slices.insert(sid, &platform_turns[start..end]);
+                            start = end;
+                        }
+                        for meta in inc.dynamic_root_meta {
+                            let Some(elig) = root_eligibility.get(&meta.root_id) else {
+                                // All messages in this root fell outside the
+                                // local_date_in_range prefilter; compile as an
+                                // empty root so warm refreshes stay zero-work.
+                                newly_compiled_roots.push(Arc::new(cache::CompiledAgyRoot {
+                                    root_id: meta.root_id.clone(),
+                                    member_stamps: meta.member_stamps.clone(),
+                                    lineage_sig: meta.lineage_sig,
+                                    max_timestamp_ms: i64::MIN,
+                                    min_ledger_last_seen_ms: None,
+                                    single_account_id: None,
+                                    unpriced_models: Vec::new(),
+                                    days: Vec::new(),
+                                    range_totals: cache::CompiledTotalsAgg::default(),
+                                    today_totals: None,
+                                    today_session: None,
+                                    codex_top_weekly: None,
+                                    platform_weekly: None,
+                                    account_weekly: None,
+                                    account_slices: Vec::new(),
+                                }));
+                                continue;
+                            };
+                            if elig.has_future_timestamp || elig.missing_account_or_seen {
+                                continue;
+                            }
+                            let (single_account_id, is_mixed) = match &elig.account_state {
+                                RootAccountState::None if !inc.accounts_enabled => (None, false),
+                                RootAccountState::Single(id) => (Some(id.clone()), false),
+                                RootAccountState::Mixed => (None, true),
+                                _ => continue,
+                            };
+                            let turns_slice = turn_slices
+                                .get(meta.root_id.as_str())
+                                .copied()
+                                .unwrap_or(&[]);
+                            let weekly_rows = agy_weekly_rows_by_root
+                                .get(&meta.root_id)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            let mixed_rows = if is_mixed {
+                                agy_mixed_rows_by_root
+                                    .get(&meta.root_id)
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[])
+                            } else {
+                                &[]
+                            };
+                            let acct_reset = single_account_id
+                                .as_deref()
+                                .and_then(|id| acct_weekly_by_id.get(id).copied().flatten());
+                            newly_compiled_roots.push(Arc::new(compile_agy_root_from_turns(
+                                meta,
+                                turns_slice,
+                                weekly_rows,
+                                mixed_rows,
+                                &acct_weekly_by_id,
+                                session_titles,
+                                elig.max_timestamp_ms,
+                                elig.min_last_seen_ms,
+                                single_account_id,
+                                elig.unpriced_models.iter().cloned().collect(),
+                                first_day,
+                                today,
+                                top_weekly_reset,
+                                platform_reset,
+                                acct_reset,
+                                generated_at_ms,
+                            )));
+                        }
+                    }
+                }
+            }
+
+            let accounts = if is_single_full_account {
+                let spec = &account_specs[0];
+                vec![AccountActivitySnapshot {
+                    account_id: spec.account_id.clone(),
+                    account_label: spec.account_label.clone(),
+                    today: source_today.clone(),
+                    range_totals: Some(source_range.clone()),
+                    weekly_since_reset: single_acct_weekly.flatten(),
+                    days: source_days.clone(),
+                }]
+            } else {
+                multi_accounts.unwrap_or_default()
+            };
+
+            sources_by_platform.insert(
+                platform.clone(),
+                ActivitySourceSnapshot {
+                    platform,
+                    today: source_today,
+                    range_totals: Some(source_range),
+                    weekly_since_reset: platform_weekly,
+                    days: source_days,
+                    active_account_id: is_antigravity
+                        .then(|| active_account_id.clone())
+                        .flatten(),
+                    accounts,
+                },
+            );
+            all_turns.extend(platform_turns);
+        }
+
+        let sources = platforms
+            .into_iter()
+            .filter_map(|p| sources_by_platform.remove(&p))
+            .collect();
+
+        let top_weekly_since_reset = compute_weekly_since_reset_with_compiled(
+            &top_weekly_rows,
+            &reused_refs,
+            |r| r.codex_top_weekly.as_ref(),
+            top_weekly_reset,
+            generated_at_ms,
+        );
+        let (today_totals, range_totals, days) = if all_turns.is_empty() && reused_refs.is_empty() {
+            (
+                ActivityTotals::default(),
+                ActivityTotals::default(),
+                empty_days,
+            )
+        } else {
+            summarize_turns_with_compiled(&all_turns, &reused_refs, today, first_day, day_count)?
+        };
+        let mut sessions = build_today_sessions(all_turns, today, session_titles);
+        for root in &reused_refs {
+            if let Some(ref cached_session) = root.today_session {
+                let mut session = cached_session.clone();
+                session.title = session_titles
+                    .get(&("antigravity".to_string(), session.id.clone()))
+                    .cloned();
+                sessions.push(session);
+            }
+        }
+        sessions.sort_by(|left, right| {
+            right
+                .ended_at_ms
+                .cmp(&left.ended_at_ms)
+                .then_with(|| left.platform.cmp(&right.platform))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+
+        // Keep hot ledger entries only for Antigravity roots that stayed
+        // dynamic (not promoted into `newly_compiled_roots`).
+        let compiled_ids: HashSet<&str> = newly_compiled_roots
+            .iter()
+            .map(|r| r.root_id.as_str())
+            .collect();
+        let mut hot_ledger_entries: Vec<cache::HotLedgerEntry> = raw_dynamic_ledger
+            .into_iter()
+            .filter(|(root_id, _, _, _)| !compiled_ids.contains(root_id.as_str()))
+            .map(|(_, key, account_id, last_seen_ms)| cache::HotLedgerEntry {
+                key,
+                account_id,
+                last_seen_ms,
+            })
+            .collect();
+        hot_ledger_entries.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        hot_ledger_entries.dedup_by(|a, b| a.key == b.key);
+
+        return Ok(IncrementalAgyOutput {
+            snapshot: ActivitySnapshot {
+                schema_version: SCHEMA_VERSION,
+                generated_at_ms,
+                timezone,
+                today: today_totals,
+                range_totals: Some(range_totals),
+                weekly_since_reset: top_weekly_since_reset,
+                sessions,
+                days,
+                sources,
+                memory_usage: None,
+                pricing_catalog: None,
+            },
+            newly_compiled_roots,
+            hot_ledger_entries,
+        });
+    }
+
+    // General path when some rows precede `first_day` (e.g. a weekly reset
+    // older than the requested `day_count` window).
+    let mut snapshot = build_snapshot_from_rows(
+        filter_rows_for_window(
+            &all_rows,
+            first_day,
+            weekly_reset_at_ms.get("codex").copied(),
+        ),
         today,
+        first_day,
         generated_at_ms,
         timezone.clone(),
         day_count,
         session_titles,
         weekly_reset_at_ms.get("codex").copied(),
-        antigravity_accounts,
+        true,
+        &empty_days,
     )?;
+
+    let mut rows_by_platform: HashMap<String, Vec<RequestRow>> = HashMap::new();
+    for row in all_rows {
+        rows_by_platform
+            .entry(row.source.clone())
+            .or_default()
+            .push(row);
+    }
+
     snapshot.sources = platforms
         .into_iter()
         .map(|platform| {
-            let source_messages: Vec<UnifiedMessage> = messages
-                .iter()
-                .filter(|message| message.client == platform)
-                .cloned()
-                .collect();
-            let accounts = if platform == "antigravity" {
-                if let Some(ctx) = antigravity_accounts.filter(|ctx| {
-                    !ctx.accounts.is_empty() || !ctx.message_accounts.is_empty()
-                }) {
-                    ctx.accounts
-                        .iter()
-                        .map(|spec| {
-                            let acct_messages = source_messages
-                                .iter()
-                                .filter(|msg| {
-                                    ctx.message_accounts
-                                        .get(&antigravity_message_key(msg))
-                                        .is_some_and(|id| id == &spec.account_id)
-                                })
-                                .cloned()
-                                .collect();
-                            build_snapshot_core(
-                                acct_messages,
-                                today,
-                                generated_at_ms,
-                                timezone.clone(),
-                                day_count,
-                                session_titles,
-                                spec.weekly_reset_at_ms,
-                                Some(ctx),
-                            )
-                            .map(|acct_snap| AccountActivitySnapshot {
-                                account_id: spec.account_id.clone(),
-                                account_label: spec.account_label.clone(),
-                                today: acct_snap.today,
-                                range_totals: acct_snap.range_totals,
-                                weekly_since_reset: acct_snap.weekly_since_reset,
-                                days: acct_snap.days,
+            let platform_rows = rows_by_platform.remove(&platform).unwrap_or_default();
+            let accounts = if platform == "antigravity" && !account_specs.is_empty() {
+                account_specs
+                    .iter()
+                    .map(|spec| {
+                        let acct_rows: Vec<RequestRow> = platform_rows
+                            .iter()
+                            .filter(|row| {
+                                row.account_id.as_deref() == Some(spec.account_id.as_str())
+                                    && (row.date >= first_day
+                                        || spec
+                                            .weekly_reset_at_ms
+                                            .is_some_and(|s| row.timestamp >= s))
                             })
+                            .cloned()
+                            .collect();
+                        build_snapshot_from_rows(
+                            acct_rows,
+                            today,
+                            first_day,
+                            generated_at_ms,
+                            timezone.clone(),
+                            day_count,
+                            session_titles,
+                            spec.weekly_reset_at_ms,
+                            false,
+                            &empty_days,
+                        )
+                        .map(|acct_snap| AccountActivitySnapshot {
+                            account_id: spec.account_id.clone(),
+                            account_label: spec.account_label.clone(),
+                            today: acct_snap.today,
+                            range_totals: acct_snap.range_totals,
+                            weekly_since_reset: acct_snap.weekly_since_reset,
+                            days: acct_snap.days,
                         })
-                        .collect::<Result<Vec<_>, _>>()?
-                } else {
-                    Vec::new()
-                }
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
             } else {
                 Vec::new()
             };
-            let active_account_id = if platform == "antigravity" {
-                antigravity_accounts.and_then(|ctx| ctx.active_account_id.clone())
-            } else {
-                None
-            };
-            build_snapshot_core(
-                source_messages,
+            let active_account_id = (platform == "antigravity")
+                .then(|| active_account_id.clone())
+                .flatten();
+            let platform_reset = weekly_reset_at_ms.get(&platform).copied();
+            let filtered_rows: Vec<RequestRow> = platform_rows
+                .into_iter()
+                .filter(|row| {
+                    row.date >= first_day || platform_reset.is_some_and(|s| row.timestamp >= s)
+                })
+                .collect();
+            build_snapshot_from_rows(
+                filtered_rows,
                 today,
+                first_day,
                 generated_at_ms,
                 timezone.clone(),
                 day_count,
                 session_titles,
-                weekly_reset_at_ms.get(&platform).copied(),
-                antigravity_accounts,
+                platform_reset,
+                false,
+                &empty_days,
             )
             .map(|source| ActivitySourceSnapshot {
                 platform,
@@ -1369,197 +2698,212 @@ pub fn build_snapshot_with_antigravity_accounts(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(snapshot)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_snapshot_core(
-    messages: Vec<UnifiedMessage>,
-    today: NaiveDate,
-    generated_at_ms: i64,
-    timezone: String,
-    day_count: usize,
-    session_titles: &SessionTitleMap,
-    weekly_reset_at_ms: Option<i64>,
-    antigravity_accounts: Option<&AntigravityAccountContext>,
-) -> Result<ActivitySnapshot, String> {
-    if day_count == 0 {
-        return Err("day count must be greater than zero".to_string());
-    }
-
-    let first_day = today
-        .checked_sub_days(Days::new((day_count - 1) as u64))
-        .ok_or_else(|| "day range is too large".to_string())?;
-
-    let rows = messages
-        .into_iter()
-        .filter_map(|msg| request_row(msg, antigravity_accounts))
-        .filter(|row| {
-            row.timestamp <= generated_at_ms
-                && row.date <= today
-                && (row.date >= first_day
-                    || weekly_reset_at_ms
-                        .map(|started_at_ms| row.timestamp >= started_at_ms)
-                        .unwrap_or(false))
-        })
-        .collect::<Vec<_>>();
-    let weekly_since_reset = weekly_reset_at_ms
-        .filter(|started_at_ms| *started_at_ms <= generated_at_ms)
-        .map(|started_at_ms| {
-            let weekly_turns = aggregate_requests(
-                rows.iter()
-                    .filter(|row| {
-                        row.timestamp >= started_at_ms && row.timestamp <= generated_at_ms
-                    })
-                    .cloned()
-                    .collect(),
-            );
-            ActivityRangeSummary {
-                started_at_ms,
-                totals: activity_totals(&weekly_turns, |_| true),
-            }
-        });
-    let turns = aggregate_requests(rows);
-
-    let mut daily: BTreeMap<NaiveDate, DailyAccumulator> = BTreeMap::new();
-    for turn in &turns {
-        for request in &turn.contributions {
-            let entry = daily.entry(request.date).or_default();
-            entry.tokens.add_assign(&request.tokens);
-            entry.cost = add_cost(entry.cost, request.cost);
-            entry.token_costs.add(request.token_costs.as_ref());
-            if let Some(metrics) = request.generation_metrics.measured() {
-                entry.generated_tokens += metrics.generated_tokens as f64;
-                entry.model_duration_ms += metrics.duration_ms as f64;
-            }
-            entry.turn_ids.insert(turn.id.clone());
-            entry
-                .session_ids
-                .insert((request.source.clone(), request.session_id.clone()));
-
-            let model = entry
-                .models
-                .entry((
-                    request.source.clone(),
-                    request.provider.clone(),
-                    request.model.clone(),
-                ))
-                .or_default();
-            model.tokens.add_assign(&request.tokens);
-            model.cost = add_cost(model.cost, request.cost);
-            model.turn_ids.insert(turn.id.clone());
-            model
-                .session_ids
-                .insert((request.source.clone(), request.session_id.clone()));
-        }
-        if let Some(time_to_first_token_ms) = turn
-            .anchor
-            .time_to_first_token_ms
-            .filter(|duration| *duration >= 0)
-        {
-            let entry = daily.entry(turn.anchor.date).or_default();
-            entry.first_token_total_ms += time_to_first_token_ms as f64;
-            entry.first_token_sample_count = entry.first_token_sample_count.saturating_add(1);
-        }
-    }
-
-    let today_totals = activity_totals(&turns, |request| request.date == today);
-    let range_totals = activity_totals(&turns, |request| {
-        request.date >= first_day && request.date <= today
-    });
-
-    let mut days = Vec::with_capacity(day_count);
-    for offset in 0..day_count {
-        let date = first_day
-            .checked_add_days(Days::new(offset as u64))
-            .ok_or_else(|| "day range is too large".to_string())?;
-        let entry = daily.get(&date);
-        let mut models = entry
-            .map(|value| {
-                value
-                    .models
-                    .iter()
-                    .map(|((platform, provider, model), usage)| DailyModelSummary {
-                        platform: platform.clone(),
-                        model: model.clone(),
-                        provider: provider.clone(),
-                        tokens: usage.tokens.clone(),
-                        cost_usd: usage.cost,
-                        request_count: usage.turn_ids.len(),
-                        session_count: usage.session_ids.len(),
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        models.sort_by(|left, right| {
-            right
-                .tokens
-                .total()
-                .cmp(&left.tokens.total())
-                .then_with(|| right.cost_usd.total_cmp(&left.cost_usd))
-                .then_with(|| left.provider.cmp(&right.provider))
-                .then_with(|| left.model.cmp(&right.model))
-        });
-        days.push(DailySummary {
-            date: date.format("%Y-%m-%d").to_string(),
-            tokens: entry.map(|value| value.tokens.clone()).unwrap_or_default(),
-            cost_usd: entry.map(|value| value.cost).unwrap_or(0.0),
-            generation_metrics: entry.and_then(|value| GenerationMetrics {
-                generated_tokens: value.generated_tokens as i64,
-                duration_ms: value.model_duration_ms as i64,
-            }.measured()),
-            average_generation_tokens_per_second: entry.and_then(|value| {
-                (value.generated_tokens > 0.0 && value.model_duration_ms > 0.0)
-                    .then_some(value.generated_tokens * 1_000.0 / value.model_duration_ms)
-            }),
-            average_time_to_first_token_ms: entry.and_then(|value| {
-                (value.first_token_sample_count > 0).then_some(
-                    value.first_token_total_ms / value.first_token_sample_count as f64,
-                )
-            }),
-            first_token_sample_count: entry
-                .map(|value| value.first_token_sample_count)
-                .unwrap_or(0),
-            request_count: entry.map(|value| value.turn_ids.len()).unwrap_or(0),
-            session_count: entry.map(|value| value.session_ids.len()).unwrap_or(0),
-            models,
-        });
-    }
-
-    let sessions = build_today_sessions(turns, today, session_titles);
-
-    Ok(ActivitySnapshot {
-        schema_version: SCHEMA_VERSION,
-        generated_at_ms,
-        timezone,
-        today: today_totals,
-        range_totals: Some(range_totals),
-        weekly_since_reset,
-        sessions,
-        days,
-        sources: Vec::new(),
-        memory_usage: None,
-        pricing_catalog: None,
+    Ok(IncrementalAgyOutput {
+        snapshot,
+        newly_compiled_roots: Vec::new(),
+        hot_ledger_entries: Vec::new(),
     })
 }
 
-fn activity_totals(turns: &[TurnRow], include: impl Fn(&RequestRow) -> bool) -> ActivityTotals {
+#[derive(Default)]
+struct TotalsAccumulator<'a> {
+    tokens: TokenBreakdown,
+    cost_usd: f64,
+    token_costs: OptionalTokenCostAccumulator,
+    session_ids: HashSet<(&'a str, &'a str)>,
+    extra_session_count: usize,
+    turn_count: usize,
+    generated_tokens: f64,
+    model_duration_ms: f64,
+    first_token_total_ms: f64,
+    first_token_sample_count: usize,
+}
+
+impl<'a> TotalsAccumulator<'a> {
+    fn add_compiled(&mut self, agg: &cache::CompiledTotalsAgg) {
+        self.tokens.add_assign(&agg.tokens);
+        self.cost_usd = add_cost(self.cost_usd, agg.cost_usd);
+        self.token_costs
+            .add_agg(agg.saw_request, agg.token_costs_complete.as_ref());
+        self.generated_tokens += agg.generated_tokens as f64;
+        self.model_duration_ms += agg.model_duration_ms as f64;
+        self.first_token_total_ms += agg.first_token_total_ms;
+        self.first_token_sample_count = self
+            .first_token_sample_count
+            .saturating_add(agg.first_token_sample_count);
+        self.turn_count = self.turn_count.saturating_add(agg.turn_count);
+        if agg.has_session {
+            self.extra_session_count = self.extra_session_count.saturating_add(1);
+        }
+    }
+
+    fn add_turns(&mut self, turns: &'a [TurnRow], include: impl Fn(&RequestRow) -> bool) {
+        for turn in turns {
+            let mut included_turn = false;
+            for request in turn.contributions.iter().filter(|request| include(request)) {
+                self.tokens.add_assign(&request.tokens);
+                self.cost_usd = add_cost(self.cost_usd, request.cost);
+                self.token_costs.add(request.token_costs.as_ref());
+                self.session_ids
+                    .insert((request.source.as_str(), request.session_id.as_str()));
+                if let Some(metrics) = request.generation_metrics.measured() {
+                    self.generated_tokens += metrics.generated_tokens as f64;
+                    self.model_duration_ms += metrics.duration_ms as f64;
+                }
+                included_turn = true;
+            }
+            if included_turn {
+                self.turn_count = self.turn_count.saturating_add(1);
+                if include(&turn.anchor) {
+                    if let Some(time_to_first_token_ms) = turn
+                        .anchor
+                        .time_to_first_token_ms
+                        .filter(|duration| *duration >= 0)
+                    {
+                        self.first_token_total_ms += time_to_first_token_ms as f64;
+                        self.first_token_sample_count =
+                            self.first_token_sample_count.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> ActivityTotals {
+        ActivityTotals {
+            tokens: self.tokens,
+            cost_usd: self.cost_usd,
+            token_costs: self.token_costs.complete_costs(),
+            generation_metrics: GenerationMetrics {
+                generated_tokens: self.generated_tokens as i64,
+                duration_ms: self.model_duration_ms as i64,
+            }
+            .measured(),
+            average_generation_tokens_per_second: (self.generated_tokens.is_finite()
+                && self.model_duration_ms.is_finite()
+                && self.generated_tokens > 0.0
+                && self.model_duration_ms > 0.0)
+                .then_some(self.generated_tokens * 1_000.0 / self.model_duration_ms),
+            average_time_to_first_token_ms: (self.first_token_sample_count > 0)
+                .then_some(self.first_token_total_ms / self.first_token_sample_count as f64),
+            first_token_sample_count: self.first_token_sample_count,
+            request_count: self.turn_count,
+            session_count: self
+                .session_ids
+                .len()
+                .saturating_add(self.extra_session_count),
+        }
+    }
+}
+
+struct CompiledView<'a> {
+    days: &'a [cache::CompiledDayAgg],
+    range_totals: &'a cache::CompiledTotalsAgg,
+    today_totals: Option<&'a cache::CompiledTotalsAgg>,
+    weekly: Option<&'a cache::CompiledTotalsAgg>,
+}
+
+fn compiled_view_for_account<'a>(
+    root: &'a cache::CompiledAgyRoot,
+    account_id: &str,
+) -> Option<CompiledView<'a>> {
+    if root.account_slices.is_empty() {
+        if root.single_account_id.as_deref() == Some(account_id) {
+            return Some(CompiledView {
+                days: &root.days,
+                range_totals: &root.range_totals,
+                today_totals: root.today_totals.as_ref(),
+                weekly: root.account_weekly.as_ref(),
+            });
+        }
+        return None;
+    }
+    let slice = root
+        .account_slices
+        .iter()
+        .find(|s| s.account_id == account_id)?;
+    Some(CompiledView {
+        days: &slice.days,
+        range_totals: &slice.range_totals,
+        today_totals: slice.today_totals.as_ref(),
+        weekly: slice.account_weekly.as_ref(),
+    })
+}
+
+fn compute_weekly_since_reset_with_views<'a>(
+    rows: &[RequestRow],
+    views: &[CompiledView<'a>],
+    select_agg: impl Fn(&CompiledView<'a>) -> Option<&'a cache::CompiledTotalsAgg>,
+    weekly_reset_at_ms: Option<i64>,
+    generated_at_ms: i64,
+) -> Option<ActivityRangeSummary> {
+    let started_at_ms = weekly_reset_at_ms.filter(|s| *s <= generated_at_ms)?;
+    let weekly_rows: Vec<RequestRow> = rows
+        .iter()
+        .filter(|row| row.timestamp >= started_at_ms && row.timestamp <= generated_at_ms)
+        .cloned()
+        .collect();
+    let weekly_turns = aggregate_requests(weekly_rows, false);
+    let mut acc = TotalsAccumulator::default();
+    for view in views {
+        if let Some(agg) = select_agg(view) {
+            acc.add_compiled(agg);
+        }
+    }
+    acc.add_turns(&weekly_turns, |_| true);
+    Some(ActivityRangeSummary {
+        started_at_ms,
+        totals: acc.finish(),
+    })
+}
+
+fn compute_weekly_since_reset_with_compiled(
+    rows: &[RequestRow],
+    compiled: &[&cache::CompiledAgyRoot],
+    select_agg: impl Fn(&cache::CompiledAgyRoot) -> Option<&cache::CompiledTotalsAgg>,
+    weekly_reset_at_ms: Option<i64>,
+    generated_at_ms: i64,
+) -> Option<ActivityRangeSummary> {
+    let started_at_ms = weekly_reset_at_ms.filter(|s| *s <= generated_at_ms)?;
+    let weekly_rows: Vec<RequestRow> = rows
+        .iter()
+        .filter(|row| row.timestamp >= started_at_ms && row.timestamp <= generated_at_ms)
+        .cloned()
+        .collect();
+    let weekly_turns = aggregate_requests(weekly_rows, false);
+    let mut acc = TotalsAccumulator::default();
+    for root in compiled {
+        if let Some(agg) = select_agg(root) {
+            acc.add_compiled(agg);
+        }
+    }
+    acc.add_turns(&weekly_turns, |_| true);
+    Some(ActivityRangeSummary {
+        started_at_ms,
+        totals: acc.finish(),
+    })
+}
+
+fn compile_totals_from_turns(
+    turns: &[TurnRow],
+    include: impl Fn(&RequestRow) -> bool,
+) -> cache::CompiledTotalsAgg {
     let mut tokens = TokenBreakdown::default();
     let mut cost_usd = 0.0;
     let mut token_costs = OptionalTokenCostAccumulator::default();
-    let mut session_ids = HashSet::new();
-    let mut turn_count = 0_usize;
+    let mut turn_count = 0usize;
     let mut generated_tokens = 0.0;
     let mut model_duration_ms = 0.0;
     let mut first_token_total_ms = 0.0;
-    let mut first_token_sample_count = 0_usize;
+    let mut first_token_sample_count = 0usize;
+    let mut has_session = false;
     for turn in turns {
         let mut included_turn = false;
         for request in turn.contributions.iter().filter(|request| include(request)) {
             tokens.add_assign(&request.tokens);
             cost_usd = add_cost(cost_usd, request.cost);
             token_costs.add(request.token_costs.as_ref());
-            session_ids.insert((request.source.clone(), request.session_id.clone()));
+            has_session = true;
             if let Some(metrics) = request.generation_metrics.measured() {
                 generated_tokens += metrics.generated_tokens as f64;
                 model_duration_ms += metrics.duration_ms as f64;
@@ -1580,46 +2924,573 @@ fn activity_totals(turns: &[TurnRow], include: impl Fn(&RequestRow) -> bool) -> 
             }
         }
     }
-    ActivityTotals {
+    cache::CompiledTotalsAgg {
         tokens,
         cost_usd,
-        token_costs: token_costs.complete_costs(),
-        generation_metrics: GenerationMetrics {
-            generated_tokens: generated_tokens as i64,
-            duration_ms: model_duration_ms as i64,
-        }.measured(),
-        average_generation_tokens_per_second: (generated_tokens.is_finite()
-            && model_duration_ms.is_finite()
-            && generated_tokens > 0.0
-            && model_duration_ms > 0.0)
-            .then_some(generated_tokens * 1_000.0 / model_duration_ms),
-        average_time_to_first_token_ms: (first_token_sample_count > 0)
-            .then_some(first_token_total_ms / first_token_sample_count as f64),
+        token_costs_complete: token_costs.complete_costs(),
+        saw_request: token_costs.saw_request,
+        generated_tokens: generated_tokens as i64,
+        model_duration_ms: model_duration_ms as i64,
+        first_token_total_ms,
         first_token_sample_count,
-        request_count: turn_count,
-        session_count: session_ids.len(),
+        turn_count,
+        has_session,
     }
 }
 
-fn request_row(
+fn compile_weekly_for_root(
+    rows: &[RequestRow],
+    weekly_reset_at_ms: Option<i64>,
+    generated_at_ms: i64,
+) -> Option<cache::CompiledTotalsAgg> {
+    let started_at_ms = weekly_reset_at_ms.filter(|s| *s <= generated_at_ms)?;
+    let filtered: Vec<RequestRow> = rows
+        .iter()
+        .filter(|r| r.timestamp >= started_at_ms && r.timestamp <= generated_at_ms)
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        return None;
+    }
+    let turns = aggregate_requests(filtered, false);
+    let agg = compile_totals_from_turns(&turns, |_| true);
+    agg.has_session.then_some(agg)
+}
+
+fn compile_days_from_turns(
+    turns: &[TurnRow],
+    first_day: NaiveDate,
+    today: NaiveDate,
+) -> Vec<cache::CompiledDayAgg> {
+    let mut daily: BTreeMap<NaiveDate, DailyAccumulator<'_>> = BTreeMap::new();
+    for (turn_idx, turn) in turns.iter().enumerate() {
+        for request in &turn.contributions {
+            let entry = daily.entry(request.date).or_default();
+            entry.tokens.add_assign(&request.tokens);
+            entry.cost = add_cost(entry.cost, request.cost);
+            entry.token_costs.add(request.token_costs.as_ref());
+            if let Some(metrics) = request.generation_metrics.measured() {
+                entry.generated_tokens += metrics.generated_tokens as f64;
+                entry.model_duration_ms += metrics.duration_ms as f64;
+            }
+            entry.turn_indices.insert(turn_idx);
+
+            let model = entry
+                .models
+                .entry((
+                    request.source.as_str(),
+                    request.provider.as_str(),
+                    request.model.as_str(),
+                ))
+                .or_default();
+            model.tokens.add_assign(&request.tokens);
+            model.cost = add_cost(model.cost, request.cost);
+            model.turn_indices.insert(turn_idx);
+        }
+        if let Some(time_to_first_token_ms) = turn
+            .anchor
+            .time_to_first_token_ms
+            .filter(|duration| *duration >= 0)
+        {
+            let entry = daily.entry(turn.anchor.date).or_default();
+            entry.first_token_total_ms += time_to_first_token_ms as f64;
+            entry.first_token_sample_count = entry.first_token_sample_count.saturating_add(1);
+        }
+    }
+
+    daily
+        .into_iter()
+        .filter(|&(date, _)| date >= first_day && date <= today)
+        .map(|(date, value)| {
+            let models = value
+                .models
+                .into_iter()
+                .map(|((_, provider, model), usage)| cache::CompiledModelAgg {
+                    provider: provider.to_string(),
+                    model: model.to_string(),
+                    tokens: usage.tokens,
+                    cost_usd: usage.cost,
+                    turn_count: usage.turn_indices.len(),
+                })
+                .collect();
+            cache::CompiledDayAgg {
+                date,
+                tokens: value.tokens,
+                cost_usd: value.cost,
+                token_costs_complete: value.token_costs.complete_costs(),
+                saw_request: value.token_costs.saw_request,
+                generated_tokens: value.generated_tokens as i64,
+                model_duration_ms: value.model_duration_ms as i64,
+                first_token_total_ms: value.first_token_total_ms,
+                first_token_sample_count: value.first_token_sample_count,
+                turn_count: value.turn_indices.len(),
+                models,
+            }
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_agy_root_from_turns(
+    meta: &antigravity::AgyRootGroupMeta,
+    turns: &[TurnRow],
+    weekly_rows: &[RequestRow],
+    mixed_rows: &[RequestRow],
+    acct_weekly_by_id: &HashMap<&str, Option<i64>>,
+    session_titles: &SessionTitleMap,
+    max_timestamp_ms: i64,
+    min_ledger_last_seen_ms: Option<i64>,
+    single_account_id: Option<String>,
+    unpriced_models: Vec<String>,
+    first_day: NaiveDate,
+    today: NaiveDate,
+    top_weekly_reset: Option<i64>,
+    platform_weekly_reset: Option<i64>,
+    account_weekly_reset: Option<i64>,
+    generated_at_ms: i64,
+) -> cache::CompiledAgyRoot {
+    let days = compile_days_from_turns(turns, first_day, today);
+    let range_totals =
+        compile_totals_from_turns(turns, |r| r.date >= first_day && r.date <= today);
+    let today_totals_raw = compile_totals_from_turns(turns, |r| r.date == today);
+    let today_totals = today_totals_raw.has_session.then_some(today_totals_raw);
+    let today_session = if today_totals.is_some() {
+        let mut today_turns: Vec<TurnRow> = Vec::new();
+        for turn in turns {
+            let today_contribs: Vec<RequestRow> = turn
+                .contributions
+                .iter()
+                .filter(|r| r.date == today)
+                .cloned()
+                .collect();
+            if !today_contribs.is_empty() {
+                today_turns.push(TurnRow {
+                    id: turn.id.clone(),
+                    anchor: turn.anchor.clone(),
+                    contributions: today_contribs,
+                });
+            }
+        }
+        if today_turns.is_empty() {
+            None
+        } else {
+            Some(build_single_today_session(
+                "antigravity".to_string(),
+                meta.root_id.clone(),
+                today_turns,
+                session_titles,
+            ))
+        }
+    } else {
+        None
+    };
+
+    let codex_top_weekly = compile_weekly_for_root(weekly_rows, top_weekly_reset, generated_at_ms);
+    let platform_weekly =
+        compile_weekly_for_root(weekly_rows, platform_weekly_reset, generated_at_ms);
+    let account_weekly = if single_account_id.is_some() {
+        if account_weekly_reset == platform_weekly_reset {
+            platform_weekly.clone()
+        } else {
+            compile_weekly_for_root(weekly_rows, account_weekly_reset, generated_at_ms)
+        }
+    } else {
+        None
+    };
+
+    let mut account_slices = Vec::new();
+    if !mixed_rows.is_empty() {
+        let mut by_acct: BTreeMap<&str, Vec<RequestRow>> = BTreeMap::new();
+        for row in mixed_rows {
+            if let Some(acct_id) = row.account_id.as_deref() {
+                by_acct.entry(acct_id).or_default().push(row.clone());
+            }
+        }
+        for (acct_id, acct_rows) in by_acct {
+            let acct_reset = acct_weekly_by_id.get(acct_id).copied().flatten();
+            let acct_weekly = compile_weekly_for_root(&acct_rows, acct_reset, generated_at_ms);
+            let acct_turns = aggregate_requests(acct_rows, false);
+            let acct_days = compile_days_from_turns(&acct_turns, first_day, today);
+            let acct_range =
+                compile_totals_from_turns(&acct_turns, |r| r.date >= first_day && r.date <= today);
+            let acct_today_raw = compile_totals_from_turns(&acct_turns, |r| r.date == today);
+            account_slices.push(cache::CompiledAccountSlice {
+                account_id: acct_id.to_string(),
+                days: acct_days,
+                range_totals: acct_range,
+                today_totals: acct_today_raw.has_session.then_some(acct_today_raw),
+                account_weekly: acct_weekly,
+            });
+        }
+    }
+
+    cache::CompiledAgyRoot {
+        root_id: meta.root_id.clone(),
+        member_stamps: meta.member_stamps.clone(),
+        lineage_sig: meta.lineage_sig,
+        max_timestamp_ms,
+        min_ledger_last_seen_ms,
+        single_account_id,
+        unpriced_models,
+        days,
+        range_totals,
+        today_totals,
+        today_session,
+        codex_top_weekly,
+        platform_weekly,
+        account_weekly,
+        account_slices,
+    }
+}
+
+fn compute_weekly_since_reset(
+    rows: &[RequestRow],
+    weekly_reset_at_ms: Option<i64>,
+    generated_at_ms: i64,
+) -> Option<ActivityRangeSummary> {
+    compute_weekly_since_reset_with_compiled(rows, &[], |_| None, weekly_reset_at_ms, generated_at_ms)
+}
+
+fn summarize_turns(
+    turns: &[TurnRow],
+    today: NaiveDate,
+    first_day: NaiveDate,
+    day_count: usize,
+) -> Result<(ActivityTotals, ActivityTotals, Vec<DailySummary>), String> {
+    summarize_turns_with_views(turns, &[], today, first_day, day_count)
+}
+
+fn summarize_turns_with_compiled<'a>(
+    turns: &'a [TurnRow],
+    compiled: &[&'a cache::CompiledAgyRoot],
+    today: NaiveDate,
+    first_day: NaiveDate,
+    day_count: usize,
+) -> Result<(ActivityTotals, ActivityTotals, Vec<DailySummary>), String> {
+    let views: Vec<CompiledView<'a>> = compiled
+        .iter()
+        .map(|root| CompiledView {
+            days: &root.days,
+            range_totals: &root.range_totals,
+            today_totals: root.today_totals.as_ref(),
+            weekly: None,
+        })
+        .collect();
+    summarize_turns_with_views(turns, &views, today, first_day, day_count)
+}
+
+fn summarize_turns_with_views<'a>(
+    turns: &'a [TurnRow],
+    views: &[CompiledView<'a>],
+    today: NaiveDate,
+    first_day: NaiveDate,
+    day_count: usize,
+) -> Result<(ActivityTotals, ActivityTotals, Vec<DailySummary>), String> {
+    let mut daily: BTreeMap<NaiveDate, DailyAccumulator<'a>> = BTreeMap::new();
+    for view in views {
+        for day in view.days {
+            let entry = daily.entry(day.date).or_default();
+            entry.tokens.add_assign(&day.tokens);
+            entry.cost = add_cost(entry.cost, day.cost_usd);
+            entry
+                .token_costs
+                .add_agg(day.saw_request, day.token_costs_complete.as_ref());
+            entry.generated_tokens += day.generated_tokens as f64;
+            entry.model_duration_ms += day.model_duration_ms as f64;
+            entry.first_token_total_ms += day.first_token_total_ms;
+            entry.first_token_sample_count = entry
+                .first_token_sample_count
+                .saturating_add(day.first_token_sample_count);
+            entry.extra_turn_count = entry.extra_turn_count.saturating_add(day.turn_count);
+            if day.turn_count > 0 {
+                entry.extra_session_count = entry.extra_session_count.saturating_add(1);
+            }
+            for m in &day.models {
+                let model = entry
+                    .models
+                    .entry(("antigravity", m.provider.as_str(), m.model.as_str()))
+                    .or_default();
+                model.tokens.add_assign(&m.tokens);
+                model.cost = add_cost(model.cost, m.cost_usd);
+                model.extra_turn_count = model.extra_turn_count.saturating_add(m.turn_count);
+                if m.turn_count > 0 {
+                    model.extra_session_count = model.extra_session_count.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    for (turn_idx, turn) in turns.iter().enumerate() {
+        for request in &turn.contributions {
+            let entry = daily.entry(request.date).or_default();
+            entry.tokens.add_assign(&request.tokens);
+            entry.cost = add_cost(entry.cost, request.cost);
+            entry.token_costs.add(request.token_costs.as_ref());
+            if let Some(metrics) = request.generation_metrics.measured() {
+                entry.generated_tokens += metrics.generated_tokens as f64;
+                entry.model_duration_ms += metrics.duration_ms as f64;
+            }
+            entry.turn_indices.insert(turn_idx);
+            entry
+                .session_ids
+                .insert((request.source.as_str(), request.session_id.as_str()));
+
+            let model = entry
+                .models
+                .entry((
+                    request.source.as_str(),
+                    request.provider.as_str(),
+                    request.model.as_str(),
+                ))
+                .or_default();
+            model.tokens.add_assign(&request.tokens);
+            model.cost = add_cost(model.cost, request.cost);
+            model.turn_indices.insert(turn_idx);
+            model
+                .session_ids
+                .insert((request.source.as_str(), request.session_id.as_str()));
+        }
+        if let Some(time_to_first_token_ms) = turn
+            .anchor
+            .time_to_first_token_ms
+            .filter(|duration| *duration >= 0)
+        {
+            let entry = daily.entry(turn.anchor.date).or_default();
+            entry.first_token_total_ms += time_to_first_token_ms as f64;
+            entry.first_token_sample_count = entry.first_token_sample_count.saturating_add(1);
+        }
+    }
+
+    let mut today_acc = TotalsAccumulator::default();
+    let mut range_acc = TotalsAccumulator::default();
+    for view in views {
+        if let Some(today_agg) = view.today_totals {
+            today_acc.add_compiled(today_agg);
+        }
+        range_acc.add_compiled(view.range_totals);
+    }
+    today_acc.add_turns(turns, |request| request.date == today);
+    range_acc.add_turns(turns, |request| {
+        request.date >= first_day && request.date <= today
+    });
+    let today_totals = today_acc.finish();
+    let range_totals = range_acc.finish();
+
+    let mut days = Vec::with_capacity(day_count);
+    for offset in 0..day_count {
+        let date = first_day
+            .checked_add_days(Days::new(offset as u64))
+            .ok_or_else(|| "day range is too large".to_string())?;
+        let entry = daily.get(&date);
+        let mut models = entry
+            .map(|value| {
+                value
+                    .models
+                    .iter()
+                    .map(|(&(platform, provider, model), usage)| DailyModelSummary {
+                        platform: platform.to_string(),
+                        model: model.to_string(),
+                        provider: provider.to_string(),
+                        tokens: usage.tokens.clone(),
+                        cost_usd: usage.cost,
+                        request_count: usage
+                            .turn_indices
+                            .len()
+                            .saturating_add(usage.extra_turn_count),
+                        session_count: usage
+                            .session_ids
+                            .len()
+                            .saturating_add(usage.extra_session_count),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        models.sort_by(|left, right| {
+            right
+                .tokens
+                .total()
+                .cmp(&left.tokens.total())
+                .then_with(|| right.cost_usd.total_cmp(&left.cost_usd))
+                .then_with(|| left.provider.cmp(&right.provider))
+                .then_with(|| left.model.cmp(&right.model))
+        });
+        days.push(DailySummary {
+            date: usage::format_naive_date(date),
+            tokens: entry.map(|value| value.tokens.clone()).unwrap_or_default(),
+            cost_usd: entry.map(|value| value.cost).unwrap_or(0.0),
+            generation_metrics: entry.and_then(|value| {
+                GenerationMetrics {
+                    generated_tokens: value.generated_tokens as i64,
+                    duration_ms: value.model_duration_ms as i64,
+                }
+                .measured()
+            }),
+            average_generation_tokens_per_second: entry.and_then(|value| {
+                (value.generated_tokens > 0.0 && value.model_duration_ms > 0.0)
+                    .then_some(value.generated_tokens * 1_000.0 / value.model_duration_ms)
+            }),
+            average_time_to_first_token_ms: entry.and_then(|value| {
+                (value.first_token_sample_count > 0)
+                    .then_some(value.first_token_total_ms / value.first_token_sample_count as f64)
+            }),
+            first_token_sample_count: entry
+                .map(|value| value.first_token_sample_count)
+                .unwrap_or(0),
+            request_count: entry
+                .map(|value| {
+                    value
+                        .turn_indices
+                        .len()
+                        .saturating_add(value.extra_turn_count)
+                })
+                .unwrap_or(0),
+            session_count: entry
+                .map(|value| {
+                    value
+                        .session_ids
+                        .len()
+                        .saturating_add(value.extra_session_count)
+                })
+                .unwrap_or(0),
+            models,
+        });
+    }
+
+    Ok((today_totals, range_totals, days))
+}
+
+fn filter_rows_for_window(
+    rows: &[RequestRow],
+    first_day: NaiveDate,
+    weekly_reset_at_ms: Option<i64>,
+) -> Vec<RequestRow> {
+    rows.iter()
+        .filter(|row| {
+            row.date >= first_day || weekly_reset_at_ms.is_some_and(|s| row.timestamp >= s)
+        })
+        .cloned()
+        .collect()
+}
+
+fn build_empty_days(first_day: NaiveDate, day_count: usize) -> Result<Vec<DailySummary>, String> {
+    let mut days = Vec::with_capacity(day_count);
+    for offset in 0..day_count {
+        let date = first_day
+            .checked_add_days(Days::new(offset as u64))
+            .ok_or_else(|| "day range is too large".to_string())?;
+        days.push(DailySummary {
+            date: usage::format_naive_date(date),
+            tokens: TokenBreakdown::default(),
+            cost_usd: 0.0,
+            generation_metrics: None,
+            average_generation_tokens_per_second: None,
+            average_time_to_first_token_ms: None,
+            first_token_sample_count: 0,
+            request_count: 0,
+            session_count: 0,
+            models: Vec::new(),
+        });
+    }
+    Ok(days)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_snapshot_from_rows(
+    rows: Vec<RequestRow>,
+    today: NaiveDate,
+    first_day: NaiveDate,
+    generated_at_ms: i64,
+    timezone: String,
+    day_count: usize,
+    session_titles: &SessionTitleMap,
+    weekly_reset_at_ms: Option<i64>,
+    include_sessions: bool,
+    empty_days: &[DailySummary],
+) -> Result<ActivitySnapshot, String> {
+    if rows.is_empty() {
+        let weekly_since_reset = weekly_reset_at_ms
+            .filter(|started_at_ms| *started_at_ms <= generated_at_ms)
+            .map(|started_at_ms| ActivityRangeSummary {
+                started_at_ms,
+                totals: ActivityTotals::default(),
+            });
+        return Ok(ActivitySnapshot {
+            schema_version: SCHEMA_VERSION,
+            generated_at_ms,
+            timezone,
+            today: ActivityTotals::default(),
+            range_totals: Some(ActivityTotals::default()),
+            weekly_since_reset,
+            sessions: Vec::new(),
+            days: empty_days.to_vec(),
+            sources: Vec::new(),
+            memory_usage: None,
+            pricing_catalog: None,
+        });
+    }
+
+    let weekly_since_reset =
+        compute_weekly_since_reset(&rows, weekly_reset_at_ms, generated_at_ms);
+    let turns = aggregate_requests(rows, include_sessions);
+    let (today_totals, range_totals, days) =
+        summarize_turns(&turns, today, first_day, day_count)?;
+    let sessions = if include_sessions {
+        build_today_sessions(turns, today, session_titles)
+    } else {
+        Vec::new()
+    };
+
+    Ok(ActivitySnapshot {
+        schema_version: SCHEMA_VERSION,
+        generated_at_ms,
+        timezone,
+        today: today_totals,
+        range_totals: Some(range_totals),
+        weekly_since_reset,
+        sessions,
+        days,
+        sources: Vec::new(),
+        memory_usage: None,
+        pricing_catalog: None,
+    })
+}
+
+fn request_row_fast(
     message: UnifiedMessage,
-    antigravity_accounts: Option<&AntigravityAccountContext>,
+    account: Option<(String, String)>,
+    model_group_cache: &mut HashMap<String, String>,
+    model_effort_cache: &mut HashMap<String, Option<String>>,
 ) -> Option<RequestRow> {
-    let date = NaiveDate::parse_from_str(&message.date, "%Y-%m-%d").ok()?;
+    let date = usage::parse_ymd_fast(&message.date)?;
     let tokens = TokenBreakdown::from_unified(&message.tokens);
     let cost = valid_cost(message.cost);
     if tokens.total() == 0 && cost == 0.0 {
         return None;
     }
 
-    let (account_id, account_label) = antigravity_accounts
-        .and_then(|ctx| ctx.account_for_message(&message))
+    let (account_id, account_label) = account
         .map(|(id, label)| (Some(id), Some(label)))
         .unwrap_or((None, None));
-    let model = normalize_model_for_grouping(&message.model_id);
-    let reasoning_effort = message.reasoning_effort.as_deref()
+    let model = if let Some(cached) = model_group_cache.get(&message.model_id) {
+        cached.clone()
+    } else {
+        let grouped = normalize_model_for_grouping(&message.model_id);
+        model_group_cache.insert(message.model_id.clone(), grouped.clone());
+        grouped
+    };
+    let reasoning_effort = message
+        .reasoning_effort
+        .as_deref()
         .and_then(usage::normalize_reasoning_effort)
-        .or_else(|| usage::reasoning_effort_from_model(&message.model_id));
+        .or_else(|| {
+            if let Some(cached) = model_effort_cache.get(&message.model_id) {
+                cached.clone()
+            } else {
+                let parsed = usage::reasoning_effort_from_model(&message.model_id);
+                model_effort_cache.insert(message.model_id.clone(), parsed.clone());
+                parsed
+            }
+        });
     let physical_session_id = physical_session_id(&message);
     // Codex and Claude can continue a user session in another transcript.
     // Their parsers determine subagent status from explicit lineage.
@@ -1635,17 +3506,18 @@ fn request_row(
     } else {
         Some(0)
     };
-    // Read the occupancy fields before the struct literal moves `message`.
     let prompt_tokens = message.resolved_prompt_tokens();
     let context_window = message.context_window.filter(|window| *window > 0);
     let system_tokens = message.system_tokens.filter(|tokens| *tokens >= 0);
-    let session_context = message.session_context.clone();
+    let session_context = message.session_context;
 
-    let generation_metrics = model_duration_ms.filter(|duration| *duration > 0)
+    let generation_metrics = model_duration_ms
+        .filter(|duration| *duration > 0)
         .map(|duration_ms| GenerationMetrics {
             generated_tokens: tokens.output.max(0).saturating_add(tokens.reasoning.max(0)),
             duration_ms,
-        }).unwrap_or_default();
+        })
+        .unwrap_or_default();
     Some(RequestRow {
         date,
         timestamp: message.timestamp,
@@ -1703,7 +3575,7 @@ fn physical_session_id(message: &UnifiedMessage) -> String {
         .to_string()
 }
 
-fn aggregate_requests(mut rows: Vec<RequestRow>) -> Vec<TurnRow> {
+fn aggregate_requests(mut rows: Vec<RequestRow>, build_turn_ids: bool) -> Vec<TurnRow> {
     rows.sort_by(|left, right| {
         left.source
             .cmp(&right.source)
@@ -1722,21 +3594,25 @@ fn aggregate_requests(mut rows: Vec<RequestRow>) -> Vec<TurnRow> {
             .then_with(|| left.date.cmp(&right.date))
     });
 
-    let mut turns = Vec::with_capacity(rows.len());
-    let mut active_request: HashMap<RequestKey, (usize, usize)> = HashMap::new();
+    let mut turns: Vec<TurnRow> = Vec::with_capacity(rows.len() / 4 + 16);
+    // Active (turn_index, contribution_index) entries within the current
+    // `(source, session_id)` group. Typically 1-3 items; matching by borrowed
+    // field comparisons avoids cloning 9 strings per row.
+    let mut active_entries: Vec<(usize, usize)> = Vec::with_capacity(8);
     let mut current_group: Option<(String, String)> = None;
     let mut current_root_turn = None;
     let mut turn_occurrences: HashMap<String, usize> = HashMap::new();
 
     for row in rows {
-        let group = (row.source.clone(), row.session_id.clone());
-        if current_group.as_ref() != Some(&group) {
-            current_group = Some(group);
+        let same_group = current_group
+            .as_ref()
+            .is_some_and(|(s, id)| s == &row.source && id == &row.session_id);
+        if !same_group {
+            current_group = Some((row.source.clone(), row.session_id.clone()));
             current_root_turn = None;
-            active_request.clear();
+            active_entries.clear();
         }
 
-        let key = row.key();
         let starts_request = row.prompt_preview.is_some() || row.is_turn_start;
         let starts_root_turn = !row.is_subagent && starts_request;
 
@@ -1745,22 +3621,28 @@ fn aggregate_requests(mut rows: Vec<RequestRow>) -> Vec<TurnRow> {
             // streams using a different model. Existing child requests stay
             // attached to the turn in which they started even if their final
             // token event lands after this boundary.
-            active_request.retain(|_, (turn_index, contribution_index)| {
-                turns
-                    .get(*turn_index)
-                    .and_then(|turn: &TurnRow| turn.contributions.get(*contribution_index))
-                    .is_some_and(|request| request.is_subagent)
+            active_entries.retain(|&(turn_index, contribution_index)| {
+                turns[turn_index].contributions[contribution_index].is_subagent
             });
 
-            let turn_index = push_turn(&mut turns, &mut turn_occurrences, row.clone());
+            let turn_index = push_turn(
+                &mut turns,
+                &mut turn_occurrences,
+                row.clone(),
+                build_turn_ids,
+            );
             turns[turn_index].contributions.push(row);
-            active_request.insert(key, (turn_index, 0));
+            upsert_active_entry(&mut active_entries, &turns, turn_index, 0);
             current_root_turn = Some(turn_index);
             continue;
         }
 
         if !starts_request {
-            if let Some((turn_index, contribution_index)) = active_request.get(&key).copied() {
+            if let Some((turn_index, contribution_index)) = active_entries
+                .iter()
+                .copied()
+                .find(|&(t, c)| turns[t].contributions[c].same_request_key(&row))
+            {
                 merge_request(
                     &mut turns[turn_index].contributions[contribution_index],
                     row,
@@ -1770,7 +3652,12 @@ fn aggregate_requests(mut rows: Vec<RequestRow>) -> Vec<TurnRow> {
         }
 
         let turn_index = current_root_turn.unwrap_or_else(|| {
-            let index = push_turn(&mut turns, &mut turn_occurrences, row.clone());
+            let index = push_turn(
+                &mut turns,
+                &mut turn_occurrences,
+                row.clone(),
+                build_turn_ids,
+            );
             if !row.is_subagent {
                 current_root_turn = Some(index);
             }
@@ -1778,21 +3665,44 @@ fn aggregate_requests(mut rows: Vec<RequestRow>) -> Vec<TurnRow> {
         });
         let contribution_index = turns[turn_index].contributions.len();
         turns[turn_index].contributions.push(row);
-        active_request.insert(key, (turn_index, contribution_index));
+        upsert_active_entry(&mut active_entries, &turns, turn_index, contribution_index);
     }
 
     turns
+}
+
+fn upsert_active_entry(
+    active_entries: &mut Vec<(usize, usize)>,
+    turns: &[TurnRow],
+    turn_index: usize,
+    contribution_index: usize,
+) {
+    let target = &turns[turn_index].contributions[contribution_index];
+    if let Some(slot) = active_entries
+        .iter_mut()
+        .find(|&&mut (t, c)| turns[t].contributions[c].same_request_key(target))
+    {
+        *slot = (turn_index, contribution_index);
+    } else {
+        active_entries.push((turn_index, contribution_index));
+    }
 }
 
 fn push_turn(
     turns: &mut Vec<TurnRow>,
     occurrences: &mut HashMap<String, usize>,
     anchor: RequestRow,
+    build_turn_id: bool,
 ) -> usize {
-    let base_id = turn_base_id(&anchor);
-    let occurrence = occurrences.entry(base_id.clone()).or_default();
-    let id = format!("{base_id}|{occurrence}");
-    *occurrence = occurrence.saturating_add(1);
+    let id = if build_turn_id {
+        let base_id = turn_base_id(&anchor);
+        let occurrence = occurrences.entry(base_id.clone()).or_default();
+        let id = format!("{base_id}|{occurrence}");
+        *occurrence = occurrence.saturating_add(1);
+        id
+    } else {
+        String::new()
+    };
     let index = turns.len();
     turns.push(TurnRow {
         id,
@@ -1918,107 +3828,12 @@ fn build_today_sessions(
 
     let mut sessions = Vec::with_capacity(grouped.len());
     for ((platform, session_id), session_turns) in grouped {
-        let rows = session_turns
-            .iter()
-            .flat_map(|turn| turn.contributions.iter())
-            .collect::<Vec<_>>();
-
-        let workspace_label = rows
-            .iter()
-            .filter(|row| !row.is_subagent)
-            .find_map(|row| row.workspace_label.clone())
-            .or_else(|| rows.iter().find_map(|row| row.workspace_label.clone()));
-        let workspace_path = rows
-            .iter()
-            .filter(|row| !row.is_subagent)
-            .find_map(|row| row.workspace_path.clone())
-            .or_else(|| rows.iter().find_map(|row| row.workspace_path.clone()));
-        let started_at_ms = rows
-            .iter()
-            .map(|row| row.started_at_ms())
-            .min()
-            .unwrap_or(0);
-        let ended_at_ms = rows
-            .iter()
-            .map(|row| row.request_end_timestamp)
-            .max()
-            .unwrap_or(0);
-        let mut tokens = TokenBreakdown::default();
-        let mut cost_usd = 0.0;
-        let mut models = BTreeSet::new();
-        let mut session_account: Option<(String, Option<String>)> = None;
-        for row in &rows {
-            tokens.add_assign(&row.tokens);
-            cost_usd = add_cost(cost_usd, row.cost);
-            models.insert(row.model.clone());
-            if let Some(acct_id) = row.account_id.as_deref() {
-                match &session_account {
-                    None => {
-                        session_account = Some((acct_id.to_string(), row.account_label.clone()));
-                    }
-                    Some((existing_id, _)) if existing_id != acct_id => {
-                        session_account =
-                            Some(("mixed".to_string(), Some("多账号".to_string())));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let (session_account_id, session_account_label) = match session_account {
-            Some((acct_id, acct_label)) if acct_id == "mixed" => {
-                (Some(acct_id), Some(acct_label.unwrap_or_else(|| "多账号".to_string())))
-            }
-            Some((acct_id, acct_label)) => (Some(acct_id), acct_label),
-            None => (None, None),
-        };
-
-        let mut occurrences: HashMap<String, usize> = HashMap::new();
-        // The session's own context is the last main-thread request's: a
-        // subagent has its own separate context, so it never speaks for the
-        // session. `rows` is unordered, so pick by end timestamp. Computed
-        // before `session_turns` is consumed below.
-        //
-        // An agent that publishes its own session meter (Grok Build) wins over
-        // the per-request reading, because its per-turn usage cannot be read as
-        // a prompt size.
-        let context = rows
-            .iter()
-            .filter(|row| !row.is_subagent)
-            .max_by_key(|row| row.request_end_timestamp)
-            .and_then(|row| {
-                row.session_context
-                    .clone()
-                    .or_else(|| occupancy_for(row))
-            });
-        let mut request_summaries = session_turns
-            .into_iter()
-            .map(|turn| turn_summary(turn, &mut occurrences))
-            .collect::<Vec<_>>();
-        request_summaries.sort_by(|left, right| {
-            right
-                .ended_at_ms
-                .cmp(&left.ended_at_ms)
-                .then_with(|| right.started_at_ms.cmp(&left.started_at_ms))
-        });
-
-        sessions.push(SessionSummary {
-            title: session_titles
-                .get(&(platform.clone(), session_id.clone()))
-                .cloned(),
-            id: session_id,
+        sessions.push(build_single_today_session(
             platform,
-            workspace_path,
-            workspace_label,
-            started_at_ms,
-            ended_at_ms,
-            tokens,
-            cost_usd,
-            models: models.into_iter().collect(),
-            requests: request_summaries,
-            account_id: session_account_id,
-            account_label: session_account_label,
-            context,
-        });
+            session_id,
+            session_turns,
+            session_titles,
+        ));
     }
 
     sessions.sort_by(|left, right| {
@@ -2029,6 +3844,103 @@ fn build_today_sessions(
             .then_with(|| left.id.cmp(&right.id))
     });
     sessions
+}
+
+fn build_single_today_session(
+    platform: String,
+    session_id: String,
+    session_turns: Vec<TurnRow>,
+    session_titles: &SessionTitleMap,
+) -> SessionSummary {
+    let rows = session_turns
+        .iter()
+        .flat_map(|turn| turn.contributions.iter())
+        .collect::<Vec<_>>();
+
+    let workspace_label = rows
+        .iter()
+        .filter(|row| !row.is_subagent)
+        .find_map(|row| row.workspace_label.clone())
+        .or_else(|| rows.iter().find_map(|row| row.workspace_label.clone()));
+    let workspace_path = rows
+        .iter()
+        .filter(|row| !row.is_subagent)
+        .find_map(|row| row.workspace_path.clone())
+        .or_else(|| rows.iter().find_map(|row| row.workspace_path.clone()));
+    let started_at_ms = rows
+        .iter()
+        .map(|row| row.started_at_ms())
+        .min()
+        .unwrap_or(0);
+    let ended_at_ms = rows
+        .iter()
+        .map(|row| row.request_end_timestamp)
+        .max()
+        .unwrap_or(0);
+    let mut tokens = TokenBreakdown::default();
+    let mut cost_usd = 0.0;
+    let mut models = BTreeSet::new();
+    let mut session_account: Option<(String, Option<String>)> = None;
+    for row in &rows {
+        tokens.add_assign(&row.tokens);
+        cost_usd = add_cost(cost_usd, row.cost);
+        models.insert(row.model.clone());
+        if let Some(acct_id) = row.account_id.as_deref() {
+            match &session_account {
+                None => {
+                    session_account = Some((acct_id.to_string(), row.account_label.clone()));
+                }
+                Some((existing_id, _)) if existing_id != acct_id => {
+                    session_account = Some(("mixed".to_string(), Some("多账号".to_string())));
+                }
+                _ => {}
+            }
+        }
+    }
+    let (session_account_id, session_account_label) = match session_account {
+        Some((acct_id, acct_label)) if acct_id == "mixed" => (
+            Some(acct_id),
+            Some(acct_label.unwrap_or_else(|| "多账号".to_string())),
+        ),
+        Some((acct_id, acct_label)) => (Some(acct_id), acct_label),
+        None => (None, None),
+    };
+
+    let mut occurrences: HashMap<String, usize> = HashMap::new();
+    let context = rows
+        .iter()
+        .filter(|row| !row.is_subagent)
+        .max_by_key(|row| row.request_end_timestamp)
+        .and_then(|row| row.session_context.clone().or_else(|| occupancy_for(row)));
+    let mut request_summaries = session_turns
+        .into_iter()
+        .map(|turn| turn_summary(turn, &mut occurrences))
+        .collect::<Vec<_>>();
+    request_summaries.sort_by(|left, right| {
+        right
+            .ended_at_ms
+            .cmp(&left.ended_at_ms)
+            .then_with(|| right.started_at_ms.cmp(&left.started_at_ms))
+    });
+
+    SessionSummary {
+        title: session_titles
+            .get(&(platform.clone(), session_id.clone()))
+            .cloned(),
+        id: session_id,
+        platform,
+        workspace_path,
+        workspace_label,
+        started_at_ms,
+        ended_at_ms,
+        tokens,
+        cost_usd,
+        models: models.into_iter().collect(),
+        requests: request_summaries,
+        account_id: session_account_id,
+        account_label: session_account_label,
+        context,
+    }
 }
 
 fn turn_summary(turn: TurnRow, occurrences: &mut HashMap<String, usize>) -> RequestSummary {

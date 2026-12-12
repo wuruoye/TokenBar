@@ -12,6 +12,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
+use crate::cache::{CachedOpenCodeDb, SqliteStamp};
 use crate::usage::{
     content_preview_from_str, normalize_reasoning_effort, CostSource, TokenBreakdown, UnifiedMessage,
 };
@@ -30,12 +31,58 @@ pub struct LocalParseOptions {
 pub fn parse_local_opencode_messages(
     options: LocalParseOptions,
 ) -> Result<Vec<UnifiedMessage>, String> {
-    let path = database_path(&options)?;
-    if !path.is_file() {
-        return Ok(Vec::new());
-    }
+    let mut ephemeral = None;
+    let (messages, _, _) = parse_local_opencode_cached(&options, &mut ephemeral, false)?;
+    Ok(messages)
+}
+
+pub(crate) fn parse_local_opencode_cached(
+    options: &LocalParseOptions,
+    cache: &mut Option<CachedOpenCodeDb>,
+    include_titles: bool,
+) -> Result<(Vec<UnifiedMessage>, SessionTitleMap, bool), String> {
+    let path = database_path(options)?;
+    let Some(stamp) = SqliteStamp::from_path(&path) else {
+        return Ok((Vec::new(), HashMap::new(), false));
+    };
     let path_text = path.to_string_lossy().into_owned();
-    let conn = open_readonly(&path)?;
+    let mut dirty = false;
+    let hit = cache
+        .as_ref()
+        .is_some_and(|cached| cached.path == path_text && cached.stamp == stamp);
+    if !hit {
+        let conn = open_readonly(&path)?;
+        let raw_messages = read_opencode_messages(&conn, &path_text)?;
+        let raw_titles = read_opencode_titles(&conn);
+        *cache = Some(CachedOpenCodeDb {
+            path: path_text,
+            stamp,
+            messages: raw_messages,
+            titles: raw_titles,
+        });
+        dirty = true;
+    }
+
+    let Some(cached) = cache.as_ref() else {
+        return Ok((Vec::new(), HashMap::new(), dirty));
+    };
+    let mut messages = cached.messages.clone();
+    for message in &mut messages {
+        message.refresh_derived_fields();
+    }
+    let titles = if include_titles {
+        cached
+            .titles
+            .iter()
+            .map(|(id, title)| ((PLATFORM.to_string(), id.clone()), title.clone()))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    Ok((messages, titles, dirty))
+}
+
+fn read_opencode_messages(conn: &Connection, path_text: &str) -> Result<Vec<UnifiedMessage>, String> {
     let mut stmt = conn
         .prepare(
             "SELECT id, session_id, time_created, data
@@ -118,7 +165,7 @@ pub fn parse_local_opencode_messages(
             timestamp_ms,
             tokens,
             cost,
-            Some(path_text.clone()),
+            Some(path_text.to_string()),
         );
         message.reasoning_effort = reasoning_effort;
         message.cost_source = cost_source;
@@ -128,6 +175,29 @@ pub fn parse_local_opencode_messages(
         messages.push(message);
     }
     Ok(messages)
+}
+
+fn read_opencode_titles(conn: &Connection) -> Vec<(String, String)> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, title
+         FROM session_v2
+         WHERE parent_id IS NULL AND title IS NOT NULL AND trim(title) != ''",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }) else {
+        return Vec::new();
+    };
+    let mut titles = Vec::new();
+    for row in rows.flatten() {
+        let title = row.1.trim();
+        if !title.is_empty() {
+            titles.push((row.0, title.to_string()));
+        }
+    }
+    titles
 }
 
 pub fn load_opencode_session_titles(options: &LocalParseOptions) -> SessionTitleMap {
@@ -140,29 +210,10 @@ pub fn load_opencode_session_titles(options: &LocalParseOptions) -> SessionTitle
     let Ok(conn) = open_readonly(&path) else {
         return HashMap::new();
     };
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT id, title
-         FROM session_v2
-         WHERE parent_id IS NULL AND title IS NOT NULL AND trim(title) != ''",
-    ) else {
-        return HashMap::new();
-    };
-    let Ok(rows) = stmt.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    }) else {
-        return HashMap::new();
-    };
-    let mut titles = HashMap::new();
-    for row in rows.flatten() {
-        let title = row.1.trim();
-        if !title.is_empty() {
-            titles.insert(
-                (PLATFORM.to_string(), row.0),
-                title.to_string(),
-            );
-        }
-    }
-    titles
+    read_opencode_titles(&conn)
+        .into_iter()
+        .map(|(id, title)| ((PLATFORM.to_string(), id), title))
+        .collect()
 }
 
 pub fn extract_request_detail(

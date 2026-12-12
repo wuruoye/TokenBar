@@ -16,10 +16,10 @@ use serde::Serialize;
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{
     menu::{Menu, MenuItem},
@@ -32,7 +32,8 @@ use tauri_plugin_opener::OpenerExt;
 use tokenbar_helper::{
     desktop_tasks::{DesktopCacheExpiryAlert, DesktopTaskMonitor, DesktopTaskSnapshot},
     workbench::{WorkbenchDocument, WorkbenchIndex},
-    ActivitySnapshot, RequestDetail, RequestSummary,
+    ActivitySnapshot, PlatformRoots, RequestDetail, RequestSummary, SnapshotEngine, SnapshotRequest,
+    StatisticsTimeZone,
 };
 use tokio::sync::{Mutex, Notify};
 
@@ -58,6 +59,19 @@ struct DashboardPayload {
     antigravity_accounts: Vec<quota::AccountQuotaEntry>,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WindowPrefs {
+    theme: String,
+    companion_mode: String,
+}
+
+const TASK_REFRESH_DEBOUNCE_MS: u64 = 2_000;
+const TASK_REFRESH_COOLDOWN_MS: i64 = 10_000;
+const TASK_REFRESH_IDLE: u8 = 0;
+const TASK_REFRESH_SCHEDULED: u8 = 1;
+const TASK_REFRESH_PENDING: u8 = 2;
+
 pub(crate) struct AppState {
     dashboard: Mutex<Dashboard>,
     antigravity_accounts: Mutex<Vec<quota::AccountQuotaEntry>>,
@@ -67,13 +81,21 @@ pub(crate) struct AppState {
     pinned: AtomicBool,
     companion_flyout_open: AtomicBool,
     companion_taskbar_mode: AtomicBool,
+    show_companion: AtomicBool,
+    show_antigravity: AtomicBool,
     companion_toast_seq: AtomicU64,
-    task_refresh_scheduled: AtomicBool,
+    task_refresh_state: AtomicU8,
+    last_task_refresh_ms: AtomicI64,
+    dashboard_version: AtomicU64,
+    main_published_version: AtomicU64,
+    last_tray_tooltip: std::sync::Mutex<String>,
+    last_window_prefs: std::sync::Mutex<(String, String)>,
     exiting: AtomicBool,
     panel_creation: Mutex<()>,
     pub(crate) taskbar: taskbar::Controller,
     panel_platform: std::sync::Mutex<String>,
     task_monitor: std::sync::Mutex<DesktopTaskMonitor>,
+    snapshot_engine: Arc<SnapshotEngine>,
     dir: PathBuf,
     helper: PathBuf,
 }
@@ -85,48 +107,151 @@ fn show(app: &tauri::AppHandle) {
     let handle = app.clone();
     lifecycle::with_panel(app, move |window| show_panel(&handle, &window));
 }
+fn hide_main_panel(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    let _ = app.emit_to("main", "panel-visibility", false);
+    let _ = window.hide();
+}
+fn push_dashboard_to_main_if_stale(app: &tauri::AppHandle) {
+    let state = state(app);
+    let current_version = state.dashboard_version.load(Ordering::Acquire);
+    if state.main_published_version.load(Ordering::Acquire) >= current_version {
+        return;
+    }
+    if let (Ok(dashboard), Ok(accounts)) = (
+        state.dashboard.try_lock(),
+        state.antigravity_accounts.try_lock(),
+    ) {
+        let payload = DashboardPayload {
+            dashboard: dashboard.clone(),
+            antigravity_accounts: accounts.clone(),
+        };
+        drop(accounts);
+        drop(dashboard);
+        let _ = app.emit_to("main", "dashboard-updated", payload);
+        state
+            .main_published_version
+            .store(current_version, Ordering::Release);
+        return;
+    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let s = crate::state(&handle);
+        let version = s.dashboard_version.load(Ordering::Acquire);
+        let dashboard = s.dashboard.lock().await.clone();
+        let antigravity_accounts = s.antigravity_accounts.lock().await.clone();
+        let _ = handle.emit_to(
+            "main",
+            "dashboard-updated",
+            DashboardPayload {
+                dashboard,
+                antigravity_accounts,
+            },
+        );
+        s.main_published_version.store(version, Ordering::Release);
+    });
+}
 fn show_panel(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    let _ = app.emit_to("main", "panel-visibility", true);
     let shown = window.show().is_ok();
     let _ = window.set_focus();
+    push_dashboard_to_main_if_stale(app);
     diagnostics::record("panel-opened", serde_json::json!({"shown":shown}));
-    let _ = app.emit("panel-opened", ());
+    let _ = app.emit_to("main", "panel-opened", ());
     tauri::async_runtime::spawn(refresh(app.clone(), quota::RefreshTrigger::PanelOpened));
 }
-async fn publish(app: &tauri::AppHandle, state: &AppState) {
-    let dashboard = state.dashboard.lock().await.clone();
-    let antigravity_accounts = state.antigravity_accounts.lock().await.clone();
-    state.taskbar.update(&dashboard);
-    if let Some(tray) = app.tray_by_id("tokenbar") {
-        let mut lines = vec!["TokenBar".to_string()];
-        if let Some(snapshot) = &dashboard.snapshot {
-            for source in &snapshot.sources {
-                if !dashboard.settings.is_platform_enabled(&source.platform) {
-                    continue;
-                }
-                let total = sync::displayed_today(&dashboard, &source.platform).unwrap_or(0);
-                lines.push(format!(
-                    "{}: 今日 {:.2}M tokens",
-                    source.platform,
-                    total as f64 / 1_000_000.0
-                ));
+fn build_tray_tooltip(dashboard: &Dashboard) -> String {
+    let mut lines = vec!["TokenBar".to_string()];
+    if let Some(snapshot) = &dashboard.snapshot {
+        for source in &snapshot.sources {
+            if !dashboard.settings.is_platform_enabled(&source.platform) {
+                continue;
             }
+            let total = sync::displayed_today(dashboard, &source.platform).unwrap_or(0);
+            lines.push(format!(
+                "{}: 今日 {:.2}M tokens",
+                source.platform,
+                total as f64 / 1_000_000.0
+            ));
         }
-        let _ = tray.set_tooltip(Some(lines.join("\n")));
     }
-    let _ = app.emit(
-        "dashboard-updated",
-        DashboardPayload {
-            dashboard,
-            antigravity_accounts,
-        },
-    );
+    lines.join("\n")
+}
+async fn publish(app: &tauri::AppHandle, state: &AppState) {
+    let version = state.dashboard_version.fetch_add(1, Ordering::AcqRel) + 1;
+    let main_visible = app
+        .get_webview_window("main")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+    let (tooltip, theme, companion_mode, main_dashboard) = {
+        let dashboard = state.dashboard.lock().await;
+        state.taskbar.update(&dashboard);
+        let tooltip = build_tray_tooltip(&dashboard);
+        let theme = dashboard.settings.theme.clone();
+        let companion_mode = dashboard.settings.companion_mode.clone();
+        let main_dashboard = main_visible.then(|| dashboard.clone());
+        (tooltip, theme, companion_mode, main_dashboard)
+    };
+    if let Some(tray) = app.tray_by_id("tokenbar") {
+        let changed = {
+            let mut last = state
+                .last_tray_tooltip
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *last == tooltip {
+                false
+            } else {
+                *last = tooltip.clone();
+                true
+            }
+        };
+        if changed {
+            let _ = tray.set_tooltip(Some(tooltip));
+        }
+    }
+    let prefs_changed = {
+        let mut last = state
+            .last_window_prefs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if last.0 == theme && last.1 == companion_mode {
+            false
+        } else {
+            *last = (theme.clone(), companion_mode.clone());
+            true
+        }
+    };
+    if prefs_changed {
+        let prefs = serde_json::json!({
+            "settings": {
+                "theme": theme,
+                "companionMode": companion_mode,
+            }
+        });
+        let _ = app.emit_to("companion", "dashboard-updated", &prefs);
+        let _ = app.emit_to("workbench", "dashboard-updated", &prefs);
+    }
+    if let Some(dashboard) = main_dashboard {
+        let antigravity_accounts = state.antigravity_accounts.lock().await.clone();
+        let _ = app.emit_to(
+            "main",
+            "dashboard-updated",
+            DashboardPayload {
+                dashboard,
+                antigravity_accounts,
+            },
+        );
+        state
+            .main_published_version
+            .store(version, Ordering::Release);
+    }
 }
 
 fn close_taskbar_flyout(app: &tauri::AppHandle) {
     let state = state(app);
     state.companion_toast_seq.fetch_add(1, Ordering::AcqRel);
     state.companion_flyout_open.store(false, Ordering::Release);
-    let _ = app.emit(
+    let _ = app.emit_to(
+        "companion",
         "companion-flyout-state",
         serde_json::json!({"open": false, "mode": "taskbar"}),
     );
@@ -144,7 +269,7 @@ pub(crate) fn toggle_taskbar_companion(app: &tauri::AppHandle, anchor: taskbar::
         if !state.pinned.load(Ordering::Relaxed) {
             if let Some(main_win) = handle.get_webview_window("main") {
                 if main_win.is_visible().unwrap_or(false) {
-                    let _ = main_win.hide();
+                    hide_main_panel(&handle, &main_win);
                 }
             }
         }
@@ -203,7 +328,8 @@ pub(crate) fn toggle_taskbar_companion(app: &tauri::AppHandle, anchor: taskbar::
             serde_json::json!({"open": next_open, "source": "taskbar"}),
         );
         if !next_open {
-            let _ = handle.emit(
+            let _ = handle.emit_to(
+                "companion",
                 "companion-flyout-state",
                 serde_json::json!({"open": false, "mode": "taskbar"}),
             );
@@ -219,7 +345,8 @@ pub(crate) fn toggle_taskbar_companion(app: &tauri::AppHandle, anchor: taskbar::
         let _ = window.set_ignore_cursor_events(false);
         let live_anchor = state.taskbar.tasks_anchor_rect().unwrap_or(anchor);
         let _ = companion::position_companion_at_taskbar(&handle, &window, Some(live_anchor));
-        let _ = handle.emit(
+        let _ = handle.emit_to(
+            "companion",
             "companion-flyout-state",
             serde_json::json!({"open": true, "mode": "taskbar"}),
         );
@@ -231,7 +358,8 @@ pub(crate) fn toggle_taskbar_companion(app: &tauri::AppHandle, anchor: taskbar::
                 .companion_flyout_open
                 .load(Ordering::Acquire)
             {
-                let _ = handle.emit(
+                let _ = handle.emit_to(
+                    "companion",
                     "companion-flyout-state",
                     serde_json::json!({"open": true, "mode": "taskbar"}),
                 );
@@ -262,7 +390,7 @@ pub(crate) fn handle_taskbar_platform_click(
             if !state.pinned.load(Ordering::Relaxed) {
                 if let Some(main_win) = handle.get_webview_window("main") {
                     if main_win.is_visible().unwrap_or(false) {
-                        let _ = main_win.hide();
+                        hide_main_panel(&handle, &main_win);
                     }
                 }
             }
@@ -295,7 +423,7 @@ fn toggle_existing_panel(app: &tauri::AppHandle, window: &tauri::WebviewWindow, 
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if taskbar::hides_on_click(window.is_visible().unwrap_or(false), &active, platform) {
-        let _ = window.hide();
+        hide_main_panel(app, window);
         return;
     }
     *active = platform.to_string();
@@ -319,7 +447,7 @@ fn toggle_existing_panel(app: &tauri::AppHandle, window: &tauri::WebviewWindow, 
             let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
         }
     }
-    let _ = app.emit("open-platform", platform);
+    let _ = app.emit_to("main", "open-platform", platform);
     show_panel(app, window);
 }
 
@@ -418,29 +546,45 @@ async fn local_activity(
     settings: &settings::Settings,
     resets: &[(&str, i64)],
 ) -> Result<ActivitySnapshot, String> {
-    let mut command = process::command(&state.helper, settings);
-    command.args(["--days", "30", "--statistics-timezone", "utc"]);
+    let mut request = SnapshotRequest {
+        days: 30,
+        platform_roots: PlatformRoots {
+            codex_home: Some(settings.root("codex")),
+            claude_home: Some(settings.root("claude")),
+            grok_home: Some(settings.root("grok")),
+            antigravity_home: Some(settings.root("antigravity")),
+        },
+        statistics_time_zone: StatisticsTimeZone::Utc,
+        antigravity_profiles: Some(state.dir.join(quota::ANTIGRAVITY_PROFILES_FILE)),
+        antigravity_ledger: Some(state.dir.join("antigravity-message-ledger.json")),
+        memory_database: {
+            let database = state.dir.join("memory-telemetry.sqlite");
+            database.is_file().then_some(database)
+        },
+        ..Default::default()
+    };
     for &(flag, reset) in resets {
-        command.arg(flag).arg(reset.to_string());
-    }
-    command
-        .arg("--antigravity-profiles")
-        .arg(state.dir.join(quota::ANTIGRAVITY_PROFILES_FILE))
-        .arg("--antigravity-ledger")
-        .arg(state.dir.join("antigravity-message-ledger.json"));
-    let database = state.dir.join("memory-telemetry.sqlite");
-    if database.is_file() {
-        command.arg("--memory-database").arg(database);
-    }
-    process::capture(command, 120).await.and_then(|bytes| {
-        let snapshot: ActivitySnapshot =
-            serde_json::from_slice(&bytes).map_err(|_| "统计数据格式无效。")?;
-        if snapshot.schema_version != tokenbar_helper::SCHEMA_VERSION || snapshot.timezone != "UTC"
-        {
-            return Err("Helper 版本或统计时区不匹配。".into());
+        match flag {
+            "--weekly-reset-ms" => request.weekly_reset_ms = Some(reset),
+            "--claude-weekly-reset-ms" => request.claude_weekly_reset_ms = Some(reset),
+            "--grok-weekly-reset-ms" => request.grok_weekly_reset_ms = Some(reset),
+            "--antigravity-weekly-reset-ms" => request.antigravity_weekly_reset_ms = Some(reset),
+            _ => {}
         }
-        Ok(snapshot)
-    })
+    }
+    let engine = state.snapshot_engine.clone();
+    let snapshot = tokio::time::timeout(
+        Duration::from_secs(120),
+        tauri::async_runtime::spawn_blocking(move || engine.generate(&request)),
+    )
+    .await
+    .map_err(|_| "本地数据读取超时，请稍后重试。".to_string())?
+    .map_err(|_| "本地统计线程执行失败。".to_string())?
+    .map_err(|err| format!("本地统计失败：{err}"))?;
+    if snapshot.schema_version != tokenbar_helper::SCHEMA_VERSION || snapshot.timezone != "UTC" {
+        return Err("Helper 版本或统计时区不匹配。".into());
+    }
+    Ok(snapshot)
 }
 
 async fn handle_antigravity_file_account_switch(app: tauri::AppHandle) {
@@ -538,7 +682,7 @@ async fn refresh(app: tauri::AppHandle, trigger: quota::RefreshTrigger) {
     let started = std::time::Instant::now();
     diagnostics::record("refresh-started", serde_json::json!({"trigger":trigger}));
     let profiles_existed_before = state.dir.join(quota::ANTIGRAVITY_PROFILES_FILE).is_file();
-    let (mut settings, mut quotas, cached_fresh_snapshot) = {
+    let (mut settings, mut quotas, initial_quotas, cached_fresh_snapshot) = {
         let mut dashboard = state.dashboard.lock().await;
         dashboard.refreshing = true;
         dashboard.error = None;
@@ -551,9 +695,11 @@ async fn refresh(app: tauri::AppHandle, trigger: quota::RefreshTrigger) {
                     .cloned()
             })
             .flatten();
+        let initial_quotas = dashboard.quotas.clone();
         (
             dashboard.settings.clone(),
-            dashboard.quotas.clone(),
+            initial_quotas.clone(),
+            initial_quotas,
             fresh_snap,
         )
     };
@@ -689,20 +835,41 @@ async fn refresh(app: tauri::AppHandle, trigger: quota::RefreshTrigger) {
     }
     state.dashboard.lock().await.refreshing = false;
     // Quota contains percentages and timestamps only. Session content stays in memory.
-    if let Ok(bytes) = serde_json::to_vec(&quotas) {
-        let _ = tokio::fs::write(state.dir.join("quota-cache.json"), bytes).await;
+    if quotas != initial_quotas {
+        if let Ok(bytes) = serde_json::to_vec(&quotas) {
+            let _ = tokio::fs::write(state.dir.join("quota-cache.json"), bytes).await;
+        }
     }
     publish(&app, &state).await;
 }
 
 #[tauri::command]
-async fn get_dashboard(app: tauri::AppHandle) -> DashboardPayload {
+async fn get_window_prefs(app: tauri::AppHandle) -> WindowPrefs {
     while app.try_state::<Arc<AppState>>().is_none() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let state = state(&app);
+    let dashboard = state.dashboard.lock().await;
+    WindowPrefs {
+        theme: dashboard.settings.theme.clone(),
+        companion_mode: dashboard.settings.companion_mode.clone(),
+    }
+}
+
+#[tauri::command]
+async fn get_dashboard(app: tauri::AppHandle, window: tauri::WebviewWindow) -> DashboardPayload {
+    while app.try_state::<Arc<AppState>>().is_none() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let state = state(&app);
+    let version = state.dashboard_version.load(Ordering::Acquire);
     let dashboard = state.dashboard.lock().await.clone();
     let antigravity_accounts = state.antigravity_accounts.lock().await.clone();
+    if window.label() == "main" {
+        state
+            .main_published_version
+            .store(version, Ordering::Release);
+    }
     DashboardPayload {
         dashboard,
         antigravity_accounts,
@@ -805,11 +972,18 @@ async fn save_settings(
     state
         .companion_taskbar_mode
         .store(settings.companion_mode == "taskbar", Ordering::Release);
+    state
+        .show_companion
+        .store(settings.show_companion, Ordering::Release);
+    state
+        .show_antigravity
+        .store(settings.show_antigravity, Ordering::Release);
     if old.companion_mode != settings.companion_mode || old.show_companion != settings.show_companion {
         state.companion_toast_seq.fetch_add(1, Ordering::AcqRel);
         state.companion_flyout_open.store(false, Ordering::Release);
         if settings.companion_mode == "taskbar" {
-            let _ = app.emit(
+            let _ = app.emit_to(
+                "companion",
                 "companion-flyout-state",
                 serde_json::json!({"open": false, "mode": "taskbar"}),
             );
@@ -821,7 +995,8 @@ async fn save_settings(
                 companion::hide_companion_window(&window);
             }
         } else {
-            let _ = app.emit(
+            let _ = app.emit_to(
+                "companion",
                 "companion-flyout-state",
                 serde_json::json!({"open": false, "mode": "floating"}),
             );
@@ -1022,6 +1197,7 @@ async fn open_session(
 #[tauri::command]
 fn open_workbench(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("workbench") {
+        let _ = app.emit_to("workbench", "workbench-opened", ());
         let _ = window.show();
         let _ = window.set_focus();
         return Ok(());
@@ -1092,7 +1268,17 @@ fn has_completed_desktop_task(
 
 fn schedule_task_completed_refresh(app: &tauri::AppHandle, platforms: &[&'static str]) {
     let state = state(app);
-    if state.task_refresh_scheduled.swap(true, Ordering::AcqRel) {
+    let prev = state.task_refresh_state.fetch_update(
+        Ordering::AcqRel,
+        Ordering::Acquire,
+        |curr| {
+            Some(match curr {
+                TASK_REFRESH_IDLE => TASK_REFRESH_SCHEDULED,
+                _ => TASK_REFRESH_PENDING,
+            })
+        },
+    );
+    if prev != Ok(TASK_REFRESH_IDLE) {
         return;
     }
     diagnostics::record(
@@ -1101,13 +1287,49 @@ fn schedule_task_completed_refresh(app: &tauri::AppHandle, platforms: &[&'static
     );
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        let s = crate::state(&handle);
-        s.task_refresh_scheduled.store(false, Ordering::Release);
-        if s.exiting.load(Ordering::Acquire) {
-            return;
+        loop {
+            let wait_ms = {
+                let s = crate::state(&handle);
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let last_ms = s.last_task_refresh_ms.load(Ordering::Acquire);
+                let remaining_cooldown = if last_ms > 0 {
+                    (TASK_REFRESH_COOLDOWN_MS - (now_ms - last_ms)).max(0) as u64
+                } else {
+                    0
+                };
+                TASK_REFRESH_DEBOUNCE_MS.max(remaining_cooldown)
+            };
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            let s = crate::state(&handle);
+            if s.exiting.load(Ordering::Acquire) {
+                s.task_refresh_state
+                    .store(TASK_REFRESH_IDLE, Ordering::Release);
+                return;
+            }
+            // Coalesce any completions received during debounce into this refresh run.
+            s.task_refresh_state
+                .store(TASK_REFRESH_SCHEDULED, Ordering::Release);
+            refresh(handle.clone(), quota::RefreshTrigger::TaskCompleted).await;
+            let s = crate::state(&handle);
+            s.last_task_refresh_ms
+                .store(chrono::Utc::now().timestamp_millis(), Ordering::Release);
+            if s.exiting.load(Ordering::Acquire) {
+                s.task_refresh_state
+                    .store(TASK_REFRESH_IDLE, Ordering::Release);
+                return;
+            }
+            if s.task_refresh_state
+                .compare_exchange(
+                    TASK_REFRESH_SCHEDULED,
+                    TASK_REFRESH_IDLE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return;
+            }
         }
-        refresh(handle, quota::RefreshTrigger::TaskCompleted).await;
     });
 }
 
@@ -1116,35 +1338,46 @@ async fn poll_desktop_tasks_now(app: &tauri::AppHandle) -> DesktopTaskSnapshot {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let state = state(app);
-    let settings = state.dashboard.lock().await.settings.clone();
-    let codex_root = settings.root("codex");
-    let antigravity_root = settings.root("antigravity");
-    let claude_root = settings.root("claude");
-    let show_codex = settings.show_codex;
-    let show_antigravity = settings.show_antigravity;
-    let show_claude = settings.show_claude;
-    let notify_cache_expiry = show_antigravity && settings.notify_cache_expiry;
+    let (codex_root, antigravity_root, claude_root, show_codex, show_antigravity, show_claude, notify_cache_expiry) = {
+        let dashboard = state.dashboard.lock().await;
+        let s = &dashboard.settings;
+        (
+            s.root("codex"),
+            s.root("antigravity"),
+            s.root("claude"),
+            s.show_codex,
+            s.show_antigravity,
+            s.show_claude,
+            s.show_antigravity && s.notify_cache_expiry,
+        )
+    };
     let worker = state.clone();
     let polled = tauri::async_runtime::spawn_blocking(move || {
         let events = companion::drain_foreground_events();
         let fg = companion::foreground_platform();
-        let (agy_running, agy_launched) = if show_antigravity {
-            companion::app_process_state("Antigravity.exe")
-        } else {
-            (false, None)
-        };
-        let (claude_running, claude_launched) = if show_claude {
-            companion::app_process_state("claude.exe")
-        } else {
-            (false, None)
-        };
+        let (agy_running, agy_launched, claude_running, claude_launched) =
+            match (show_antigravity, show_claude) {
+                (true, true) => {
+                    let states = companion::app_process_states(&["Antigravity.exe", "claude.exe"]);
+                    (states[0].0, states[0].1, states[1].0, states[1].1)
+                }
+                (true, false) => {
+                    let states = companion::app_process_states(&["Antigravity.exe"]);
+                    (states[0].0, states[0].1, false, None)
+                }
+                (false, true) => {
+                    let states = companion::app_process_states(&["claude.exe"]);
+                    (false, None, states[0].0, states[0].1)
+                }
+                (false, false) => (false, None, false, None),
+            };
         let now_ms = chrono::Utc::now().timestamp_millis();
         let (snap, cache_alerts) = {
             let mut monitor = worker
                 .task_monitor
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let mut enabled = Vec::new();
+            let mut enabled = Vec::with_capacity(3);
             if show_antigravity {
                 enabled.push("antigravity");
             }
@@ -1212,15 +1445,18 @@ async fn poll_desktop_tasks_now(app: &tauri::AppHandle) -> DesktopTaskSnapshot {
             || dashboard.desktop_tasks.running != snapshot.running
             || dashboard.desktop_tasks.background != snapshot.background
             || dashboard.desktop_tasks.unread != snapshot.unread
-            || dashboard.desktop_tasks.recent != snapshot.recent;
-        dashboard.desktop_tasks = snapshot.clone();
+            || dashboard.desktop_tasks.recent != snapshot.recent
+            || dashboard.desktop_tasks.by_platform != snapshot.by_platform;
         if changed {
+            dashboard.desktop_tasks = snapshot.clone();
             state.taskbar.update(&dashboard);
+        } else {
+            dashboard.desktop_tasks.generated_at_ms = snapshot.generated_at_ms;
         }
         (changed, completed)
     };
     if changed {
-        let _ = app.emit("desktop-tasks-updated", &snapshot);
+        let _ = app.emit_to("companion", "desktop-tasks-updated", &snapshot);
     }
     if !completed_platforms.is_empty() {
         schedule_task_completed_refresh(app, &completed_platforms);
@@ -1387,7 +1623,7 @@ async fn toggle_companion(app: tauri::AppHandle) -> Result<bool, String> {
         if !state.pinned.load(Ordering::Relaxed) {
             if let Some(main_win) = app.get_webview_window("main") {
                 if main_win.is_visible().unwrap_or(false) {
-                    let _ = main_win.hide();
+                    hide_main_panel(&app, &main_win);
                 }
             }
         }
@@ -1401,7 +1637,8 @@ async fn toggle_companion(app: tauri::AppHandle) -> Result<bool, String> {
             serde_json::json!({"open": next_open, "source": "command"}),
         );
         if !next_open {
-            let _ = app.emit(
+            let _ = app.emit_to(
+                "companion",
                 "companion-flyout-state",
                 serde_json::json!({"open": false, "mode": "taskbar"}),
             );
@@ -1414,6 +1651,7 @@ async fn toggle_companion(app: tauri::AppHandle) -> Result<bool, String> {
             let mut dashboard = state.dashboard.lock().await;
             if !dashboard.settings.show_companion {
                 dashboard.settings.show_companion = true;
+                state.show_companion.store(true, Ordering::Release);
                 let _ = settings::save(&state.dir, &dashboard.settings);
                 true
             } else {
@@ -1427,7 +1665,8 @@ async fn toggle_companion(app: tauri::AppHandle) -> Result<bool, String> {
         let window = companion::ensure_companion_ready_hidden(&app).await?;
         let _ = window.set_ignore_cursor_events(false);
         let _ = companion::position_companion_at_taskbar(&app, &window, None);
-        let _ = app.emit(
+        let _ = app.emit_to(
+            "companion",
             "companion-flyout-state",
             serde_json::json!({"open": true, "mode": "taskbar"}),
         );
@@ -1441,7 +1680,8 @@ async fn toggle_companion(app: tauri::AppHandle) -> Result<bool, String> {
                     .companion_flyout_open
                     .load(Ordering::Acquire)
                 {
-                    let _ = handle.emit(
+                    let _ = handle.emit_to(
+                        "companion",
                         "companion-flyout-state",
                         serde_json::json!({"open": true, "mode": "taskbar"}),
                     );
@@ -1459,6 +1699,7 @@ async fn toggle_companion(app: tauri::AppHandle) -> Result<bool, String> {
     {
         let mut dashboard = state.dashboard.lock().await;
         dashboard.settings.show_companion = next;
+        state.show_companion.store(next, Ordering::Release);
         let _ = settings::save(&state.dir, &dashboard.settings);
     }
     publish(&app, &state).await;
@@ -1544,7 +1785,8 @@ fn companion_close_flyout(app: tauri::AppHandle) -> Result<(), String> {
     let was_open = s.companion_flyout_open.swap(false, Ordering::AcqRel);
     if s.companion_taskbar_mode.load(Ordering::Acquire) {
         if was_open {
-            let _ = app.emit(
+            let _ = app.emit_to(
+                "companion",
                 "companion-flyout-state",
                 serde_json::json!({"open": false, "mode": "taskbar"}),
             );
@@ -1583,13 +1825,15 @@ async fn set_companion_visible(app: tauri::AppHandle, visible: bool) -> Result<(
     let mode = {
         let mut dashboard = state.dashboard.lock().await;
         dashboard.settings.show_companion = visible;
+        state.show_companion.store(visible, Ordering::Release);
         let _ = settings::save(&state.dir, &dashboard.settings);
         dashboard.settings.companion_mode.clone()
     };
     if mode == "taskbar" {
         state.companion_toast_seq.fetch_add(1, Ordering::AcqRel);
         state.companion_flyout_open.store(false, Ordering::Release);
-        let _ = app.emit(
+        let _ = app.emit_to(
+            "companion",
             "companion-flyout-state",
             serde_json::json!({"open": false, "mode": "taskbar"}),
         );
@@ -1659,7 +1903,7 @@ fn main() {
     macro_rules! command_handler {
         ($($extra:path),*) => {
             tauri::generate_handler![
-                get_dashboard, refresh_dashboard, save_settings, set_pinned,
+                get_dashboard, get_window_prefs, refresh_dashboard, save_settings, set_pinned,
                 request_detail, copy_text, open_session, open_workbench, workbench_list, workbench_show,
                 get_taskbar_status, get_active_platform, set_active_platform, set_sync_scope, set_platform_sync_scope,
                 get_desktop_tasks, open_desktop_task, mark_task_read, mark_all_tasks_read,
@@ -1763,8 +2007,10 @@ fn main() {
             let cached_remotes = sync_state::cached_remotes(&dir, &settings);
             let sync_status = if !settings.sync_enabled { "未启用" } else if cached_remotes.is_empty() { "等待同步" } else { "已载入上次同步记录" }.to_string();
             let show_companion_initial = settings.show_companion;
+            let show_antigravity_initial = settings.show_antigravity;
             let companion_taskbar_initial = settings.companion_mode == "taskbar";
             let initial_theme = settings.theme.clone();
+            let initial_companion_mode = settings.companion_mode.clone();
             let initial_platform = settings.first_enabled_platform().unwrap_or("codex").to_string();
             let initial_monitor = DesktopTaskMonitor::new(Some(dir.join("desktop-task-tracker.json")));
             let initial_tasks = DesktopTaskSnapshot::default();
@@ -1787,13 +2033,24 @@ fn main() {
                 pinned: AtomicBool::new(false),
                 companion_flyout_open: AtomicBool::new(false),
                 companion_taskbar_mode: AtomicBool::new(companion_taskbar_initial),
+                show_companion: AtomicBool::new(show_companion_initial),
+                show_antigravity: AtomicBool::new(show_antigravity_initial),
                 companion_toast_seq: AtomicU64::new(0),
-                task_refresh_scheduled: AtomicBool::new(false),
+                task_refresh_state: AtomicU8::new(TASK_REFRESH_IDLE),
+                last_task_refresh_ms: AtomicI64::new(0),
+                dashboard_version: AtomicU64::new(1),
+                main_published_version: AtomicU64::new(0),
+                last_tray_tooltip: std::sync::Mutex::new(String::new()),
+                last_window_prefs: std::sync::Mutex::new((
+                    initial_theme.clone(),
+                    initial_companion_mode,
+                )),
                 exiting: AtomicBool::new(false),
                 panel_creation: Mutex::new(()),
                 taskbar: taskbar::Controller::new(),
                 panel_platform: std::sync::Mutex::new(initial_platform),
                 task_monitor: std::sync::Mutex::new(initial_monitor),
+                snapshot_engine: Arc::new(SnapshotEngine::new()),
                 dir,
                 helper,
             }));
@@ -1825,7 +2082,7 @@ fn main() {
                     }
                     "settings" => {
                         show(app);
-                        let _ = app.emit("open-settings", ());
+                        let _ = app.emit_to("main", "open-settings", ());
                     }
                     "quit" => lifecycle::quit(app),
                     _ => {}
@@ -1866,9 +2123,11 @@ fn main() {
             lifecycle::sync_window_themes(app.handle(), &initial_theme);
             if let Some(window) = app.get_webview_window("workbench") {
                 let hide = window.clone();
+                let hide_app = app.handle().clone();
                 window.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
+                        let _ = hide_app.emit_to("workbench", "workbench-hidden", ());
                         let _ = hide.hide();
                     }
                 });
@@ -1876,7 +2135,7 @@ fn main() {
             let started_in_background = std::env::args().any(|a| a == "--background");
             if started_in_background {
                 if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.hide();
+                    hide_main_panel(app.handle(), &window);
                 }
             }
             let handle = app.handle().clone();
@@ -1884,26 +2143,39 @@ fn main() {
             companion::start_foreground_hook();
             tauri::async_runtime::spawn(async move {
                 let _ = poll_desktop_tasks_now(&tasks_app).await;
-                let mut ticks: u32 = 0;
                 let mut last_fullscreen = companion::is_foreground_fullscreen();
+                let mut last_task_poll = Instant::now();
+                let mut last_account_check = Instant::now();
                 loop {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
                     let state = state(&tasks_app);
                     if state.exiting.load(Ordering::Acquire) {
                         break;
                     }
-                    let fullscreen = companion::is_foreground_fullscreen();
-                    if fullscreen != last_fullscreen {
-                        last_fullscreen = fullscreen;
-                        let _ = tasks_app.emit("companion-fullscreen-changed", fullscreen);
+                    let floating_active = state.show_companion.load(Ordering::Acquire)
+                        && !state.companion_taskbar_mode.load(Ordering::Acquire);
+                    let sleep_ms = if floating_active { 500 } else { 1500 };
+                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                    if state.exiting.load(Ordering::Acquire) {
+                        break;
                     }
-                    ticks = ticks.wrapping_add(1);
-                    if ticks % 3 == 0 {
+                    if floating_active {
+                        let fullscreen = companion::is_foreground_fullscreen();
+                        if fullscreen != last_fullscreen {
+                            last_fullscreen = fullscreen;
+                            let _ = tasks_app.emit_to(
+                                "companion",
+                                "companion-fullscreen-changed",
+                                fullscreen,
+                            );
+                        }
+                    }
+                    if last_task_poll.elapsed() >= Duration::from_millis(1450) {
+                        last_task_poll = Instant::now();
                         let _ = poll_desktop_tasks_now(&tasks_app).await;
                     }
-                    if ticks % 12 == 0 {
-                        let show_agy = state.dashboard.lock().await.settings.show_antigravity;
-                        if show_agy {
+                    if last_account_check.elapsed() >= Duration::from_secs(15) {
+                        last_account_check = Instant::now();
+                        if state.show_antigravity.load(Ordering::Acquire) {
                             if let Some((file_acct_id, _)) =
                                 quota::read_antigravity_account_from_files()
                             {
@@ -1979,6 +2251,9 @@ fn main() {
                         let _ = window.hide();
                     }
                 } else {
+                    if window.label() == "main" {
+                        let _ = window.app_handle().emit_to("main", "panel-visibility", false);
+                    }
                     let _ = window.hide();
                 }
                 diagnostics::record("panel-close-hidden", serde_json::json!({"label": window.label()}));
@@ -1992,6 +2267,7 @@ fn main() {
             tauri::WindowEvent::Focused(false) if window.label() == "main" => {
                 if let Some(s) = window.app_handle().try_state::<Arc<AppState>>() {
                     if !s.pinned.load(Ordering::Relaxed) && !s.taskbar.pointer_pressed() {
+                        let _ = window.app_handle().emit_to("main", "panel-visibility", false);
                         let _ = window.hide();
                     }
                 }
@@ -2004,7 +2280,8 @@ fn main() {
                     {
                         s.companion_toast_seq.fetch_add(1, Ordering::AcqRel);
                         s.companion_flyout_open.store(false, Ordering::Release);
-                        let _ = window.app_handle().emit(
+                        let _ = window.app_handle().emit_to(
+                            "companion",
                             "companion-flyout-state",
                             serde_json::json!({"open": false, "mode": "taskbar"}),
                         );

@@ -5,7 +5,13 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{fs, io::Write, path::Path};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::SystemTime,
+};
 use tokenbar_helper::ActivitySnapshot;
 use tokenbar_sync::{
     device,
@@ -18,7 +24,7 @@ use zeroize::Zeroizing;
 
 const MAX_CACHE: u64 = 64 * 1024 * 1024;
 const CACHE_FILE: &str = "sync-state.protected";
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Cache {
     version: u32,
@@ -29,6 +35,29 @@ struct Cache {
     download: DownloadState,
     legacy: bool,
     legacy_remotes: Vec<RemoteSnapshot>,
+}
+struct CachedSyncState {
+    dir: PathBuf,
+    endpoint: String,
+    device_id: String,
+    credential_fingerprint: String,
+    file_stamp: Option<(u64, SystemTime)>,
+    plaintext_hash: [u8; 32],
+    cache: Cache,
+}
+static IN_MEMORY_CACHE: Mutex<Option<CachedSyncState>> = Mutex::new(None);
+static SYNC_CLIENT_CACHE: Mutex<Option<(String, SyncClient)>> = Mutex::new(None);
+
+fn file_stamp(path: &Path) -> Option<(u64, SystemTime)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
 }
 impl Cache {
     fn records(&self) -> Vec<RemoteSnapshot> {
@@ -65,20 +94,40 @@ fn read_token(dir: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
     }
     Ok(token)
 }
-fn load(dir: &Path, endpoint: &str, local: &device::DeviceState, fingerprint: &str) -> Cache {
-    let valid = || -> Option<Cache> {
-        let path = dir.join(CACHE_FILE);
+fn load(
+    dir: &Path,
+    endpoint: &str,
+    local: &device::DeviceState,
+    fingerprint: &str,
+) -> (Cache, Option<[u8; 32]>) {
+    let path = dir.join(CACHE_FILE);
+    let current_stamp = file_stamp(&path);
+    let device_id_str = local.id.to_string();
+    if let Ok(guard) = IN_MEMORY_CACHE.lock() {
+        if let Some(mem) = guard.as_ref() {
+            if mem.dir == dir
+                && mem.endpoint == endpoint
+                && mem.device_id == device_id_str
+                && mem.credential_fingerprint == fingerprint
+                && mem.file_stamp == current_stamp
+                && current_stamp.is_some()
+            {
+                return (mem.cache.clone(), Some(mem.plaintext_hash));
+            }
+        }
+    }
+    let valid = || -> Option<(Cache, [u8; 32])> {
         if fs::metadata(&path).ok()?.len() > MAX_CACHE + 65536 {
             return None;
         }
-        let bytes = Zeroizing::new(crypt(&fs::read(path).ok()?, false).ok()?);
+        let bytes = Zeroizing::new(crypt(&fs::read(&path).ok()?, false).ok()?);
         if bytes.len() > MAX_CACHE as usize {
             return None;
         }
         let mut value: Cache = serde_json::from_slice(&bytes).ok()?;
         if value.version != 1
             || value.endpoint != endpoint
-            || value.device_id != local.id.to_string()
+            || value.device_id != device_id_str
             || value.credential_fingerprint != fingerprint
         {
             return None;
@@ -93,20 +142,49 @@ fn load(dir: &Path, endpoint: &str, local: &device::DeviceState, fingerprint: &s
             .snapshots;
             value.legacy_remotes.retain(|r| r.device.id != local.id);
         }
-        Some(value)
+        let canonical = Zeroizing::new(serde_json::to_vec(&value).ok()?);
+        let hash = sha256_bytes(&canonical);
+        Some((value, hash))
     };
-    valid().unwrap_or_else(|| Cache {
-        version: 1,
-        endpoint: endpoint.into(),
-        device_id: local.id.to_string(),
-        credential_fingerprint: fingerprint.into(),
-        ..Default::default()
-    })
+    if let Some((cache, hash)) = valid() {
+        if let Ok(mut guard) = IN_MEMORY_CACHE.lock() {
+            *guard = Some(CachedSyncState {
+                dir: dir.to_path_buf(),
+                endpoint: endpoint.into(),
+                device_id: device_id_str,
+                credential_fingerprint: fingerprint.into(),
+                file_stamp: current_stamp,
+                plaintext_hash: hash,
+                cache: cache.clone(),
+            });
+        }
+        (cache, Some(hash))
+    } else {
+        (
+            Cache {
+                version: 1,
+                endpoint: endpoint.into(),
+                device_id: device_id_str,
+                credential_fingerprint: fingerprint.into(),
+                ..Default::default()
+            },
+            None,
+        )
+    }
 }
-fn save(dir: &Path, cache: &Cache) -> Result<(), String> {
+fn save_if_changed(
+    dir: &Path,
+    cache: &Cache,
+    previous_hash: Option<[u8; 32]>,
+) -> Result<bool, String> {
     let bytes = Zeroizing::new(serde_json::to_vec(cache).map_err(|_| "无法编码同步缓存。")?);
     if bytes.len() > MAX_CACHE as usize {
         return Err("同步缓存超过 64 MiB。".into());
+    }
+    let next_hash = sha256_bytes(&bytes);
+    let target = dir.join(CACHE_FILE);
+    if previous_hash == Some(next_hash) && target.is_file() {
+        return Ok(false);
     }
     let protected = crypt(&bytes, true)?;
     let temp = dir.join(format!(
@@ -122,12 +200,24 @@ fn save(dir: &Path, cache: &Cache) -> Result<(), String> {
         file.write_all(&protected)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, dir.join(CACHE_FILE))
+        fs::rename(&temp, &target)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
+        return Err("无法保存同步缓存，下次会重新完整同步。".into());
     }
-    result.map_err(|_| "无法保存同步缓存，下次会重新完整同步。".into())
+    if let Ok(mut guard) = IN_MEMORY_CACHE.lock() {
+        *guard = Some(CachedSyncState {
+            dir: dir.to_path_buf(),
+            endpoint: cache.endpoint.clone(),
+            device_id: cache.device_id.clone(),
+            credential_fingerprint: cache.credential_fingerprint.clone(),
+            file_stamp: file_stamp(&target),
+            plaintext_hash: next_hash,
+            cache: cache.clone(),
+        });
+    }
+    Ok(true)
 }
 fn visible(records: Vec<RemoteSnapshot>) -> Vec<Remote> {
     records
@@ -156,7 +246,7 @@ pub fn cached_remotes(dir: &Path, settings: &Settings) -> Vec<Remote> {
         return vec![];
     };
     let fingerprint = format!("{:x}", Sha256::digest(&token));
-    visible(load(dir, &endpoint.state_key(), &local, &fingerprint).records())
+    visible(load(dir, &endpoint.state_key(), &local, &fingerprint).0.records())
 }
 
 pub fn round(
@@ -171,8 +261,16 @@ pub fn round(
     let endpoint = Endpoint::parse(&settings.sync_endpoint).map_err(|e| e.to_string())?;
     let endpoint_key = endpoint.state_key();
     let fingerprint = format!("{:x}", Sha256::digest(&bytes));
-    let client = SyncClient::new(endpoint).map_err(|e| e.to_string())?;
-    let mut cache = load(dir, &endpoint_key, &local, &fingerprint);
+    let mut client_guard = SYNC_CLIENT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let needs_new_client = client_guard
+        .as_ref()
+        .is_none_or(|(key, _)| key != &endpoint_key);
+    if needs_new_client {
+        let created = SyncClient::new(endpoint).map_err(|e| e.to_string())?;
+        *client_guard = Some((endpoint_key.clone(), created));
+    }
+    let client = &client_guard.as_ref().unwrap().1;
+    let (mut cache, loaded_hash) = load(dir, &endpoint_key, &local, &fingerprint);
     crate::diagnostics::record("sync-stage", serde_json::json!({
         "stage":"client-ready", "hasSnapshot":snapshot.is_some(),
     }));
@@ -307,10 +405,18 @@ pub fn round(
             Err(error) => format!("下载失败：{error} · 保留上次记录"),
         },
     ];
-    if let Err(error) = save(dir, &cache) {
-        messages.push(error);
+    match save_if_changed(dir, &cache, loaded_hash) {
+        Ok(true) => {
+            crate::diagnostics::record("sync-stage", serde_json::json!({"stage":"cache-saved"}));
+        }
+        Ok(false) => {
+            crate::diagnostics::record("sync-stage", serde_json::json!({"stage":"cache-unchanged"}));
+        }
+        Err(error) => {
+            messages.push(error);
+            crate::diagnostics::record("sync-stage", serde_json::json!({"stage":"cache-save-failed"}));
+        }
     }
-    crate::diagnostics::record("sync-stage", serde_json::json!({"stage":"cache-saved"}));
     crate::diagnostics::record(
         "sync-finished",
         serde_json::json!({"uploadSuccess":upload.as_ref().map(|r|r.is_ok()),

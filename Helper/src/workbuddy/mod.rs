@@ -21,6 +21,7 @@ use chrono::NaiveDate;
 use rayon::prelude::*;
 use serde_json::Value;
 
+use crate::cache::{CachedTitledFile, FileStamp};
 use crate::usage::{
     content_preview_from_str, normalize_workspace_key, workspace_label_from_key, CostSource,
     TokenBreakdown, UnifiedMessage,
@@ -48,27 +49,95 @@ struct TurnState {
 pub fn parse_local_workbuddy_messages(
     options: LocalParseOptions,
 ) -> Result<Vec<UnifiedMessage>, String> {
-    let paths = discover_files(&options)?;
-    let parsed = paths.par_iter().map(|path| parse_file(path)).collect::<Vec<_>>();
+    let mut ephemeral = HashMap::new();
+    let (messages, _, _) =
+        parse_local_workbuddy_cached(&options, &mut ephemeral, false)?;
+    Ok(messages)
+}
+
+pub(crate) fn parse_local_workbuddy_cached(
+    options: &LocalParseOptions,
+    cache: &mut HashMap<String, CachedTitledFile>,
+    include_titles: bool,
+) -> Result<(Vec<UnifiedMessage>, SessionTitleMap, bool), String> {
+    let discovered = discover_files_with_stamps(options)?;
+    let mut dirty = false;
+    let mut misses: Vec<(usize, &Path, FileStamp)> = Vec::new();
+    for (idx, (path, stamp)) in discovered.iter().enumerate() {
+        let key = path.to_string_lossy();
+        let hit = cache.get(key.as_ref()).is_some_and(|c| c.stamp == *stamp);
+        if !hit {
+            misses.push((idx, path.as_path(), *stamp));
+        }
+    }
+
+    if !misses.is_empty() {
+        let parsed_misses = misses
+            .par_iter()
+            .map(|&(idx, path, stamp)| {
+                let (file_messages, title) = parse_file_with_title(path);
+                (idx, stamp, file_messages, title)
+            })
+            .collect::<Vec<_>>();
+        for (idx, stamp, file_messages, title) in parsed_misses {
+            let key = discovered[idx].0.to_string_lossy().into_owned();
+            cache.insert(
+                key,
+                CachedTitledFile {
+                    stamp,
+                    messages: file_messages,
+                    title,
+                },
+            );
+            dirty = true;
+        }
+    }
+
     let mut dedup_keys = HashSet::new();
     let mut messages = Vec::new();
-    for message in parsed.into_iter().flatten() {
-        if message
-            .dedup_key
-            .as_ref()
-            .is_some_and(|key| !dedup_keys.insert(key.clone()))
-        {
+    let mut titles = SessionTitleMap::new();
+    let mut seen_title_paths = HashSet::new();
+    let since = options.since.as_deref();
+    let until = options.until.as_deref();
+
+    for (path, _) in &discovered {
+        let path_text = path.to_string_lossy();
+        let Some(cached) = cache.get(path_text.as_ref()) else {
             continue;
+        };
+        let path_owned = path_text.into_owned();
+        for raw_msg in &cached.messages {
+            let mut message = raw_msg.clone();
+            message.refresh_derived_fields();
+            if message
+                .dedup_key
+                .as_ref()
+                .is_some_and(|key| !dedup_keys.insert(key.clone()))
+            {
+                continue;
+            }
+            if let Some(since) = since {
+                if message.date.as_str() < since {
+                    continue;
+                }
+            }
+            if let Some(until) = until {
+                if message.date.as_str() > until {
+                    continue;
+                }
+            }
+            if include_titles
+                && !message.is_subagent
+                && seen_title_paths.insert(path_owned.clone())
+            {
+                if let Some(title) = cached.title.as_ref() {
+                    titles.insert((PLATFORM.to_string(), message.session_id.clone()), title.clone());
+                }
+            }
+            messages.push(message);
         }
-        messages.push(message);
     }
-    if let Some(since) = options.since.as_deref() {
-        messages.retain(|message| message.date.as_str() >= since);
-    }
-    if let Some(until) = options.until.as_deref() {
-        messages.retain(|message| message.date.as_str() <= until);
-    }
-    Ok(messages)
+    Ok((messages, titles, dirty))
 }
 
 /// Reads the `ai-title` rows of every transcript that produced messages.
@@ -163,25 +232,29 @@ fn workbuddy_home(options: &LocalParseOptions) -> Result<PathBuf, String> {
     Ok(home.join(".workbuddy"))
 }
 
-fn discover_files(options: &LocalParseOptions) -> Result<Vec<PathBuf>, String> {
-    let mut files = Vec::new();
-    collect_transcripts(&workbuddy_home(options)?.join("projects"), 0, &mut files);
-    if let Some(since) = options
+fn discover_files_with_stamps(
+    options: &LocalParseOptions,
+) -> Result<Vec<(PathBuf, FileStamp)>, String> {
+    let mut raw_files = Vec::new();
+    collect_transcripts(&workbuddy_home(options)?.join("projects"), 0, &mut raw_files);
+    let since = options
         .since
         .as_deref()
-        .and_then(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok())
-    {
-        files.retain(|path| {
-            path.metadata()
-                .and_then(|metadata| metadata.modified())
-                .ok()
-                .map(chrono::DateTime::<chrono::Local>::from)
-                .map(|timestamp| timestamp.date_naive() >= since)
-                .unwrap_or(true)
-        });
+        .and_then(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok());
+    let mut files = Vec::with_capacity(raw_files.len());
+    for path in raw_files {
+        let Some(stamp) = FileStamp::from_path(&path) else {
+            continue;
+        };
+        if let Some(since_date) = since {
+            if stamp.local_date().is_some_and(|date| date < since_date) {
+                continue;
+            }
+        }
+        files.push((path, stamp));
     }
-    files.sort();
-    files.dedup();
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    files.dedup_by(|left, right| left.0 == right.0);
     Ok(files)
 }
 
@@ -214,10 +287,10 @@ fn collect_transcripts(directory: &Path, depth: usize, files: &mut Vec<PathBuf>)
     }
 }
 
-fn parse_file(path: &Path) -> Vec<UnifiedMessage> {
+fn parse_file_with_title(path: &Path) -> (Vec<UnifiedMessage>, Option<String>) {
     let mut messages = Vec::new();
     let Ok(file) = fs::File::open(path) else {
-        return messages;
+        return (messages, None);
     };
     let fallback_session_id = path
         .file_stem()
@@ -240,6 +313,7 @@ fn parse_file(path: &Path) -> Vec<UnifiedMessage> {
     .flatten();
     let mut turn = TurnState::default();
     let mut workspace: Option<String> = None;
+    let mut title: Option<String> = None;
     // A response spans every row sharing one `messageId`; it was requested when
     // the last row before it was written (the user prompt or a tool result).
     let mut previous_row_at: Option<i64> = None;
@@ -260,11 +334,16 @@ fn parse_file(path: &Path) -> Vec<UnifiedMessage> {
                 .and_then(Value::as_str)
                 .and_then(normalize_workspace_key);
         }
-        if matches!(
-            row.get("type").and_then(Value::as_str),
-            Some("ai-title" | "session-meta" | "file-history-snapshot")
-        ) {
-            continue;
+        if let Some(row_type) = row.get("type").and_then(Value::as_str) {
+            if row_type == "ai-title" {
+                if let Some(value) = nonempty(row.get("aiTitle")) {
+                    title = Some(value);
+                }
+                continue;
+            }
+            if matches!(row_type, "session-meta" | "file-history-snapshot") {
+                continue;
+            }
         }
         if is_turn_start(&row) {
             finish_turn(&mut messages, &turn);
@@ -354,7 +433,7 @@ fn parse_file(path: &Path) -> Vec<UnifiedMessage> {
         messages.push(message);
     }
     finish_turn(&mut messages, &turn);
-    messages
+    (messages, title)
 }
 
 /// The reply is only known once the turn ends, so its preview is attached to

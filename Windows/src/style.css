@@ -2361,6 +2361,13 @@ select:focus-visible {
   overflow-wrap: anywhere;
 }
 
+:root[data-paused="true"] *,
+:root[data-paused="true"] *::before,
+:root[data-paused="true"] *::after {
+  animation: none !important;
+  transition: none !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation: none !important;

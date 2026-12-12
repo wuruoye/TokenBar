@@ -13,12 +13,13 @@ use chrono::NaiveDate;
 use rayon::prelude::*;
 use serde_json::Value;
 
+use crate::cache::{CachedClaudeDesktopRecord, CachedClaudeFile, ClaudeCache, FileStamp};
 use crate::pricing::AnthropicPricing;
 use crate::usage::{
     content_preview_from_str, normalize_reasoning_effort, normalize_workspace_key,
     workspace_label_from_key, CacheWriteBreakdown, CostSource, TokenBreakdown, UnifiedMessage,
 };
-use crate::RequestDetail;
+use crate::{RequestDetail, SessionTitleMap};
 
 const INTERNAL_USER_PREFIXES: [&str; 8] = [
     "<local-command-stdout>",
@@ -43,24 +44,76 @@ pub fn parse_local_claude_messages(
     options: LocalParseOptions,
     pricing: &AnthropicPricing,
 ) -> Result<Vec<UnifiedMessage>, String> {
-    let paths = discover_claude_files(&options)?;
-    let (session_aliases, session_efforts) = desktop_session_metadata(&options);
-    let parsed = paths
-        .par_iter()
-        .map(|path| parse_claude_file(path))
-        .collect::<Vec<_>>();
+    let mut ephemeral_cache = ClaudeCache::default();
+    let (messages, _, _) =
+        parse_local_claude_cached(&options, None, pricing, &mut ephemeral_cache, false)?;
+    Ok(messages)
+}
+
+pub(crate) fn parse_local_claude_cached(
+    options: &LocalParseOptions,
+    root_override: Option<&Path>,
+    pricing: &AnthropicPricing,
+    cache: &mut ClaudeCache,
+    include_titles: bool,
+) -> Result<(Vec<UnifiedMessage>, SessionTitleMap, bool), String> {
+    let discovered = discover_claude_files_with_stamps(options, root_override)?;
+    let (desktop, mut dirty) =
+        desktop_session_metadata_cached(options.home_dir.as_deref(), cache);
+
+    let mut misses: Vec<(usize, &Path, FileStamp)> = Vec::new();
+    for (idx, (path, stamp)) in discovered.iter().enumerate() {
+        let key = path.to_string_lossy();
+        let hit = cache
+            .files
+            .get(key.as_ref())
+            .is_some_and(|cached| cached.stamp == *stamp);
+        if !hit {
+            misses.push((idx, path.as_path(), *stamp));
+        }
+    }
+
+    if !misses.is_empty() {
+        let parsed_misses = misses
+            .par_iter()
+            .map(|&(idx, path, stamp)| (idx, stamp, parse_claude_file_with_title(path)))
+            .collect::<Vec<_>>();
+        for (idx, stamp, (file_messages, custom_title)) in parsed_misses {
+            let key = discovered[idx].0.to_string_lossy().into_owned();
+            cache.files.insert(
+                key,
+                CachedClaudeFile {
+                    stamp,
+                    messages: file_messages,
+                    custom_title,
+                },
+            );
+            dirty = true;
+        }
+    }
 
     let mut messages = Vec::new();
     let mut seen_dedup_keys = HashSet::new();
-    for (path, file_messages) in paths.iter().zip(parsed) {
-        let path_text = path.to_string_lossy().into_owned();
-        for mut message in file_messages {
-            message.session_path = Some(path_text.clone());
-            if let Some(current_id) = session_aliases.get(&message.session_id) {
+    let mut titles = SessionTitleMap::new();
+    let mut seen_title_paths = HashSet::new();
+    let since = options.since.as_deref();
+    let until = options.until.as_deref();
+
+    for (path, _) in &discovered {
+        let path_text = path.to_string_lossy();
+        let Some(cached) = cache.files.get(path_text.as_ref()) else {
+            continue;
+        };
+        let path_owned = path_text.into_owned();
+        for raw_msg in &cached.messages {
+            let mut message = raw_msg.clone();
+            message.session_path = Some(path_owned.clone());
+            message.refresh_derived_fields();
+            if let Some(current_id) = desktop.aliases.get(&message.session_id) {
                 message.session_id.clone_from(current_id);
             }
             if message.reasoning_effort.is_none() {
-                if let Some(effort) = session_efforts.get(&message.session_id) {
+                if let Some(effort) = desktop.efforts.get(&message.session_id) {
                     message.reasoning_effort = Some(effort.clone());
                 }
             }
@@ -70,6 +123,16 @@ pub fn parse_local_claude_messages(
                 .is_some_and(|key| !seen_dedup_keys.insert(key.clone()))
             {
                 continue;
+            }
+            if let Some(since) = since {
+                if message.date.as_str() < since {
+                    continue;
+                }
+            }
+            if let Some(until) = until {
+                if message.date.as_str() > until {
+                    continue;
+                }
             }
             split_thinking_from_output(&mut message.tokens);
             if let Some(costs) = pricing.calculate_token_costs_with_cache_writes(
@@ -81,46 +144,194 @@ pub fn parse_local_claude_messages(
                 message.token_costs = Some(costs);
                 message.cost_source = CostSource::Estimated;
             }
+            if include_titles
+                && !message.is_subagent
+                && seen_title_paths.insert(path_owned.clone())
+            {
+                if let Some(title) = cached.custom_title.as_ref() {
+                    let key = ("claude".to_string(), message.session_id.clone());
+                    let is_current = message
+                        .physical_session_id
+                        .as_deref()
+                        .unwrap_or(&message.session_id)
+                        == message.session_id;
+                    if is_current {
+                        titles.insert(key, title.clone());
+                    } else {
+                        titles.entry(key).or_insert_with(|| title.clone());
+                    }
+                }
+            }
             messages.push(message);
         }
     }
 
-    if let Some(since) = options.since.as_deref() {
-        messages.retain(|message| message.date.as_str() >= since);
+    if include_titles {
+        for (session_id, title) in desktop.titles {
+            titles
+                .entry(("claude".to_string(), session_id))
+                .or_insert(title);
+        }
     }
-    if let Some(until) = options.until.as_deref() {
-        messages.retain(|message| message.date.as_str() <= until);
-    }
-    Ok(messages)
+    Ok((messages, titles, dirty))
+}
+
+struct DesktopSessionMetadata {
+    aliases: HashMap<String, String>,
+    efforts: HashMap<String, String>,
+    titles: HashMap<String, String>,
 }
 
 // Desktop can replace its CLI session ID while retaining the same conversation.
 // Only its explicit prior-ID mapping joins transcripts; shared titles or replayed
 // messages also occur in independent forks and cannot establish this relation.
-fn desktop_session_metadata(
-    options: &LocalParseOptions,
-) -> (HashMap<String, String>, HashMap<String, String>) {
+fn desktop_session_metadata_cached(
+    home_dir: Option<&str>,
+    cache: &mut ClaudeCache,
+) -> (DesktopSessionMetadata, bool) {
+    let mut dirty = false;
+    let mut pending: Vec<PathBuf> = claude_desktop_support_roots(home_dir)
+        .into_iter()
+        .map(|root| root.join("claude-code-sessions"))
+        .collect();
     let mut candidates: HashMap<String, HashSet<String>> = HashMap::new();
     let mut efforts: HashMap<String, String> = HashMap::new();
-    for record in desktop_session_records(options.home_dir.as_deref()) {
-        let Some(current) = record.get("cliSessionId").and_then(Value::as_str)
-            .filter(|id| !id.is_empty()) else { continue };
-        if let Some(effort) = record
-            .get("effort")
-            .and_then(Value::as_str)
-            .and_then(normalize_reasoning_effort)
-        {
-            efforts.insert(current.to_string(), effort);
-        }
-        let Some(prior_ids) = record.get("priorCliSessionIds").and_then(Value::as_array) else { continue };
-        for prior in prior_ids.iter().filter_map(Value::as_str).filter(|id| !id.is_empty() && *id != current) {
-            candidates.entry(prior.to_string()).or_default().insert(current.to_string());
+    let mut titles: HashMap<String, String> = HashMap::new();
+
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !kind.is_file() || path.extension().and_then(|v| v.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(stamp) = FileStamp::from_path(&path) else {
+                continue;
+            };
+            let path_key = path.to_string_lossy();
+            let hit = cache
+                .desktop_files
+                .get(path_key.as_ref())
+                .is_some_and(|cached| cached.stamp == stamp);
+            if !hit {
+                let parsed = parse_claude_desktop_record(&path, stamp);
+                cache
+                    .desktop_files
+                    .insert(path_key.as_ref().to_string(), parsed);
+                dirty = true;
+            }
+            let Some(record) = cache.desktop_files.get(path_key.as_ref()) else {
+                continue;
+            };
+            if !record.is_local_session {
+                continue;
+            }
+            let Some(current) = record.cli_session_id.as_deref() else {
+                continue;
+            };
+            if let Some(effort) = record.effort.as_ref() {
+                efforts.insert(current.to_string(), effort.clone());
+            }
+            if let Some(title) = record.title.as_ref() {
+                titles.insert(current.to_string(), title.clone());
+            }
+            for prior in &record.prior_cli_session_ids {
+                if prior != current {
+                    candidates
+                        .entry(prior.clone())
+                        .or_default()
+                        .insert(current.to_string());
+                }
+            }
         }
     }
-    let aliases = candidates.into_iter().filter_map(|(prior, targets)| {
-        (targets.len() == 1).then(|| (prior, targets.into_iter().next().unwrap()))
-    }).collect();
-    (aliases, efforts)
+    let aliases = candidates
+        .into_iter()
+        .filter_map(|(prior, targets)| {
+            (targets.len() == 1).then(|| (prior, targets.into_iter().next().unwrap()))
+        })
+        .collect();
+    (
+        DesktopSessionMetadata {
+            aliases,
+            efforts,
+            titles,
+        },
+        dirty,
+    )
+}
+
+fn parse_claude_desktop_record(path: &Path, stamp: FileStamp) -> CachedClaudeDesktopRecord {
+    let Some(record) = fs::read(path)
+        .ok()
+        .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
+    else {
+        return CachedClaudeDesktopRecord {
+            stamp,
+            is_local_session: false,
+            cli_session_id: None,
+            effort: None,
+            title: None,
+            prior_cli_session_ids: Vec::new(),
+        };
+    };
+    let is_local_session = record
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id.starts_with("local_"));
+    if !is_local_session {
+        return CachedClaudeDesktopRecord {
+            stamp,
+            is_local_session: false,
+            cli_session_id: None,
+            effort: None,
+            title: None,
+            prior_cli_session_ids: Vec::new(),
+        };
+    }
+    let cli_session_id = record
+        .get("cliSessionId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let effort = record
+        .get("effort")
+        .and_then(Value::as_str)
+        .and_then(normalize_reasoning_effort);
+    let title = record
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string);
+    let prior_cli_session_ids = record
+        .get("priorCliSessionIds")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    CachedClaudeDesktopRecord {
+        stamp,
+        is_local_session: true,
+        cli_session_id,
+        effort,
+        title,
+        prior_cli_session_ids,
+    }
 }
 
 /// Maps each Desktop session's current CLI session ID to its sidebar title.
@@ -362,41 +573,50 @@ pub fn extract_request_detail(
     })
 }
 
-fn discover_claude_files(options: &LocalParseOptions) -> Result<Vec<PathBuf>, String> {
-    let home = options
-        .home_dir
-        .as_deref()
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
-        .ok_or("could not resolve the home directory")?;
-    let claude_home = if options.home_dir.is_none() && options.use_env_roots {
-        std::env::var_os("CLAUDE_CONFIG_DIR")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".claude"))
+fn discover_claude_files_with_stamps(
+    options: &LocalParseOptions,
+    root_override: Option<&Path>,
+) -> Result<Vec<(PathBuf, FileStamp)>, String> {
+    let claude_home = if let Some(override_root) = root_override {
+        override_root.to_path_buf()
     } else {
-        home.join(".claude")
+        let home = options
+            .home_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+            .ok_or("could not resolve the home directory")?;
+        if options.home_dir.is_none() && options.use_env_roots {
+            std::env::var_os("CLAUDE_CONFIG_DIR")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".claude"))
+        } else {
+            home.join(".claude")
+        }
     };
 
-    let mut files = Vec::new();
-    collect_jsonl_files(&claude_home.join("projects"), &mut files);
-    if let Some(since) = options
+    let mut raw_files = Vec::new();
+    collect_jsonl_files(&claude_home.join("projects"), &mut raw_files);
+    let since = options
         .since
         .as_deref()
-        .and_then(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok())
-    {
-        files.retain(|path| {
-            path.metadata()
-                .and_then(|metadata| metadata.modified())
-                .ok()
-                .map(chrono::DateTime::<chrono::Local>::from)
-                .map(|timestamp| timestamp.date_naive() >= since)
-                .unwrap_or(true)
-        });
+        .and_then(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok());
+    let mut files = Vec::with_capacity(raw_files.len());
+    for path in raw_files {
+        let Some(stamp) = FileStamp::from_path(&path) else {
+            continue;
+        };
+        if let Some(since_date) = since {
+            if stamp.local_date().is_some_and(|date| date < since_date) {
+                continue;
+            }
+        }
+        files.push((path, stamp));
     }
-    files.sort();
-    files.dedup();
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    files.dedup_by(|left, right| left.0 == right.0);
     Ok(files)
 }
 
@@ -422,9 +642,9 @@ fn collect_jsonl_files(directory: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
-fn parse_claude_file(path: &Path) -> Vec<UnifiedMessage> {
+fn parse_claude_file_with_title(path: &Path) -> (Vec<UnifiedMessage>, Option<String>) {
     let Ok(file) = fs::File::open(path) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let physical_session_id = path
         .file_stem()
@@ -448,11 +668,20 @@ fn parse_claude_file(path: &Path) -> Vec<UnifiedMessage> {
     let mut last_effort = None;
     let mut messages: Vec<UnifiedMessage> = Vec::new();
     let mut dedup_indices = HashMap::new();
+    let mut custom_title: Option<String> = None;
 
     for line in BufReader::new(file).lines().map_while(Result::ok) {
         let Ok(entry) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+
+        if entry.get("type").and_then(Value::as_str) == Some("custom-title") {
+            if let Some(value) = entry.get("customTitle").and_then(Value::as_str) {
+                let value = value.trim();
+                custom_title = (!value.is_empty()).then(|| value.to_string());
+            }
+            continue;
+        }
 
         // Claude Code logs each API call as an `api-request` entry; an
         // assistant entry names its call by `requestRef`. Subagent transcripts
@@ -657,7 +886,7 @@ fn parse_claude_file(path: &Path) -> Vec<UnifiedMessage> {
         pending_turn_start = false;
         request_started_at = None;
     }
-    messages
+    (messages, custom_title)
 }
 
 fn merge_streaming_duplicate(

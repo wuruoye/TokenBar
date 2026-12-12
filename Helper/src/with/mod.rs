@@ -20,6 +20,7 @@ use chrono::{Local, NaiveDateTime, TimeZone};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
+use crate::cache::{CachedWithDb, SqliteStamp};
 use crate::usage::{content_preview_from_str, normalize_reasoning_effort, CostSource, TokenBreakdown, UnifiedMessage};
 use crate::RequestDetail;
 
@@ -55,47 +56,76 @@ impl CachedTurn {
 }
 
 pub fn parse_local_with_messages(options: LocalParseOptions) -> Result<Vec<UnifiedMessage>, String> {
-    let path = database_path(&options)?;
-    if !path.is_file() {
-        return Ok(Vec::new());
-    }
+    let mut ephemeral = None;
+    let (messages, _) = parse_local_with_cached(&options, &mut ephemeral)?;
+    Ok(messages)
+}
+
+pub(crate) fn parse_local_with_cached(
+    options: &LocalParseOptions,
+    cache: &mut Option<CachedWithDb>,
+) -> Result<(Vec<UnifiedMessage>, bool), String> {
+    let path = database_path(options)?;
+    let Some(stamp) = SqliteStamp::from_path(&path) else {
+        return Ok((Vec::new(), false));
+    };
     let path_text = path.to_string_lossy().into_owned();
-    let mut seen = HashSet::new();
-    let mut messages = Vec::new();
-    for turn in read_turns(&path)? {
-        if !seen.insert(turn.message_id.clone()) {
-            continue;
+    let mut dirty = false;
+    let hit = cache
+        .as_ref()
+        .is_some_and(|cached| cached.path == path_text && cached.stamp == stamp);
+    if !hit {
+        let mut seen = HashSet::new();
+        let mut raw_messages = Vec::new();
+        for turn in read_turns(&path)? {
+            if !seen.insert(turn.message_id.clone()) {
+                continue;
+            }
+            let tokens = TokenBreakdown {
+                input: turn.prompt_tokens.max(0),
+                output: turn.completion_tokens.max(0),
+                ..TokenBreakdown::default()
+            };
+            if tokens.total() == 0 {
+                continue;
+            }
+            let mut message = UnifiedMessage::new_with_agent(
+                PLATFORM,
+                turn.model.clone(),
+                "knot",
+                turn.session_id.clone(),
+                turn.ended_at_ms(),
+                tokens,
+                0.0,
+                None,
+            );
+            message.physical_session_id = Some(turn.session_id.clone());
+            message.session_path = Some(path_text.clone());
+            message.reasoning_effort = turn.reasoning_effort.clone();
+            message.cost_source = CostSource::Unknown;
+            message.duration_ms = turn.duration_ms;
+            message.is_turn_start = true;
+            // Zero marks the prompt size unknown; see the module note.
+            message.prompt_tokens = Some(0);
+            message.set_content_preview(turn.request.as_deref().and_then(content_preview_from_str));
+            message.set_output_preview(turn.response.as_deref().and_then(content_preview_from_str));
+            message.dedup_key = Some(format!("{PLATFORM}:{}", turn.message_id));
+            raw_messages.push(message);
         }
-        let tokens = TokenBreakdown {
-            input: turn.prompt_tokens.max(0),
-            output: turn.completion_tokens.max(0),
-            ..TokenBreakdown::default()
-        };
-        if tokens.total() == 0 {
-            continue;
-        }
-        let mut message = UnifiedMessage::new_with_agent(
-            PLATFORM,
-            turn.model.clone(),
-            "knot",
-            turn.session_id.clone(),
-            turn.ended_at_ms(),
-            tokens,
-            0.0,
-            None,
-        );
-        message.physical_session_id = Some(turn.session_id.clone());
-        message.session_path = Some(path_text.clone());
-        message.reasoning_effort = turn.reasoning_effort.clone();
-        message.cost_source = CostSource::Unknown;
-        message.duration_ms = turn.duration_ms;
-        message.is_turn_start = true;
-        // Zero marks the prompt size unknown; see the module note.
-        message.prompt_tokens = Some(0);
-        message.set_content_preview(turn.request.as_deref().and_then(content_preview_from_str));
-        message.set_output_preview(turn.response.as_deref().and_then(content_preview_from_str));
-        message.dedup_key = Some(format!("{PLATFORM}:{}", turn.message_id));
-        messages.push(message);
+        *cache = Some(CachedWithDb {
+            path: path_text,
+            stamp,
+            messages: raw_messages,
+        });
+        dirty = true;
+    }
+
+    let mut messages = cache
+        .as_ref()
+        .map(|cached| cached.messages.clone())
+        .unwrap_or_default();
+    for message in &mut messages {
+        message.refresh_derived_fields();
     }
     if let Some(since) = options.since.as_deref() {
         messages.retain(|message| message.date.as_str() >= since);
@@ -103,7 +133,7 @@ pub fn parse_local_with_messages(options: LocalParseOptions) -> Result<Vec<Unifi
     if let Some(until) = options.until.as_deref() {
         messages.retain(|message| message.date.as_str() <= until);
     }
-    Ok(messages)
+    Ok((messages, dirty))
 }
 
 /// Returns the prompt and reply of the cached turn that ended in `[start_ms, end_ms]`.

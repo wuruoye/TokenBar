@@ -894,3 +894,10 @@ body {
   min-width: 0;
   flex: 1;
 }
+
+:root[data-paused="true"] *,
+:root[data-paused="true"] *::before,
+:root[data-paused="true"] *::after {
+  animation: none !important;
+  transition: none !important;
+}

@@ -2110,3 +2110,15 @@ button:disabled {
     border-bottom: 1px solid var(--border);
   }
 }
+
+:root[data-paused="true"] *,
+:root[data-paused="true"] *::before,
+:root[data-paused="true"] *::after {
+  animation: none !important;
+  transition: none !important;
+}
+
+:root[data-paused="true"] .wb-header {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}

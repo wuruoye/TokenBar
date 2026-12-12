@@ -5,7 +5,7 @@
 //! as adjacent ACP chunks. Keep all compatibility handling inside this adapter
 //! so the rest of TokenBar only sees disjoint token buckets.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -15,6 +15,7 @@ use chrono::NaiveDate;
 use rayon::prelude::*;
 use serde_json::Value;
 
+use crate::cache::{CachedGrokFile, FileStamp};
 use crate::usage::{
     content_preview_from_str, normalize_workspace_key, workspace_label_from_key, CostSource,
     TokenBreakdown, UnifiedMessage,
@@ -56,18 +57,91 @@ struct PendingTurn {
 pub fn parse_local_grok_messages(
     options: LocalParseOptions,
 ) -> Result<Vec<UnifiedMessage>, String> {
-    let paths = discover_grok_files(&options)?;
-    let parsed = paths
-        .par_iter()
-        .map(|path| parse_grok_file(path))
-        .collect::<Vec<_>>();
+    let mut ephemeral_cache = HashMap::new();
+    let (messages, _, _) =
+        parse_local_grok_cached(&options, None, &mut ephemeral_cache, false)?;
+    Ok(messages)
+}
+
+pub(crate) fn parse_local_grok_cached(
+    options: &LocalParseOptions,
+    root_override: Option<&Path>,
+    cache: &mut HashMap<String, CachedGrokFile>,
+    include_titles: bool,
+) -> Result<(Vec<UnifiedMessage>, SessionTitleMap, bool), String> {
+    let discovered = discover_grok_files_with_stamps(options, root_override)?;
+    let mut dirty = false;
+    let mut misses: Vec<(usize, &Path, FileStamp, Option<FileStamp>, Option<FileStamp>)> =
+        Vec::new();
+    for (idx, (path, updates_stamp, summary_stamp, signals_stamp)) in discovered.iter().enumerate()
+    {
+        let key = path.to_string_lossy();
+        let hit = cache.get(key.as_ref()).is_some_and(|cached| {
+            cached.updates_stamp == *updates_stamp
+                && cached.summary_stamp == *summary_stamp
+                && cached.signals_stamp == *signals_stamp
+        });
+        if !hit {
+            misses.push((
+                idx,
+                path.as_path(),
+                *updates_stamp,
+                *summary_stamp,
+                *signals_stamp,
+            ));
+        }
+    }
+
+    if !misses.is_empty() {
+        let parsed_misses = misses
+            .par_iter()
+            .map(|&(idx, path, updates_stamp, summary_stamp, signals_stamp)| {
+                let (file_messages, title) = parse_grok_file_with_title(path);
+                (
+                    idx,
+                    updates_stamp,
+                    summary_stamp,
+                    signals_stamp,
+                    file_messages,
+                    title,
+                )
+            })
+            .collect::<Vec<_>>();
+        for (idx, updates_stamp, summary_stamp, signals_stamp, file_messages, title) in
+            parsed_misses
+        {
+            let key = discovered[idx].0.to_string_lossy().into_owned();
+            cache.insert(
+                key,
+                CachedGrokFile {
+                    updates_stamp,
+                    summary_stamp,
+                    signals_stamp,
+                    messages: file_messages,
+                    title,
+                },
+            );
+            dirty = true;
+        }
+    }
 
     let mut messages = Vec::new();
     let mut dedup_keys = HashSet::new();
-    for (path, file_messages) in paths.iter().zip(parsed) {
-        let path_text = path.to_string_lossy().into_owned();
-        for mut message in file_messages {
-            message.session_path = Some(path_text.clone());
+    let mut titles = SessionTitleMap::new();
+    let mut seen_title_paths = HashSet::new();
+    let since = options.since.as_deref();
+    let until = options.until.as_deref();
+
+    for (path, _, _, _) in &discovered {
+        let path_text = path.to_string_lossy();
+        let Some(cached) = cache.get(path_text.as_ref()) else {
+            continue;
+        };
+        let path_owned = path_text.into_owned();
+        for raw_msg in &cached.messages {
+            let mut message = raw_msg.clone();
+            message.session_path = Some(path_owned.clone());
+            message.refresh_derived_fields();
             if message
                 .dedup_key
                 .as_ref()
@@ -75,17 +149,29 @@ pub fn parse_local_grok_messages(
             {
                 continue;
             }
+            if let Some(since) = since {
+                if message.date.as_str() < since {
+                    continue;
+                }
+            }
+            if let Some(until) = until {
+                if message.date.as_str() > until {
+                    continue;
+                }
+            }
+            if include_titles
+                && !message.is_subagent
+                && message.physical_session_id.as_deref() == Some(message.session_id.as_str())
+                && seen_title_paths.insert(path_owned.clone())
+            {
+                if let Some(title) = cached.title.as_ref() {
+                    titles.insert(("grok".to_string(), message.session_id.clone()), title.clone());
+                }
+            }
             messages.push(message);
         }
     }
-
-    if let Some(since) = options.since.as_deref() {
-        messages.retain(|message| message.date.as_str() >= since);
-    }
-    if let Some(until) = options.until.as_deref() {
-        messages.retain(|message| message.date.as_str() <= until);
-    }
-    Ok(messages)
+    Ok((messages, titles, dirty))
 }
 
 pub fn load_grok_session_titles(messages: &[UnifiedMessage]) -> SessionTitleMap {
@@ -167,41 +253,55 @@ pub fn extract_request_detail(
     Ok(RequestDetail::default())
 }
 
-fn discover_grok_files(options: &LocalParseOptions) -> Result<Vec<PathBuf>, String> {
-    let home = options
-        .home_dir
-        .as_deref()
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
-        .ok_or("could not resolve the home directory")?;
-    let grok_home = if options.home_dir.is_none() && options.use_env_roots {
-        std::env::var_os("GROK_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".grok"))
+fn discover_grok_files_with_stamps(
+    options: &LocalParseOptions,
+    root_override: Option<&Path>,
+) -> Result<Vec<(PathBuf, FileStamp, Option<FileStamp>, Option<FileStamp>)>, String> {
+    let grok_home = if let Some(override_root) = root_override {
+        override_root.to_path_buf()
     } else {
-        home.join(".grok")
+        let home = options
+            .home_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+            .ok_or("could not resolve the home directory")?;
+        if options.home_dir.is_none() && options.use_env_roots {
+            std::env::var_os("GROK_HOME")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".grok"))
+        } else {
+            home.join(".grok")
+        }
     };
 
-    let mut files = Vec::new();
-    collect_update_files(&grok_home.join("sessions"), &mut files);
-    if let Some(since) = options
+    let mut raw_files = Vec::new();
+    collect_update_files(&grok_home.join("sessions"), &mut raw_files);
+    let since = options
         .since
         .as_deref()
-        .and_then(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok())
-    {
-        files.retain(|path| {
-            path.metadata()
-                .and_then(|metadata| metadata.modified())
-                .ok()
-                .map(chrono::DateTime::<chrono::Local>::from)
-                .map(|timestamp| timestamp.date_naive() >= since)
-                .unwrap_or(true)
-        });
+        .and_then(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok());
+    let mut files = Vec::with_capacity(raw_files.len());
+    for path in raw_files {
+        let Some(updates_stamp) = FileStamp::from_path(&path) else {
+            continue;
+        };
+        if let Some(since_date) = since {
+            if updates_stamp
+                .local_date()
+                .is_some_and(|date| date < since_date)
+            {
+                continue;
+            }
+        }
+        let summary_stamp = FileStamp::from_path(&path.with_file_name("summary.json"));
+        let signals_stamp = FileStamp::from_path(&path.with_file_name("signals.json"));
+        files.push((path, updates_stamp, summary_stamp, signals_stamp));
     }
-    files.sort();
-    files.dedup();
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    files.dedup_by(|left, right| left.0 == right.0);
     Ok(files)
 }
 
@@ -227,13 +327,15 @@ fn collect_update_files(directory: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
-fn parse_grok_file(path: &Path) -> Vec<UnifiedMessage> {
+fn parse_grok_file_with_title(path: &Path) -> (Vec<UnifiedMessage>, Option<String>) {
     let Some(summary) = read_summary(&path.with_file_name("summary.json")) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
+    let title = nonempty_string(summary.get("generated_title"))
+        .or_else(|| nonempty_string(summary.get("session_summary")));
     let metadata = session_metadata(path, &summary);
     let Ok(file) = fs::File::open(path) else {
-        return Vec::new();
+        return (Vec::new(), title);
     };
     let fallback_timestamp = file_modified_timestamp_ms(path);
     let mut pending = PendingTurn::default();
@@ -259,7 +361,7 @@ fn parse_grok_file(path: &Path) -> Vec<UnifiedMessage> {
             _ => {}
         }
     }
-    messages
+    (messages, title)
 }
 
 fn append_completed_turn(
@@ -563,7 +665,8 @@ fn joined_output(parts: &[String]) -> Option<String> {
 }
 
 fn read_summary(path: &Path) -> Option<Value> {
-    serde_json::from_reader(fs::File::open(path).ok()?).ok()
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn nonempty_string(value: Option<&Value>) -> Option<String> {

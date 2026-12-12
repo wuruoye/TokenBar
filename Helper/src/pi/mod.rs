@@ -10,7 +10,7 @@
 //! the transcript, so requests without a positive provider-reported cost are
 //! estimated from TokenBar's pricing catalogs.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -20,6 +20,7 @@ use chrono::NaiveDate;
 use rayon::prelude::*;
 use serde_json::Value;
 
+use crate::cache::{CachedTitledFile, FileStamp};
 use crate::pricing::{AnthropicPricing, CodexPricing, GooglePricing};
 use crate::usage::{
     content_preview_from_str, normalize_reasoning_effort, normalize_workspace_key,
@@ -52,33 +53,107 @@ pub fn parse_local_pi_messages(
     anthropic_pricing: &AnthropicPricing,
     google_pricing: &GooglePricing,
 ) -> Result<Vec<UnifiedMessage>, String> {
-    let paths = discover_files(&options)?;
-    let parsed = paths
-        .par_iter()
-        .map(|path| parse_file(path))
-        .collect::<Vec<_>>();
+    let mut ephemeral = HashMap::new();
+    let (messages, _, _) = parse_local_pi_cached(
+        &options,
+        codex_pricing,
+        anthropic_pricing,
+        google_pricing,
+        &mut ephemeral,
+        false,
+    )?;
+    Ok(messages)
+}
+
+pub(crate) fn parse_local_pi_cached(
+    options: &LocalParseOptions,
+    codex_pricing: &CodexPricing,
+    anthropic_pricing: &AnthropicPricing,
+    google_pricing: &GooglePricing,
+    cache: &mut HashMap<String, CachedTitledFile>,
+    include_titles: bool,
+) -> Result<(Vec<UnifiedMessage>, SessionTitleMap, bool), String> {
+    let discovered = discover_files_with_stamps(options)?;
+    let mut dirty = false;
+    let mut misses: Vec<(usize, &Path, FileStamp)> = Vec::new();
+    for (idx, (path, stamp)) in discovered.iter().enumerate() {
+        let key = path.to_string_lossy();
+        let hit = cache.get(key.as_ref()).is_some_and(|c| c.stamp == *stamp);
+        if !hit {
+            misses.push((idx, path.as_path(), *stamp));
+        }
+    }
+
+    if !misses.is_empty() {
+        let parsed_misses = misses
+            .par_iter()
+            .map(|&(idx, path, stamp)| {
+                let (file_messages, title) = parse_file_with_title(path);
+                (idx, stamp, file_messages, title)
+            })
+            .collect::<Vec<_>>();
+        for (idx, stamp, file_messages, title) in parsed_misses {
+            let key = discovered[idx].0.to_string_lossy().into_owned();
+            cache.insert(
+                key,
+                CachedTitledFile {
+                    stamp,
+                    messages: file_messages,
+                    title,
+                },
+            );
+            dirty = true;
+        }
+    }
+
     let mut dedup_keys = HashSet::new();
     let mut messages = Vec::new();
-    for mut message in parsed.into_iter().flatten() {
-        if message
-            .dedup_key
-            .as_ref()
-            .is_some_and(|key| !dedup_keys.insert(key.clone()))
-        {
+    let mut titles = SessionTitleMap::new();
+    let mut seen_title_paths = HashSet::new();
+    let since = options.since.as_deref();
+    let until = options.until.as_deref();
+
+    for (path, _) in &discovered {
+        let path_text = path.to_string_lossy();
+        let Some(cached) = cache.get(path_text.as_ref()) else {
             continue;
+        };
+        let path_owned = path_text.into_owned();
+        for raw_msg in &cached.messages {
+            let mut message = raw_msg.clone();
+            message.refresh_derived_fields();
+            if message
+                .dedup_key
+                .as_ref()
+                .is_some_and(|key| !dedup_keys.insert(key.clone()))
+            {
+                continue;
+            }
+            if let Some(since) = since {
+                if message.date.as_str() < since {
+                    continue;
+                }
+            }
+            if let Some(until) = until {
+                if message.date.as_str() > until {
+                    continue;
+                }
+            }
+            if message.cost_source == CostSource::Unknown {
+                price_message(&mut message, codex_pricing, anthropic_pricing, google_pricing);
+            }
+            if include_titles
+                && !message.is_subagent
+                && seen_title_paths.insert(path_owned.clone())
+            {
+                if let Some(title) = cached.title.as_ref() {
+                    titles.insert((PLATFORM.to_string(), message.session_id.clone()), title.clone());
+                }
+            }
+            messages.push(message);
         }
-        if message.cost_source == CostSource::Unknown {
-            price_message(&mut message, codex_pricing, anthropic_pricing, google_pricing);
-        }
-        messages.push(message);
     }
-    if let Some(since) = options.since.as_deref() {
-        messages.retain(|message| message.date.as_str() >= since);
-    }
-    if let Some(until) = options.until.as_deref() {
-        messages.retain(|message| message.date.as_str() <= until);
-    }
-    Ok(messages)
+    Ok((messages, titles, dirty))
 }
 
 /// Estimates cost for an unpriced Pi message by routing its provider/model to
@@ -208,25 +283,29 @@ fn sessions_dir(options: &LocalParseOptions) -> Result<PathBuf, String> {
     Ok(home.join(".pi").join("agent").join("sessions"))
 }
 
-fn discover_files(options: &LocalParseOptions) -> Result<Vec<PathBuf>, String> {
-    let mut files = Vec::new();
-    collect_transcripts(&sessions_dir(options)?, 0, &mut files);
-    if let Some(since) = options
+fn discover_files_with_stamps(
+    options: &LocalParseOptions,
+) -> Result<Vec<(PathBuf, FileStamp)>, String> {
+    let mut raw_files = Vec::new();
+    collect_transcripts(&sessions_dir(options)?, 0, &mut raw_files);
+    let since = options
         .since
         .as_deref()
-        .and_then(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok())
-    {
-        files.retain(|path| {
-            path.metadata()
-                .and_then(|metadata| metadata.modified())
-                .ok()
-                .map(chrono::DateTime::<chrono::Local>::from)
-                .map(|timestamp| timestamp.date_naive() >= since)
-                .unwrap_or(true)
-        });
+        .and_then(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok());
+    let mut files = Vec::with_capacity(raw_files.len());
+    for path in raw_files {
+        let Some(stamp) = FileStamp::from_path(&path) else {
+            continue;
+        };
+        if let Some(since_date) = since {
+            if stamp.local_date().is_some_and(|date| date < since_date) {
+                continue;
+            }
+        }
+        files.push((path, stamp));
     }
-    files.sort();
-    files.dedup();
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    files.dedup_by(|left, right| left.0 == right.0);
     Ok(files)
 }
 
@@ -252,10 +331,10 @@ fn collect_transcripts(directory: &Path, depth: usize, files: &mut Vec<PathBuf>)
     }
 }
 
-fn parse_file(path: &Path) -> Vec<UnifiedMessage> {
+fn parse_file_with_title(path: &Path) -> (Vec<UnifiedMessage>, Option<String>) {
     let mut messages = Vec::new();
     let Ok(file) = fs::File::open(path) else {
-        return messages;
+        return (messages, None);
     };
     let mut session_id = fallback_session_id(path);
     let fallback_timestamp = file_modified_timestamp_ms(path);
@@ -265,6 +344,7 @@ fn parse_file(path: &Path) -> Vec<UnifiedMessage> {
     let mut current_model: Option<String> = None;
     let mut current_thinking: Option<String> = None;
     let mut turn = TurnState::default();
+    let mut title: Option<String> = None;
 
     for (line_index, line) in BufReader::new(file)
         .lines()
@@ -491,11 +571,16 @@ fn parse_file(path: &Path) -> Vec<UnifiedMessage> {
                 );
                 messages.push(unified);
             }
+            "session_info" => {
+                if let Some(name) = nonempty(entry.get("name")) {
+                    title = Some(name);
+                }
+            }
             _ => {}
         }
     }
     finish_turn(&mut messages, &turn);
-    messages
+    (messages, title)
 }
 
 #[allow(clippy::too_many_arguments)]

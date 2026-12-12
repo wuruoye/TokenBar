@@ -245,16 +245,15 @@ struct CodexParseState {
     system_tokens: Option<i64>,
 }
 
+pub(super) use crate::cache::{
+    CachedCodexIdentity as CodexSessionIdentity, CachedServiceTierSnapshot as ServiceTierSnapshot,
+};
+
 #[derive(Debug)]
 pub(super) struct ParsedCodexFile {
     pub(super) messages: Vec<UnifiedMessage>,
     pub(super) service_tier_snapshots: Vec<ServiceTierSnapshot>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ServiceTierSnapshot {
-    pub(super) timestamp_ms: i64,
-    pub(super) tier: ServiceTier,
+    pub(super) identity: Option<CodexSessionIdentity>,
 }
 
 pub(super) fn parse_codex_file(path: &Path) -> Result<ParsedCodexFile, String> {
@@ -279,7 +278,9 @@ fn parse_codex_reader<R: BufRead>(
     let mut messages = Vec::with_capacity(64);
     let mut service_tier_snapshots = Vec::new();
     let mut pending_model_messages = Vec::new();
+    let mut identity: Option<CodexSessionIdentity> = None;
     let mut line = String::with_capacity(4096);
+    let mut line_index: usize = 0;
 
     loop {
         line.clear();
@@ -291,9 +292,17 @@ fn parse_codex_reader<R: BufRead>(
             // entire session for this refresh.
             Err(_) => break,
         }
+        let current_line_index = line_index;
+        line_index = line_index.saturating_add(1);
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
+        }
+        if current_line_index < 64
+            && identity.is_none()
+            && trimmed.contains("\"session_meta\"")
+        {
+            identity = parse_codex_session_identity_line(trimmed, session_id);
         }
 
         let mut handled = false;
@@ -767,6 +776,45 @@ fn parse_codex_reader<R: BufRead>(
     Ok(ParsedCodexFile {
         messages,
         service_tier_snapshots,
+        identity,
+    })
+}
+
+fn parse_codex_session_identity_line(
+    line: &str,
+    physical_id: &str,
+) -> Option<CodexSessionIdentity> {
+    let entry = serde_json::from_str::<Value>(line).ok()?;
+    if entry.get("type").and_then(Value::as_str) != Some("session_meta") {
+        return None;
+    }
+    let payload = entry.get("payload")?;
+    let started_at_ms = entry
+        .get("timestamp")
+        .or_else(|| payload.get("timestamp"))
+        .and_then(|value| {
+            value.as_i64().or_else(|| {
+                value
+                    .as_str()
+                    .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                    .map(|ts| ts.timestamp_millis())
+            })
+        });
+    let upstream_id = payload
+        .get("id")?
+        .as_str()
+        .filter(|id| !id.is_empty())?
+        .to_string();
+    let structured_parent = forked_from_id_from_source(payload.get("source"));
+    let legacy_parent = (payload.get("thread_source").and_then(Value::as_str) == Some("subagent"))
+        .then(|| payload.get("forked_from_id").and_then(Value::as_str))
+        .flatten()
+        .filter(|id| !id.is_empty());
+    Some(CodexSessionIdentity {
+        physical_id: physical_id.to_string(),
+        upstream_id,
+        subagent_parent_id: structured_parent.or(legacy_parent).map(str::to_string),
+        started_at_ms,
     })
 }
 
